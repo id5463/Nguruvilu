@@ -43,6 +43,8 @@ local ORDER = {
   -- 策略层：零件（判定/切分/摘要/应用）之上的那条流水线。包换掉它就是换整套
   -- 压缩做法；只换零件的话换 `compact.summary` 或 `compact.plan` 就够。
   "compact.strategy",
+  -- 压缩记录：把"这段被压成了这条摘要"写进会话文件，加载时重放折叠。
+  "compact.record",
   "context.build",
   "context.budget",
   "context.sources",

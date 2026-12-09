@@ -94,7 +94,8 @@ end
 
 -- 这里不造 id：id 的序号计数器在 message.lua 的闭包里，这边另开一个会从 1 重新数，
 -- 两条不同的消息就撞成同一个 id。缺 id 的表由 message.id() 现算并写回。
-local function summary_message(body, version)
+--- 造一条摘要消息。导出给 `compact.record` 用：加载时重放要把摘要拼回历史。
+function M.summary_message(body, version)
   local head = version and ("%s v%d"):format(MARKER, version) or MARKER
   return {
     role = "user",
@@ -153,7 +154,7 @@ function M.apply(messages, plan, summary, opts)
     end
   end
   -- 2) 摘要。
-  out[#out + 1] = summary_message(body, opts.version)
+  out[#out + 1] = M.summary_message(body, opts.version)
   -- 3) 保留段。
   for index = n + 1, #messages do
     out[#out + 1] = messages[index]

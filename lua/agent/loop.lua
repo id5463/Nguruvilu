@@ -445,6 +445,25 @@ local function compact_if_needed(opts)
     return false
   end
 
+  -- 先落盘再说：记录的描述对象是**压缩之前**的 messages，所以必须在覆盖之前算。
+  local recorder = package.loaded["compact.record"]
+  local session_mod = package.loaded["session"]
+  if type(recorder) == "table" and type(session_mod) == "table"
+    and type(session_mod.append_compaction) == "function"
+    and type(report) == "table" and type(report.plan) == "table" then
+    local entry = recorder.entry(messages, report.plan, report.summary or "", {
+      version = report.version, tokens_before = tokens, tokens_after = report.tokens_after,
+    })
+    if entry then
+      local wrote, write_err = session_mod.append_compaction(opts.session.id, entry)
+      if not wrote then
+        -- 记不上账不该让这一轮停下来，但必须说出来：下一次启动看不到这条记录，
+        -- 会按未压缩的全量历史重放。
+        emit(opts, { ev = "compact.record_failed", reason = tostring(write_err) })
+      end
+    end
+  end
+
   opts.session.messages = out
   opts.ctx.session.messages = out
   -- 那个测量已经不描述新 prompt 了，留着会让下一次判定用过期的数。

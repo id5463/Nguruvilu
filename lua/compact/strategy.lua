@@ -125,6 +125,10 @@ function M.compact(opts)
   end
 
   return out, {
+    -- `plan` 和 `summary` 给落盘用：压缩记录要描述"被替换的那一段"
+    -- （切点、pinned 下标）以及摘要正文本身。
+    plan = cut,
+    summary = body,
     version = next_version,
     summarized = cut.summarize,
     pinned = #(cut.pinned or {}),

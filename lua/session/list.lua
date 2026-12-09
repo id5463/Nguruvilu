@@ -12,8 +12,9 @@ local function type_tag(line)
 end
 
 local function decode(line)
-  local value = host.json_decode(line)
-  if type(value) ~= "table" then
+  -- 与 `session.load` 同一条理由：解码失败是抛错，一个坏行不能让"列会话"整个打不开。
+  local ok, value = pcall(host.json_decode, line)
+  if not ok or type(value) ~= "table" then
     return nil
   end
   return value

@@ -97,13 +97,22 @@ function M.load(id)
 
   local header
   local messages = {}
+  local records = {}
   local dropped = {}
   for number = 1, #lines do
-    local record, decode_err = host.json_decode(lines[number])
-    if type(record) ~= "table" then
-      note(dropped, number, "不是 JSON 对象：" .. tostring(decode_err))
+    -- host.json_decode 出错时是**抛**，不是返回 nil,"err" —— 所以必须 pcall。
+    -- 不加这一层，文件里只要有一行是空的或被改坏，整段会话就读不出来，
+    -- 而"丢行而不是抛错"正是这个函数存在的理由（实测被一行空行打死过）。
+    local ok, record = pcall(host.json_decode, lines[number])
+    if not ok then
+      note(dropped, number, "这一行解不开：" .. tostring(record))
+    elseif type(record) ~= "table" then
+      note(dropped, number, "不是 JSON 对象")
     elseif record.type == "header" then
       header = header or record
+    elseif record.type == "compaction" then
+      -- 压缩记录不是历史，但加载时要按它折叠。收着，读完一起按文件顺序重放。
+      records[#records + 1] = record
     elseif NOT_HISTORY[record.type] then
       -- 证据行跳过，不计数：它们本来就不在历史里。
     else
@@ -113,6 +122,20 @@ function M.load(id)
       else
         note(dropped, number, "既不是消息也不是已知的记录类型")
       end
+    end
+  end
+
+  -- 重放压缩记录：原始消息一条不删，只是按记录折叠成"模型当时看到的视图"。
+  -- 对不上的记录会被跳过并记进 drift —— 宁可历史长一点，绝不误删。
+  local drift = {}
+  if #records > 0 then
+    local folder = package.loaded["compact.record"]
+    if type(folder) == "table" and type(folder.replay) == "function" then
+      local folded
+      folded, drift = folder.replay(messages, records)
+      messages = folded
+    else
+      drift[1] = (#records) .. " 条压缩记录没被重放：compact.record 没加载"
     end
   end
 
@@ -128,7 +151,37 @@ function M.load(id)
   if #dropped > 0 then
     header.dropped = dropped
   end
+  if #drift > 0 then
+    header.drift = drift
+    for _, one in ipairs(drift) do
+      if host.log then host.log { level = "warn", text = "[session " .. header.id .. "] " .. one } end
+    end
+  end
   return header
+end
+
+--- 往会话文件追加一条压缩记录。
+---
+--- 和消息一样是 append-only：原始消息永远留着，记录只是告诉加载器"这一段被压过"。
+function M.append_compaction(id, entry)
+  local path = path_of(id, "session.append_compaction")
+  if type(entry) ~= "table" then return nil, "压缩记录必须是表" end
+  entry.type = "compaction"
+
+  local body, encode_err = host.json_encode(entry)
+  if not body then return nil, ("压缩记录编码失败：%s"):format(tostring(encode_err)) end
+
+  if type(host.fs.append) == "function" then
+    local wrote, append_err = host.fs.append(path, body .. "\n")
+    if not wrote then return nil, ("压缩记录写不进去：%s"):format(tostring(append_err)) end
+    return true
+  end
+  -- 宿主没装 append 时退回"整读整写"，至少不会静默丢掉这条记录。
+  local existing = host.fs.read(path)
+  if type(existing) ~= "string" then existing = "" end
+  local wrote, write_err = host.fs.write(path, existing .. body .. "\n")
+  if not wrote then return nil, ("压缩记录写不进去：%s"):format(tostring(write_err)) end
+  return true
 end
 
 -- 一行是不是消息。规则和 `session/list.lua` 数消息时用的一样，否则列表的条数和
