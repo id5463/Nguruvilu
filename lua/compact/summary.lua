@@ -35,34 +35,40 @@ local HEADINGS = (function()
   return table.concat(lines, "\n")
 end)()
 
-local FRESH = [[
-You are now acting as a compaction engine for this AI coding assistant. Condense the conversation ABOVE into a structured checkpoint that lets another model resume the work with no loss of essential context.
+local FRESH = "You are a compaction engine for an AI coding assistant. Condense the "
+  .. "conversation ABOVE into a checkpoint that lets another model resume the work with no "
+  .. "loss of essential context.\n\n"
+  .. "Output EXACTLY this Markdown structure, every section in order. Use terse bullets, never "
+  .. "prose paragraphs. Write \"(none)\" for an empty section — never drop a section.\n\n"
+  .. HEADINGS .. "\n\nRules:\n"
+  .. "- Reply in the user's language: the language their own messages are written in. Keep code, "
+  .. "paths and error strings exactly as they appear.\n"
+  .. "- Preserve exact file paths, commands, error strings, identifiers, numbers and function "
+  .. "signatures. Never paraphrase them.\n"
+  .. "- Preserve what the user explicitly demanded, especially corrections to earlier work — "
+  .. "quote the correction verbatim.\n"
+  .. "- If the conversation already contains a \"[summary of earlier conversation]\" block, it is "
+  .. "a PRIOR checkpoint: keep the facts that are still true, drop stale ones, and merge newer "
+  .. "information into ONE consolidated summary under the same structure.\n"
+  .. "- Do not invent anything. If something is unknown or unverified, say so plainly.\n"
+  .. "- Keep it under roughly 1200 words.\n"
+  .. "- Do not mention this request or that the context was compacted.\n"
+  .. "- Output only the checkpoint text; do not call any tool."
 
-Output EXACTLY the Markdown structure below: keep every section, in order. Use terse bullets, not prose paragraphs. Write "(none)" for an empty section — never drop a section.
-
-]] .. HEADINGS .. [[
-
-## Critical Context
-
-Rules:
-- Write concise engineering prose. Preserve exact file paths, commands, error strings, identifiers, numeric values, function signatures and syntax fragments.
-- Capture user feedback and explicit instructions faithfully, especially corrections.
-- Do NOT mention this summarization request or that the context was compacted.
-- Output only the checkpoint text: do not call any tool or take any other action.
-- If the conversation already contains a "[summary of earlier conversation]" block, it is a PRIOR checkpoint. Do not copy it forward verbatim: preserve still-true facts, drop stale ones, and merge newer information into a single consolidated summary under the same structure.]];
-
-local MERGE = [[
-You are UPDATING an existing handoff summary with what has happened since. This is not a rewrite.
-
-Use the same eight headings, in the same order, and write "(none)" for an empty section:
-
-]] .. HEADINGS .. [[
-
-Rules:
-- Keep every fact from the existing summary that is still true. Do not reword what is already correct.
-- Add what the new events established. If they prove something in the old summary wrong, correct it and say "was X, now Y" — do not silently drop the old claim.
-- Preserve exact file paths, commands, error strings, identifiers, numeric values and signatures.
-- Output only the eight sections: do not call any tool or take any other action.]];
+local MERGE = "You are UPDATING an existing handoff summary with what has happened since. "
+  .. "This is not a rewrite.\n\n"
+  .. "Use the same eight headings, in the same order, and write \"(none)\" for an empty "
+  .. "section.\n\n"
+  .. HEADINGS .. "\n\nRules:\n"
+  .. "- Reply in the user's language; keep code, paths and error strings exactly as they appear.\n"
+  .. "- Keep every fact from the existing summary that is still true. Do not reword what is "
+  .. "already correct.\n"
+  .. "- Add what the new events established. If they prove something in the old summary wrong, "
+  .. "correct it and say \"was X, now Y\" — do not silently drop the old claim.\n"
+  .. "- Preserve exact file paths, commands, error strings, identifiers, numbers and signatures.\n"
+  .. "- Do not invent anything. If something is unknown or unverified, say so plainly.\n"
+  .. "- Keep it under roughly 1200 words.\n"
+  .. "- Output only the eight sections; do not call any tool."
 
 -- 单条工具回显的字节上限。这是 pruner 的替身：真实实现里它是"模型无关的预处理，
 -- 剪完重测、够用就不叫模型"，这里至少保证一条 5 MB 的回显不会把摘要请求撑爆。

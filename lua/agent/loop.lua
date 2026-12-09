@@ -326,17 +326,18 @@ end
 -- 宁可早压一次（多花一次摘要），不要等到厂商回 400（整轮发不出去）。
 local function window_of(opts)
   local get = opts.get
-  local known = package.loaded["window"]
-  local window = nil
-  if type(known) == "table" and type(known.of) == "function" then
-    window = known.of(opts.model or get("model"))
-  end
   local configured = tonumber(get("context_window"))
-  if configured and configured > 0 and (window == nil or configured < window) then
-    window = configured
+  -- 用户明确写的那一个说了算。他换过模型、或者知道某个网关卖的是 1M，
+  -- 而 `window` 那张表是照厂商文档手抄的保守估计 —— 拿它去压小用户写下的
+  -- 数字，等于把"这个模型到底多大"这个问题从用户手里抢走。
+  -- 表只在用户没写时才当兜底。返回第二个值是"这个数是谁说的"，进事件里。
+  if configured and configured > 0 then return configured, "设置" end
+  local known = package.loaded["window"]
+  if type(known) == "table" and type(known.of) == "function" then
+    local guess = known.of(opts.model or get("model"))
+    if type(guess) == "number" and guess > 0 then return guess, "模型表" end
   end
-  if not window or window <= 0 then return nil end
-  return window
+  return nil, nil
 end
 
 -- 该压就压。压不成功也不报错：一次摘要失败不该让整回合停下来，历史原样就是
@@ -352,7 +353,7 @@ local function compact_if_needed(opts)
   if type(estimate) ~= "table" then return false end
 
   local get = opts.get
-  local window = window_of(opts)
+  local window, window_from = window_of(opts)
   if not window then return false end
 
   -- token 数：真实值和估算取大的那个。
@@ -439,7 +440,7 @@ local function compact_if_needed(opts)
     -- 离得还近就不刷屏；超过一半窗口还没压成才值得说一句。
     if tokens >= window * 50 / 100 then
       emit(opts, { ev = "compact.skipped", reason = tostring(report),
-        tokens = tokens, window = window })
+        tokens = tokens, window = window, window_from = window_from })
     end
     return false
   end
