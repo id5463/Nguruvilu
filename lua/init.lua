@@ -33,9 +33,16 @@ local ORDER = {
   "tools.bash",
   "tools.read_skill",
   "tools.jobs",
+  -- `compact.estimate` 排在判定前面：切点按 token 算，没有它 plan 一步都算不出来。
+  "compact.estimate",
+  -- 剪枝：不叫模型、可逆，排在摘要前面（便宜的先做）。
+  "compact.prune",
   "compact.plan",
   "compact.summary",
   "compact.apply",
+  -- 策略层：零件（判定/切分/摘要/应用）之上的那条流水线。包换掉它就是换整套
+  -- 压缩做法；只换零件的话换 `compact.summary` 或 `compact.plan` 就够。
+  "compact.strategy",
   "context.build",
   "context.budget",
   "context.sources",

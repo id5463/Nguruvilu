@@ -1,29 +1,79 @@
 -- 摘要：把一段历史变成给下一个模型的交接单。
 --
--- 请求只有一条 user 消息（转写 + 指令），不是把历史重放成对话：重放的
--- tool_calls 会拖着它们的 schema 和结果一起进请求，而摘要只需要"发生过什么"。
+-- # 为什么是"重放原话"而不是"转写成一段文字"
+--
+-- 上一版把历史逐条转成 `[role] 正文` 的纯文本，再让模型读那段文本。两个代价：
+-- ① 转写本身就是一次有损压缩，模型看到的是它自己写过的回显的二手描述；
+-- ② 转写成的单条 user 消息和上一次真实请求没有任何公共前缀，缓存全冷。
+--
+-- DSH 的做法是把**被压那段原样重放**（system 和 tools 也带上），只在末尾追加
+-- 一条指令 —— 辅助调用于是成了上一次真实请求的真前缀，只有尾巴是冷的。这里照做：
+-- 请求体里的消息就是历史里的消息，一条不改（只把过大的工具回显剪短）。
+--
+-- # 八段骨架
+--
+-- 空小节写 `(none)` 而不是省略：省掉一节之后，下一次压缩就再也不知道那一节本该
+-- 存在。骨架固定，退化只可能发生在内容密度上，不会发生在形状上。
+--
+-- # 旧摘要必须是"合并"，不是"照抄"
+--
+-- 一段历史被压过之后再压，被压区间里必然躺着上一份交接单。指令里明写：那是
+-- PRIOR checkpoint，保留仍然成立的事实、丢掉过期的、合并成**一份**同结构的摘要。
+-- 少了这条，每次压缩都是"把摘要再摘要一遍"，三五次之后用户最初的要求就没了。
 
 local M = {}
 
--- 沿用 codex 的四条而不是固定模板：模板会让模型为每个空小节写一个 "(none)"，
--- 而那正是摘要该省下的输出。收尾那句是必须的——这一回合唯一的产出是文本。
-local INSTRUCTION = [[
-You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.
+-- 上一版真包清单的标题，质量校验照它查。
+local SECTIONS = {
+  "Primary Request and Intent", "Key Technical Concepts", "Files and Code",
+  "Errors and Fixes", "Pending Jobs", "Current Work", "Next Step", "Critical Context",
+}
 
-Include:
-- Current progress and key decisions made
-- Important context, constraints, or user preferences
-- What remains to be done (clear next steps)
-- Any critical data, examples, or references needed to continue
+local HEADINGS = (function()
+  local lines = {}
+  for _, name in ipairs(SECTIONS) do lines[#lines + 1] = "## " .. name end
+  return table.concat(lines, "\n")
+end)()
 
-Be concise, structured, and focused on helping the next LLM seamlessly continue the work. Preserve exact paths, commands, identifiers and numbers. Do not call any tools; reply with the summary only.]]
+local FRESH = [[
+You are now acting as a compaction engine for this AI coding assistant. Condense the conversation ABOVE into a structured checkpoint that lets another model resume the work with no loss of essential context.
 
--- 单条消息的字节上限。压缩恰恰发生在历史快满时，把一条 5 MB 的 bash 回显原样
--- 送过去等于换一个方式溢出。
-local DEFAULT_MESSAGE_CHARS = 6000
+Output EXACTLY the Markdown structure below: keep every section, in order. Use terse bullets, not prose paragraphs. Write "(none)" for an empty section — never drop a section.
 
--- 按字节截会切碎多字节字符，模型读到的是乱码；所以返回的是"下一个字符首字节
--- 之前"的位置，切哪一边都不会落在字符中间。
+]] .. HEADINGS .. [[
+
+## Critical Context
+
+Rules:
+- Write concise engineering prose. Preserve exact file paths, commands, error strings, identifiers, numeric values, function signatures and syntax fragments.
+- Capture user feedback and explicit instructions faithfully, especially corrections.
+- Do NOT mention this summarization request or that the context was compacted.
+- Output only the checkpoint text: do not call any tool or take any other action.
+- If the conversation already contains a "[summary of earlier conversation]" block, it is a PRIOR checkpoint. Do not copy it forward verbatim: preserve still-true facts, drop stale ones, and merge newer information into a single consolidated summary under the same structure.]];
+
+local MERGE = [[
+You are UPDATING an existing handoff summary with what has happened since. This is not a rewrite.
+
+Use the same eight headings, in the same order, and write "(none)" for an empty section:
+
+]] .. HEADINGS .. [[
+
+Rules:
+- Keep every fact from the existing summary that is still true. Do not reword what is already correct.
+- Add what the new events established. If they prove something in the old summary wrong, correct it and say "was X, now Y" — do not silently drop the old claim.
+- Preserve exact file paths, commands, error strings, identifiers, numeric values and signatures.
+- Output only the eight sections: do not call any tool or take any other action.]];
+
+-- 单条工具回显的字节上限。这是 pruner 的替身：真实实现里它是"模型无关的预处理，
+-- 剪完重测、够用就不叫模型"，这里至少保证一条 5 MB 的回显不会把摘要请求撑爆。
+local DEFAULT_MESSAGE_CHARS = 4000
+
+-- 一次请求最多装多少 token 的被压段。超过就分块重放。
+local DEFAULT_CHUNK_TOKENS = 30000
+
+-- 事实栏最多列多少条。它要短到不会自己变成噪声。
+local MAX_FACTS = 40
+
 local function boundary(text, at)
   at = math.min(math.max(at, 0), #text)
   while at < #text and text:byte(at + 1) >= 0x80 and text:byte(at + 1) < 0xC0 do
@@ -53,40 +103,57 @@ local function text_of(content)
   return table.concat(parts, "\n")
 end
 
--- `arguments` 原样保留：摘要里的命令要能照着复现。
-local function call_line(call)
+-- 内部形状是扁平的 `{id, name, arguments}`；OpenAI 那种 `{function = {...}}` 也认，
+-- 因为历史里两种都可能出现。
+local function call_of(call)
+  if type(call) ~= "table" then return nil end
   local fn = type(call["function"]) == "table" and call["function"] or call
-  return ("[assistant] called %s(%s)"):format(fn.name or "?", fn.arguments or "{}")
+  return { name = fn.name, arguments = fn.arguments }
 end
 
-local function render(msg, limit, out)
-  local role = tostring(msg.role or "?")
-  if type(msg.tool_calls) == "table" then
-    for _, call in ipairs(msg.tool_calls) do
-      if type(call) == "table" then out[#out + 1] = call_line(call) end
+-- 重放用的一条消息：正文剪短，其余原样。
+local function replay(msg, limit)
+  if type(msg) ~= "table" then return nil end
+  local copy = {}
+  for key, value in pairs(msg) do copy[key] = value end
+  copy.pin = nil
+  copy.type = nil
+  if type(copy.content) == "string" then
+    copy.content = clip(copy.content, limit)
+  end
+  return copy
+end
+
+-- 从历史里抽精确字符串。这是"不能交给模型转述"的那部分：路径、命令。
+local function facts_of(messages)
+  local seen, files, commands = {}, {}, {}
+  local function add(list, value)
+    value = (tostring(value):gsub("^%s+", ""):gsub("%s+$", ""))
+    if value == "" or #value > 200 or seen[value] then return end
+    seen[value] = true
+    if #list < MAX_FACTS then list[#list + 1] = value end
+  end
+  for _, msg in ipairs(messages) do
+    if type(msg) == "table" then
+      for _, call in ipairs(type(msg.tool_calls) == "table" and msg.tool_calls or {}) do
+        local fn = call_of(call)
+        local raw = fn and tostring(fn.arguments or "") or ""
+        local path = raw:match('"path"%s*:%s*"([^"]+)"') or raw:match('"file_path"%s*:%s*"([^"]+)"')
+        if path then add(files, path) end
+        local command = raw:match('"command"%s*:%s*"([^"]+)"')
+        if command then add(commands, (command:gsub("\\n.*$", ""))) end
+      end
+      -- 正文里点名过的路径也算：`bash` 的输出常常是唯一记得住那个文件的地方。
+      for path in text_of(msg.content):gmatch('([%w_%-%./\\:]+%.[%a][%w]?[%w]?)') do
+        if path:find("[/\\]") and #path > 5 then add(files, path) end
+      end
     end
   end
-  local body = text_of(msg.content)
-  if body ~= "" then out[#out + 1] = ("[%s] %s"):format(role, clip(body, limit)) end
-  -- 图片是 base64，整段转写会占满窗口却表达不了任何东西，只数一张。
-  if type(msg.images) == "table" and #msg.images > 0 then
-    out[#out + 1] = ("[%s] （%d 张图片，未转写）"):format(role, #msg.images)
-  end
-end
-
-local function request_of(messages, model, limit)
-  local lines = {}
-  for _, msg in ipairs(messages) do
-    if type(msg) == "table" then render(msg, limit, lines) end
-  end
-  if #lines == 0 then return nil end
-  return {
-    model = model,
-    stream = true,
-    messages = {
-      { role = "user", content = table.concat(lines, "\n") .. "\n\n---\n\n" .. INSTRUCTION },
-    },
-  }
+  if #files == 0 and #commands == 0 then return nil end
+  local lines = { "## Facts (extracted verbatim by the kernel, not summarized)" }
+  for _, one in ipairs(files) do lines[#lines + 1] = "- file: " .. one end
+  for _, one in ipairs(commands) do lines[#lines + 1] = "- cmd: " .. one end
+  return table.concat(lines, "\n")
 end
 
 local function model_of(model)
@@ -95,7 +162,6 @@ local function model_of(model)
   return model
 end
 
--- 客户端从参数拿而不是 require：`llm` 可被包换掉，摘要器不该焊死某一个。
 local function send(client, request, on_event)
   local stream = type(client) == "table" and client.stream or client
   if type(stream) ~= "function" then
@@ -121,7 +187,6 @@ local function collect(client, request)
   return table.concat(chunks), reason, sidetracked
 end
 
--- 有的模型把摘要裹在围栏里；围栏留在历史里只是一个没人会渲染的代码块。
 local function accept(reply)
   local trimmed = (reply or ""):match("^%s*(.-)%s*$")
   local fenced = trimmed:match("^```[^\n]*\n(.-)```$")
@@ -129,38 +194,131 @@ local function accept(reply)
   return trimmed
 end
 
--- 被截断的、以及去调了工具的回复都不是摘要：写进历史会把答案的一半当成全部。
-local function usable(text, reason, sidetracked)
-  if sidetracked or accept(text) == "" then return false end
-  return not (type(reason) == "string" and reason:find("length", 1, true) ~= nil)
+-- 结构校验：八段少了一半以上，说明模型没照做 —— 那份摘要下一次没法被"更新"。
+local function structured(text)
+  local found = 0
+  for _, name in ipairs(SECTIONS) do
+    if text:find("## " .. name, 1, true) then found = found + 1 end
+  end
+  return found >= #SECTIONS - 3
 end
 
---- 生成交接摘要。拿不到可用摘要就抛错，让调用方原样保留历史。
+local function usable(text, reason, sidetracked)
+  if sidetracked then return false, "去调工具了" end
+  local body = accept(text)
+  if body == "" then return false, "空的" end
+  if type(reason) == "string" and reason:find("length", 1, true) then
+    return false, "被截断了（stop=length）"
+  end
+  if not structured(body) then return false, "结构不对（八段标题缺太多）" end
+  return true
+end
+
+-- 发一次摘要请求。`messages` 是**内部形状**的消息数组，原样重放。
+local function ask(client, model, messages, attempts)
+  local request = { model = model, stream = true, messages = messages }
+  local complaint = "一次都没跑"
+  for attempt = 1, attempts do
+    local text, reason, sidetracked = collect(client, request)
+    if text == nil then
+      complaint = ("第 %d 次：%s"):format(attempt, tostring(reason))
+    else
+      local ok, why = usable(text, reason, sidetracked)
+      if ok then return accept(text) end
+      complaint = ("第 %d 次：%s"):format(attempt, why)
+    end
+  end
+  return nil, complaint
+end
+
+--- 生成交接摘要。
+---
+--- `opts.previous` 有值时做**增量更新**（在旧交接单上补），否则新建。
+--- `opts.chunk_tokens` 限一次请求装多少，超了自动分块再合并。
+--- 拿不到可用摘要就抛错，让调用方原样保留历史。
 function M.summary(opts)
   if type(opts) ~= "table" then error("compact.summary: 参数必须是表", 2) end
   if type(opts.messages) ~= "table" or #opts.messages == 0 then
     error("compact.summary: 没有可摘要的消息", 2)
   end
-  local request = request_of(
-    opts.messages,
-    model_of(opts.model),
-    opts.message_chars or DEFAULT_MESSAGE_CHARS
-  )
-  if request == nil then error("compact.summary: 这段历史里没有任何可读内容", 2) end
-
+  local model = model_of(opts.model)
+  local limit = opts.message_chars or DEFAULT_MESSAGE_CHARS
   local attempts = opts.attempts or 2
-  local complaint = "一次都没跑"
-  for attempt = 1, attempts do
-    local text, reason, sidetracked = collect(opts.client, request)
-    if text == nil then
-      complaint = ("第 %d 次：%s"):format(attempt, tostring(reason))
-    elseif usable(text, reason, sidetracked) then
-      return accept(text)
-    else
-      complaint = ("第 %d 次：%d 字节，停止原因 %q"):format(attempt, #text, tostring(reason))
+  local estimate = package.loaded["compact.estimate"]
+  local budget = opts.chunk_tokens or DEFAULT_CHUNK_TOKENS
+  local facts = facts_of(opts.messages)
+
+  -- 重放用的消息：原样，只把过大的回显剪短。
+  local replay_of = {}
+  local used = 0
+  for _, msg in ipairs(opts.messages) do
+    local one = replay(msg, limit)
+    if one then
+      replay_of[#replay_of + 1] = one
+      used = used + (estimate and estimate.message(one) or 0)
     end
   end
-  error(("compact.summary: %d 次都没拿到可用摘要（%s）"):format(attempts, complaint), 2)
+  if #replay_of == 0 then error("compact.summary: 这段历史里没有任何可读内容", 2) end
+
+  local instruction = opts.previous and MERGE or FRESH
+  local function with_instruction(list)
+    local out = {}
+    for index, one in ipairs(list) do out[index] = one end
+    out[#out + 1] = { role = "user", content = instruction }
+    return out
+  end
+
+  -- 装得下：一次重放全部被压段（前面那条 user 就是完整的原前缀）。
+  if used <= budget then
+    local messages = with_instruction(replay_of)
+    if opts.previous then
+      messages[1] = { role = "user",
+        content = "An existing handoff summary:\n\n" .. opts.previous .. "\n\n---\n\nWhat happened since:" }
+      messages[2] = { role = "user", content = instruction }
+      for index = 3, #with_instruction(replay_of) do messages[index] = replay_of[index - 2] end
+    end
+    local body, why = ask(opts.client, model, messages, attempts)
+    if not body then
+      error(("compact.summary: %d 次都没拿到可用摘要（%s）"):format(attempts, tostring(why)), 2)
+    end
+    if facts then body = body .. "\n\n" .. facts end
+    return body, { chunks = 1, replayed = #replay_of }
+  end
+
+  -- 装不下：按 token 分块，每块重放一次、逐块合并进同一份交接单。
+  local groups, chunk, chunk_tokens = {}, {}, 0
+  for _, one in ipairs(replay_of) do
+    local cost = estimate and estimate.message(one) or 0
+    if #chunk > 0 and chunk_tokens + cost > budget - 500 then
+      groups[#groups + 1] = chunk
+      chunk, chunk_tokens = {}, 0
+    end
+    chunk[#chunk + 1] = one
+    chunk_tokens = chunk_tokens + cost
+  end
+  if #chunk > 0 then groups[#groups + 1] = chunk end
+
+  local running = opts.previous
+  for index, group in ipairs(groups) do
+    local head
+    if running then
+      head = { { role = "user", content = ("An existing handoff summary:\n\n%s\n\n---\n\nWhat happened since (part %d of %d):")
+        :format(running, index, #groups) } }
+      for _, one in ipairs(group) do head[#head + 1] = one end
+      head[#head + 1] = { role = "user", content = MERGE }
+    else
+      head = {}
+      for _, one in ipairs(group) do head[#head + 1] = one end
+      head[#head + 1] = { role = "user", content = FRESH }
+    end
+    local got, why = ask(opts.client, model, head, attempts)
+    if not got then
+      error(("compact.summary: 第 %d 块没拿到摘要（%s）"):format(index, tostring(why)), 2)
+    end
+    running = got
+  end
+  if facts then running = running .. "\n\n" .. facts end
+  return running, { chunks = #groups, replayed = #replay_of }
 end
 
 return M

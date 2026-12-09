@@ -2,68 +2,181 @@
 --
 -- 这里只做决定，不动消息：摘要与替换在 `compact.summary` / `compact.apply`。
 -- 分开是为了让判定可以在发请求之前的每一步反复问一次，且问多少次都没有副作用。
+--
+-- # 三处和上一版的根本区别
+--
+-- 1. **按 token 切，不按条数**。以前是"留最近 80 条"，于是一条 5 MB 的 bash 回显
+--    和一条"好"字权重完全一样 —— 历史里只要有一坨大输出，80 条就够撑爆窗口，
+--    而全是短消息时又压得太狠。
+-- 2. **有 pinned 层**。用户的原始要求（第一条 user）、显式标记过的消息、以及最后
+--    一条消息，永远不进摘要。以前它们可能被压掉，只能指望摘要记得住。
+-- 3. **切点必须落在"一问一答"的接缝上**。tool 结果不能和它的调用分开（端点会
+--    400），上一条 assistant 带了 tool_calls 时保留段也不能从它的结果中间开始。
 
 local M = {}
 
--- 窗口用到这个比例就该压了。这个数以前是常数 75，即使 settings 里写着
--- compact_percent 也读不到 —— 于是"能不能改"这个问题的答案永远是"不能"。
--- 现在它是默认值：`should` 的第三个参数优先，没有才用它。
+-- 窗口用到这个比例就该压了。
 local DEFAULT_PERCENT = 75
 
--- 一段少于两条的消息不值得压：一次摘要调用的钱，换回来的是比这两条更少的字。
-local MIN_SUMMARIZE = 2
+-- 保留段的目标大小（token）。这是"短文原样留着"的预算，不是条数。
+local DEFAULT_KEEP_TOKENS = 12000
+
+-- 一段少于这么多条的消息不值得压：一次摘要调用的钱，换回来的是比这几条更少的字。
+local MIN_SUMMARIZE = 3
 
 --- 现在该压缩了吗。
 ---
---- 数字不全会话返回 false：没有可信的窗口就不该改写历史，猜出来的阈值只会
---- 让"为什么压了/为什么没压"变成事后查不出来的问题。
+--- 数字不全会话返回 false：没有可信的窗口就不该改写历史。**但要能解释为什么没压**
+--- —— 所以第二个返回值是原因，给事件和日志用。以前只有一个布尔，于是"为什么一直
+--- 没压"是一个查不出来的问题（真实踩过：settings 里 context_window 写着 1048576，
+--- 而模型的真实窗口是 128k，结果是永远不压）。
 ---
---- `percent` 是 compact_percent，可以是数字也可以是返回数字的函数；两种都收，
---- 因为装配点手里可能是 settings 表，也可能是一个查询函数。
+--- 返回 `needed, reason, share`。
 function M.should(tokens, window, percent)
   if type(tokens) ~= "number" or type(window) ~= "number" then
-    return false
+    return false, "没有可信的 token 数或窗口大小"
   end
-  if tokens <= 0 or window <= 0 then
-    return false
-  end
+  if tokens <= 0 then return false, "历史是空的" end
+  if window <= 0 then return false, "窗口是 0" end
+
   local share = type(percent) == "function" and percent() or percent
   share = tonumber(share)
-  -- 越界的阈值没有意义：100 以上永远不压，0 以下每步都压。夹到 1..100。
   if share == nil then
     share = DEFAULT_PERCENT
   else
     share = math.max(1, math.min(100, share))
   end
-  return tokens >= window * share / 100
+
+  local line = window * share / 100
+  local reason = ("占了 %d/%d（阈值 %d）"):format(tokens, window, math.floor(line))
+  return tokens >= line, reason, share
+end
+
+--- 这条消息能不能进摘要。
+---
+--- 两种留住：第一条 user（任务原话）与显式 `pin = true`。最后一条天然在保留段里，
+--- 这里不用重复保护。
+local function protected_at(msg, index)
+  if type(msg) ~= "table" then return false end
+  -- 摘要永远不进 pinned 层：它是"要被合并进下一份摘要"的输入。老会话里可能已经
+  -- 存着带 pin 的摘要（早期版本这么写过），所以这里按前缀再拦一次。
+  if type(msg.content) == "string" then
+    local apply = package.loaded["compact.apply"]
+    if type(apply) == "table" and type(apply.previous) == "function" then
+      if apply.previous(msg.content) then return false end
+    end
+  end
+  if msg.pin == true then return true end
+  return index == 1 and msg.role == "user"
 end
 
 --- 切在哪：前面多少条压成摘要，后面多少条原样留着。
 ---
---- `keep` 是目标不是承诺。切点会往前挪，因为一段以 `role="tool"` 开头的历史在
---- 请求体里是非法的——工具结果只允许紧跟发起它的那条 assistant，切开就是 400。
-function M.plan(messages, keep)
-  if type(messages) ~= "table" then
-    return nil
-  end
+--- `opts.keep_tokens` 是目标不是承诺；给不够时保留段会更大。
+--- 返回 `{ summarize, keep, pinned, summarized_tokens, kept_tokens, tokens }`，
+--- 或者 `nil, 原因`。
+---
+--- `opts.count` 可以传进来一个"每条多少 token"的数组（`compact.estimate.each`），
+--- 没有就现算。
+function M.plan(messages, opts)
+  if type(messages) ~= "table" then return nil, "messages 不是数组" end
+  opts = type(opts) == "table" and opts or {}
+
   local total = #messages
-  -- 至少留一条：用户刚说的那句必须原样到达模型。
-  local target = math.max(1, math.floor(tonumber(keep) or 1))
-  if total <= target then
-    return nil
+  if total == 0 then return nil, "没有消息" end
+
+  local count = opts.count
+  if type(count) ~= "table" or #count ~= total then
+    local estimate = package.loaded["compact.estimate"]
+    if type(estimate) ~= "table" then return nil, "compact.estimate 没加载" end
+    count = estimate.each(messages)
   end
 
-  local first = total - target + 1
-  while first > 1 and type(messages[first]) == "table"
-    and messages[first].role == "tool" do
+  local keep_tokens = tonumber(opts.keep_tokens) or DEFAULT_KEEP_TOKENS
+  if keep_tokens < 1 then keep_tokens = 1 end
+
+  -- 保留段从尾部往前收，收到预算为止。至少收最后一条：用户刚说的那句必须原样
+  -- 到达模型，摘要永远不能替代它。
+  local first = total
+  local kept = count[first] or 0
+  while first > 1 do
+    local added = kept + (count[first - 1] or 0)
+    if added > keep_tokens then break end
     first = first - 1
+    kept = added
+  end
+
+  -- 接缝：保留段必须"自给自足" —— 里面每一条 tool 结果都能找到它的调用，
+  -- 也没有哪条调用的结果落在被压的那段里。做法是从切点往后做一次配平 fold：
+  -- 带 tool_calls 的 assistant 记 +n，tool 结果记 -1，全程不为负且最后归零才可切。
+  --
+  -- 上一版只往后看一格（"不能以 tool 开头"），于是多轮工具调用被切成两半时
+  -- 端点会回 400 —— 而那种 400 看起来像模型的问题，不像切点的问题。
+  local function balanced(from)
+    local open = 0
+    for index = from, total do
+      local msg = messages[index]
+      if type(msg) == "table" then
+        if msg.role == "tool" then
+          open = open - 1
+          if open < 0 then return false end
+        elseif msg.role == "assistant" and type(msg.tool_calls) == "table" then
+          open = open + #msg.tool_calls
+        end
+      end
+    end
+    -- 结尾还剩没闭合的调用不算我们的错：那是历史本身不完整（模型发了调用、
+    -- 结果没回来就断了），切开它不会让请求变成 400。真正会把请求打成 400 的只有
+    -- 一种情况 —— 保留段里出现一条 tool 结果、而它的调用被压进了摘要，也就是
+    -- open 走到负数。所以这里**不要求最终归零**：
+    --
+    -- 要求归零会带来一个死循环：历史一旦不配平，"没有可用切点"就永远成立，
+    -- 于是每一步都判定该压、又每一步都压不动（DSH 把这个 bug 编号成 CBR-001）。
+    return true
+  end
+
+  local wanted = first
+  while first > 1 and not balanced(first) do
+    kept = kept + (count[first - 1] or 0)
+    first = first - 1
+  end
+  -- 一个安全切点都没有时（历史本身就不配平：结果回来了、调用没了），
+  -- 宁可切在预算想要的位置并**把这件事报出去**，也不要永远不压。
+  -- "永远不压"是个死循环：每一步都判定该压、每一步都压不动（DSH 的 CBR-001）。
+  local unsafe = false
+  if first <= 1 then
+    first, unsafe = wanted, true
   end
 
   local summarize = first - 1
   if summarize < MIN_SUMMARIZE then
-    return nil
+    return nil, ("要压的只有 %d 条，不值得压"):format(summarize)
   end
-  return { summarize = summarize, keep = total - summarize }
+
+  -- 挑出落在摘要区间里、但必须原样留住的那些。
+  local pinned, summarized_tokens = {}, 0
+  for index = 1, summarize do
+    if protected_at(messages[index], index) then
+      pinned[#pinned + 1] = index
+    else
+      summarized_tokens = summarized_tokens + (count[index] or 0)
+    end
+  end
+
+  -- 全是 pinned 等于没有可压的：别为 0 条消息花一次摘要调用。
+  if summarized_tokens <= 0 then
+    return nil, "要压的那段全是被保护的消息"
+  end
+
+  return {
+    unsafe_cut = unsafe or nil,
+    summarize = summarize,
+    keep = total - summarize,
+    pinned = pinned,
+    summarized_tokens = summarized_tokens,
+    kept_tokens = kept,
+    tokens = count,
+  }
 end
 
 return M

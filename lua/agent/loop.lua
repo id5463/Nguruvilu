@@ -49,6 +49,14 @@ local function emit(opts, event)
   opts.on_event(event)
 end
 
+-- 最近一次真实请求的 prompt token，按会话记。
+--
+-- 字符估算是会漂的：工具回显里中文和 ASCII 混排，除 4 能差出一个数量级。而
+-- provider 每一个响应都告诉我们真实值 —— 旧版 nguruvilu 就是这么做的
+-- （`last_prompt_tokens = out.usage.input`），注释里写着"估算在 tool output 上
+-- 漂得厉害"。压缩是唯一需要准确数字的地方，所以这里把它留下来。
+local measured = {}
+
 local function add_usage(total, event)
   for key, value in pairs(event) do
     if type(value) == "number" then total[key] = (total[key] or 0) + value end
@@ -245,6 +253,9 @@ local function step(opts, schemas)
   local outcome, message = opts.outcome, opts.message
   outcome.steps, outcome.text = outcome.steps + 1, turn.text
   add_usage(outcome.usage, turn.usage)
+  if type(turn.usage.input) == "number" and turn.usage.input > 0 then
+    measured[opts.session.id] = turn.usage.input
+  end
   if next(turn.usage) ~= nil then
     emit(opts, { ev = "usage", ["in"] = turn.usage.input,
       out = turn.usage.output, cached = turn.usage.cached })
@@ -275,13 +286,16 @@ end
 
 -- 压缩要的四件东西：判定、切分、摘要、替换。四件全在才返回一张表，
 -- 缺一件就返回 nil —— 宁可不压，不能把历史改到一半。
+-- 压缩策略：一个入口，不是四个零件。
+--
+-- 上一版这里凑的是 plan/summary/apply 三件套，流程本身（判定→切分→摘要→应用）
+-- 还写死在循环里，于是包能换零件、换不了做法。现在取的是 `compact.strategy`，
+-- 它有默认实现（就是那四步），也可以被包整只换掉。
 local function compact_of(opts, explicit)
-  if type(explicit) == "table" then return explicit end
-  local plan = dep(opts, "compact.plan") or package.loaded["compact.plan"]
-  local summary = package.loaded["compact.summary"]
-  local apply = package.loaded["compact.apply"]
-  if not (plan and summary and apply) then return nil end
-  return { plan = plan, summary = summary, apply = apply }
+  if type(explicit) == "table" and type(explicit.run) == "function" then return explicit end
+  local strategy = dep(opts, "compact.strategy") or package.loaded["compact.strategy"]
+  if type(strategy) ~= "table" or type(strategy.run) ~= "function" then return nil end
+  return strategy
 end
 
 -- 估一下历史占了多少 token。没有分词器，按字符数除 4：中英文混排的误差在
@@ -305,51 +319,143 @@ end
 
 -- 该压就压。压不成功也不报错：一次摘要失败不该让整回合停下来，历史原样就是
 -- 最好的退路。但得 emit 一声，否则「为什么没压」事后没人查得出来。
+-- 窗口取哪个数：模型的真实窗口优先，设置只能往小里改。
+--
+-- 上一版直接信任 `settings.context_window`。本机那一条写着 1048576，而
+-- deepseek 的真实窗口是 128k —— 阈值被抬到 786k token，压缩**从来没触发过**。
+-- 宁可早压一次（多花一次摘要），不要等到厂商回 400（整轮发不出去）。
+local function window_of(opts)
+  local get = opts.get
+  local known = package.loaded["window"]
+  local window = nil
+  if type(known) == "table" and type(known.of) == "function" then
+    window = known.of(opts.model or get("model"))
+  end
+  local configured = tonumber(get("context_window"))
+  if configured and configured > 0 and (window == nil or configured < window) then
+    window = configured
+  end
+  if not window or window <= 0 then return nil end
+  return window
+end
+
+-- 该压就压。压不成功也不报错：一次摘要失败不该让整回合停下来，历史原样就是
+-- 最好的退路。但得 emit 一声，否则「为什么没压」事后没人查得出来。
 local function compact_if_needed(opts)
-  local kit = opts.compact
-  if not kit then return false end
+  local strategy = opts.compact
+  if type(strategy) ~= "table" or type(strategy.run) ~= "function" then return false end
+
   local messages = opts.session.messages
   if type(messages) ~= "table" or #messages < 4 then return false end
 
+  local estimate = package.loaded["compact.estimate"]
+  if type(estimate) ~= "table" then return false end
+
   local get = opts.get
-  local window = tonumber(get("context_window"))
-  if not window or window <= 0 then return false end
+  local window = window_of(opts)
+  if not window then return false end
 
-  local tokens = estimate_tokens(messages)
-  if not kit.plan.should(tokens, window, get("compact_percent")) then return false end
+  -- token 数：真实值和估算取大的那个。
+  --
+  -- 真实值（provider 报的 prompt token）只描述**上一次请求**，而请求之后历史
+  -- 又长了（一次 bash 回显就能长几十万）。所以它只能当"下限"用：真值比估算大
+  -- （估低过）时以真值为准，估算更大时说明历史确实又长了，以估算为准。两个都
+  -- 偏小的方向只有一个后果 —— 请求发不出去。
+  local guess = estimate.total(messages)
+  local real = measured[opts.session.id]
+  local tokens = (type(real) == "number" and real > guess) and real or guess
 
-  local keep = tonumber(get("compact_keep_recent")) or 8
-  local cut = kit.plan.plan(messages, keep)
-  if not cut then return false end
+  -- 窗口要扣掉输出预留：window 覆盖 prompt + completion，而这一次请求还得留够
+  -- max_output_tokens 给回复。不扣的话，按 75% 触发时留给输出的那一段已经没了。
+  local reserve = tonumber(get("max_output_tokens")) or 0
+  if reserve < 0 then reserve = 0 end
+  reserve = math.min(reserve, math.floor(window / 2))
+  local usable = window - reserve
+  if usable < 1024 then usable = window end
 
-  local head = {}
-  for index = 1, cut.summarize do head[index] = messages[index] end
+  local percent = tonumber(get("compact_percent")) or 75
+  local line = usable * math.min(percent, 95) / 100
+  local share = tokens / usable
 
-  local ok, body = pcall(function()
-    local client = function(request, on_event)
+  -- 梯子第一层：压力不大就什么都不做。旧版与 DSH 都是 35% 以下不动 ——
+  -- 窗口还有地方的时候，让模型真的看到那 200 KB 的构建输出是有价值的。
+  if share < 0.35 then return false end
+
+  -- 梯子第二层：先剪枝。便宜、可逆、不叫模型；剪完重测，够用就不摘要。
+  local prune = package.loaded["compact.prune"]
+  if share < percent / 100 and type(prune) == "table" and type(prune.prune) == "function" then
+    local output = package.loaded["settings"] and get("tool_output") or nil
+    local head = tonumber(type(output) == "table" and output.head_chars) or 4000
+    local tail = tonumber(type(output) == "table" and output.tail_chars) or 1000
+    local pruned, report = prune.prune(messages, { head_chars = head, tail_chars = tail })
+    if type(report) == "table" and (report.pruned or 0) > 0 then
+      opts.session.messages = pruned
+      opts.ctx.session.messages = pruned
+      messages = pruned
+      measured[opts.session.id] = nil
+      tokens = estimate.total(pruned)
+      emit(opts, { ev = "prune", pruned = report.pruned, saved_chars = report.saved,
+        tokens = tokens, window = usable })
+      if tokens < line then return false end
+    end
+  end
+
+  -- 梯子第三层：摘要压缩。
+  if tokens < line then return false end
+
+  -- 旧摘要 → 增量更新（在旧交接单上补）；没有就新建。这是避免"摘要套摘要"的关键。
+  local apply = package.loaded["compact.apply"]
+  local previous, version
+  local first = messages[1]
+  if type(apply) == "table" and type(apply.previous) == "function"
+    and type(first) == "table" and first.role == "user" then
+    local found, body = apply.previous(first.content)
+    if found then previous, version = body, found end
+  end
+
+  local out, report = strategy.run {
+    messages = messages,
+    tokens = tokens,
+    window = window,
+    percent = get("compact_percent"),
+    keep_tokens = tonumber(get("compact_keep_tokens")),
+    chunk_tokens = tonumber(get("compact_chunk_tokens")),
+    model = opts.model or get("model"),
+    previous = previous,
+    version = version,
+    client = function(request, on_event)
       return opts.llm.stream {
         model = request.model, messages = request.messages,
         system = nil, tools = nil, on_event = on_event,
         base_url = get("base_url"), key = get("api_key"),
         max_tokens = get("max_output_tokens"),
         timeout = get("llm_timeout_secs"), idle_timeout = get("stream_idle_secs"),
-    proxy = get("proxy"),
+        proxy = get("proxy"),
       }
-    end
-    local text = kit.summary.summary {
-      messages = head, model = opts.model or get("model"), client = client,
-    }
-    return kit.apply.apply(messages, cut, text)
-  end)
+    end,
+  }
 
-  if not ok then
-    emit(opts, { ev = "compact.failed", reason = tostring(body) })
+  if type(out) ~= "table" then
+    -- 离得还近就不刷屏；超过一半窗口还没压成才值得说一句。
+    if tokens >= window * 50 / 100 then
+      emit(opts, { ev = "compact.skipped", reason = tostring(report),
+        tokens = tokens, window = window })
+    end
     return false
   end
 
-  opts.session.messages = body
-  opts.ctx.session.messages = body
-  emit(opts, { ev = "compact", from = #messages, to = #body, summarized = cut.summarize })
+  opts.session.messages = out
+  opts.ctx.session.messages = out
+  -- 那个测量已经不描述新 prompt 了，留着会让下一次判定用过期的数。
+  measured[opts.session.id] = nil
+  emit(opts, {
+    ev = "compact", from = #messages, to = #out,
+    version = report and report.version or nil,
+    summarized = report and report.summarized or nil,
+    pinned = report and report.pinned or nil,
+    tokens_before = report and report.tokens_before or tokens,
+    tokens_after = report and report.tokens_after or nil,
+  })
   return true
 end
 

@@ -1,7 +1,24 @@
 -- 把压缩计划落到历史：被压掉的那段换成一条摘要消息。
 --
--- 摘要由 `user` 承载：`assistant` 一旦带 tool_calls 就必须紧跟它的结果，而摘要是
--- 凭空多出来的一条，没有结果可跟；`system` 会被装配点当成注入片段另算。
+-- # 输出的三层
+--
+--      [pinned]  …… 被保护的消息，原样，按原顺序
+--      [summary] …… 一条，带版本号
+--      [recent]  …… 保留下标之后的原文
+--
+-- 上一版只有后两层，于是第一条 user（用户的原始要求）可能被压进摘要里，后面
+-- 只能指望摘要记得住。pinned 层把"绝对不能丢"的东西从摘要里解出来。
+--
+-- # 摘要由 `user` 承载
+--
+-- `assistant` 一旦带 tool_calls 就必须紧跟它的结果，而摘要是凭空多出来的一条，
+-- 没有结果可跟；`system` 会被装配点当成注入片段另算。
+--
+-- # 为什么摘要消息要带版本号
+--
+-- 下一轮压缩要能认出"这是一份已有的交接单"而不是一段普通历史 —— 认出来了才能
+-- 做增量更新（在旧摘要上补，而不是把旧摘要再摘要一遍）。版本号是那个判据，
+-- 也是事后回答"这段历史被压过几次"的唯一线索。
 
 local M = {}
 
@@ -17,6 +34,7 @@ local HANDOFF = "Another language model started to solve this problem and produc
   .. "your own analysis:"
 
 M.MARKER = MARKER
+M.HANDOFF = HANDOFF
 
 local function fail(why)
   error(("compact.apply: %s"):format(why), 0)
@@ -63,24 +81,58 @@ end
 
 -- 这里不造 id：id 的序号计数器在 message.lua 的闭包里，这边另开一个会从 1 重新数，
 -- 两条不同的消息就撞成同一个 id。缺 id 的表由 message.id() 现算并写回。
-local function summary_message(body)
+local function summary_message(body, version)
+  local head = version and ("%s v%d"):format(MARKER, version) or MARKER
   return {
     role = "user",
-    content = MARKER .. "\n" .. HANDOFF .. "\n" .. body,
+    content = head .. "\n" .. HANDOFF .. "\n" .. body,
+    -- 不 pin：摘要下一轮会被**合并进新的一份**，留着它原样会让历史里同时存在
+    -- 新旧两份交接单，内容重叠、还占 token。认出靠 MARKER 前缀，不靠这个字段。
   }
 end
 
-function M.apply(messages, plan, summary)
+--- 认出历史里已有的摘要。-> 版本号, 正文；不是摘要就返回 nil。
+---
+--- 兼容没有版本号的老摘要（第一次压缩写的就是那种）：当成 v1。
+function M.previous(content)
+  if type(content) ~= "string" then return nil end
+  local version, rest = content:match("^" .. MARKER:gsub("[%[%]]", "%%%0") .. " v(%d+)\n(.*)$")
+  if version then
+    local handoff_end = rest:find("\n", (rest:find(HANDOFF, 1, true) or 0) + #HANDOFF)
+    return tonumber(version), (handoff_end and rest:sub(handoff_end + 1) or rest)
+  end
+  if content:sub(1, #MARKER) == MARKER then
+    local at = content:find(HANDOFF, 1, true)
+    return 1, (at and content:sub(at + #HANDOFF + 1) or content)
+  end
+  return nil
+end
+
+function M.apply(messages, plan, summary, opts)
   if type(messages) ~= "table" then
     fail(("messages 必须是数组，收到 %s"):format(type(messages)))
   end
   local body = body_of(summary)
   local n = split_of(messages, plan)
   check_boundary(messages, n)
+  opts = type(opts) == "table" and opts or {}
 
-  local out = { summary_message(body) }
-  for i = n + 1, #messages do
-    out[#out + 1] = messages[i]
+  local out = {}
+  -- 1) pinned：被保护的消息原样按原顺序放在最前面。
+  for _, index in ipairs(plan.pinned or {}) do
+    local msg = messages[index]
+    if type(msg) == "table" then
+      local copy = {}
+      for key, value in pairs(msg) do copy[key] = value end
+      copy.pin = nil
+      out[#out + 1] = copy
+    end
+  end
+  -- 2) 摘要。
+  out[#out + 1] = summary_message(body, opts.version)
+  -- 3) 保留段。
+  for index = n + 1, #messages do
+    out[#out + 1] = messages[index]
   end
   return out
 end
