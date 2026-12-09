@@ -24,14 +24,35 @@
 local M = {}
 
 -- 上一版真包清单的标题，质量校验照它查。
+-- 八节，每节带一行"题干"。只有标题时模型只看见八个名词，不知道这一节该写什么；
+-- 带上方括号里那句话，八段就变成八道具体的填空题。这段题干照抄 DSH
+-- （packages/compaction/compaction-basic/src/summarizer.ts:36-58）。
 local SECTIONS = {
-  "Primary Request and Intent", "Key Technical Concepts", "Files and Code",
-  "Errors and Fixes", "Pending Jobs", "Current Work", "Next Step", "Critical Context",
+  { name = "Primary Request and Intent",
+    hint = "the user's original and evolving goals; quote verbatim where the exact wording matters" },
+  { name = "Key Technical Concepts",
+    hint = "technologies, frameworks, patterns, and conventions in play" },
+  { name = "Files and Code",
+    hint = "exact path: why it matters, key changes or snippets" },
+  { name = "Errors and Fixes",
+    hint = "error: how it was resolved, plus any related user feedback" },
+  { name = "Pending Jobs",
+    hint = "explicitly requested work not yet completed" },
+  { name = "Current Work",
+    hint = "precisely what was in progress at this checkpoint" },
+  { name = "Next Step",
+    hint = 'the single next action, directly in line with the most recent request, or "(none)"' },
+  { name = "Critical Context",
+    hint = "decisions and their rationale, constraints, user preferences, open questions, data needed to continue" },
 }
 
 local HEADINGS = (function()
   local lines = {}
-  for _, name in ipairs(SECTIONS) do lines[#lines + 1] = "## " .. name end
+  for _, section in ipairs(SECTIONS) do
+    lines[#lines + 1] = "## " .. section.name
+    lines[#lines + 1] = "- [" .. section.hint .. "]"
+    lines[#lines + 1] = ""
+  end
   return table.concat(lines, "\n")
 end)()
 
@@ -203,8 +224,8 @@ end
 -- 结构校验：八段少了一半以上，说明模型没照做 —— 那份摘要下一次没法被"更新"。
 local function structured(text)
   local found = 0
-  for _, name in ipairs(SECTIONS) do
-    if text:find("## " .. name, 1, true) then found = found + 1 end
+  for _, section in ipairs(SECTIONS) do
+    if text:find("## " .. section.name, 1, true) then found = found + 1 end
   end
   return found >= #SECTIONS - 3
 end

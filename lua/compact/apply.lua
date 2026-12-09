@@ -26,12 +26,25 @@ local M = {}
 local MARKER = "[summary of earlier conversation]"
 
 -- 没有这段框，摘要会被续跑的模型当成"用户刚说的话"，然后被反驳或复述一遍。
-local HANDOFF = "Another language model started to solve this problem and produced a "
-  .. "summary of its thinking process. You also have access to the state of the tools "
-  .. "that were used by that language model. Use this to build on the work that has "
-  .. "already been done and avoid duplicating work. Here is the summary produced by "
-  .. "the other language model, use the information in this summary to assist with "
-  .. "your own analysis:"
+--
+-- 最后半句 `without acknowledging this checkpoint` 是最容易漏、也最值钱的一句：
+-- 少了它，下一个模型会先回一句"好的，我看到了之前的摘要"，白烧一次回复。
+-- 措辞照抄 DSH（compaction-basic/src/summarizer.ts:69-70）。
+local HANDOFF = "This is an automatically generated checkpoint condensing an earlier "
+  .. "span of the conversation to free up context. Treat the captured context as "
+  .. "established background and build on it without restating it. Continue the task "
+  .. "directly from the messages that follow, without acknowledging this checkpoint.";
+
+-- 摘要正文的包裹标签。有了它，`previous()` 就能按标签取正文，不用靠"找到那段
+-- 框架文字之后剩下的都是正文"这种脆弱规则。
+local OPEN_TAG = "<compacted-summary>"
+local CLOSE_TAG = "</compacted-summary>"
+
+-- 用标签把正文包起来，顺手把模型自己加的围栏或重复标签去掉。
+local function framed(body)
+  local text = body:gsub("^%s*<compacted%-summary>%s*", ""):gsub("%s*</compacted%-summary>%s*$", "")
+  return OPEN_TAG .. "\n" .. text .. "\n" .. CLOSE_TAG
+end
 
 M.MARKER = MARKER
 M.HANDOFF = HANDOFF
@@ -85,7 +98,7 @@ local function summary_message(body, version)
   local head = version and ("%s v%d"):format(MARKER, version) or MARKER
   return {
     role = "user",
-    content = head .. "\n" .. HANDOFF .. "\n" .. body,
+    content = head .. "\n" .. HANDOFF .. "\n" .. framed(body),
     -- 不 pin：摘要下一轮会被**合并进新的一份**，留着它原样会让历史里同时存在
     -- 新旧两份交接单，内容重叠、还占 token。认出靠 MARKER 前缀，不靠这个字段。
   }
@@ -96,6 +109,17 @@ end
 --- 兼容没有版本号的老摘要（第一次压缩写的就是那种）：当成 v1。
 function M.previous(content)
   if type(content) ~= "string" then return nil end
+  -- 带标签的一律按标签取正文（新格式）。
+  local opening = content:find(OPEN_TAG, 1, true)
+  if opening then
+    local from = opening + #OPEN_TAG
+    local closing = content:find(CLOSE_TAG, from, true)
+    local body = closing and content:sub(from, closing - 1) or content:sub(from)
+    body = body:gsub("^%s+", ""):gsub("%s+$", "")
+    if body == "" then return nil end
+    local version = tonumber(content:match("v(%d+)")) or 1
+    return version, body
+  end
   local version, rest = content:match("^" .. MARKER:gsub("[%[%]]", "%%%0") .. " v(%d+)\n(.*)$")
   if version then
     local handoff_end = rest:find("\n", (rest:find(HANDOFF, 1, true) or 0) + #HANDOFF)
