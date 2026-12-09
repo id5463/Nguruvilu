@@ -1,0 +1,5 @@
+行数: 代码 140 / 注释 16（另有 14 空行，共 170 行）
+
+验证: 用 `./target/debug/ngu.exe --script` 在真 Lua 5.5 里 `require "skills.scan"`，31 条断言全过（`31 passed, 0 failed`），测试脚本在仓库外 `C:\Users\a\AppData\Local\Temp\ngu-scan-test\`，被测文件一行没改。构造 3 个根 / 12 个目录的样本，覆盖：`root/<技能>/SKILL.md` 与多层深路径都能扫到；`name`/`description` 取值、目录名回退、`triggers` 逗号串与 YAML 列表两种写法（含缩进和引号）、`description` 里的冒号与引号、`>-` 折行块标量、BOM+CRLF 文件、无闭合 `---` 的坏文件（当没有 frontmatter，description 空）、`references/` 里的 SKILL.md 不再往下钻、`node_modules` 与 `.git`/点开头目录跳过、非 `SKILL.md` 文件忽略、空 `SKILL.md` 仍列出、根不存在返回空、重复根不重复、根优先级（先到的同名赢，大小写不敏感）、名称排序、路径统一成正斜杠（`\` 与结尾 `/` 的根都认）、`roots` 传字符串自动包一层、传非表报错。`_G` 前后对比 0 泄漏，导出只有 `scan`。另跑真实数据：`I:/nguruvilu/packs` + `I:/nguruvilu/.refs` → 17 个技能 / 0.02 秒，17 个都没有 `triggers:` 字段（旧版这些技能确实一个也没写），description 无一个为空。
+
+没做: 没做去重后仍报告冲突（同名被挤掉的那个直接消失，没有 `collisions`/`skipped` 这类报告，返回值就是任务要求的纯清单）；没读技能正文（只给 path，`select`/`load` 自己去读）；没缓存（每次整树重扫，17 个技能 0.02 秒，不值得）；不含 `license` 等其余 frontmatter 字段；深度硬上限 4 层、`root` 若直接指向一个 `.md` 文件不支持（任务只要求扫 `SKILL.md`，指向文件请传它所在的目录）；`triggers` 里不会做正则或分词，只切成字符串；没提交 git。

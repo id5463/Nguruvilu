@@ -1,0 +1,104 @@
+//! `host.net` — HTTP and server-sent events.
+
+pub mod proxy;
+pub mod request;
+pub mod sse;
+pub mod stream;
+
+pub use request::{request, Request, Response};
+pub use sse::Event;
+pub use stream::stream;
+
+use anyhow::Result;
+use mlua::{Lua, Table};
+
+type Outcome<T> = std::result::Result<T, String>;
+
+fn message(error: anyhow::Error) -> String {
+    format!("{error:#}")
+}
+
+fn parse(lua: &Lua, raw: Table) -> mlua::Result<Request> {
+    let headers = raw
+        .get::<Option<Table>>("headers")?
+        .map(|t| -> mlua::Result<Vec<(String, String)>> {
+            let mut out = Vec::new();
+            for pair in t.sequence_values::<Table>() {
+                let pair = pair?;
+                out.push((pair.get(1)?, pair.get(2)?));
+            }
+            Ok(out)
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let _ = lua;
+    Ok(Request {
+        url: raw.get("url")?,
+        method: raw.get::<Option<String>>("method")?.unwrap_or_else(|| "GET".to_string()),
+        headers,
+        body: raw.get("body")?,
+        timeout: raw.get("timeout")?,
+        idle_timeout: raw.get("idle_timeout")?,
+        proxy: raw.get("proxy")?,
+    })
+}
+
+pub fn install(lua: &Lua, host: &Table) -> Result<()> {
+    let table = lua.create_table()?;
+
+    table.set(
+        "request",
+        lua.create_function(|lua, raw: Table| {
+            let req = parse(lua, raw)?;
+            Ok(request(req).map_err(message).map(|r| {
+                let mut out = lua.create_table().ok();
+                if let Some(ref mut out) = out {
+                    let _ = out.set("status", r.status);
+                    let _ = out.set("body", r.body);
+                }
+                out
+            }))
+        })?,
+    )?;
+
+    // Streaming: the callback has to outlive this call, so it is held in the
+    // Lua registry rather than borrowed. The alternative — passing a borrowed
+    // Function into a `Box<dyn Fn>` — cannot work, because the box makes no
+    // promise about which Lua state it belongs to.
+    table.set(
+        "stream",
+        lua.create_function(|lua, (raw, idle): (Table, Option<u64>)| {
+            let req = parse(lua, raw.clone())?;
+            let callback: mlua::Function = raw.get("on_event")?;
+            let key = lua.create_registry_value(callback.clone())?;
+            let key_for_removal = lua.create_registry_value(callback)?;
+            let state = lua.clone();
+            let result = stream(
+                req,
+                idle,
+                Box::new(move |event| {
+                    let Ok(callback) = state.registry_value::<mlua::Function>(&key) else {
+                        return false;
+                    };
+                    let Ok(row) = state.create_table() else {
+                        return false;
+                    };
+                    if row.set("event", event.event.clone()).is_err()
+                        || row.set("data", event.data.clone()).is_err()
+                    {
+                        return false;
+                    }
+                    matches!(
+                        callback.call::<mlua::Value>(row),
+                        Ok(mlua::Value::Boolean(true)) | Ok(mlua::Value::Nil)
+                    )
+                }),
+            );
+            let _ = lua.remove_registry_value(key_for_removal);
+            Ok(result.map_err(message))
+        })?,
+    )?;
+
+    host.set("net", table)?;
+    Ok(())
+}

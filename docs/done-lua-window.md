@@ -1,0 +1,3 @@
+行数: 代码 56 / 注释 25（另有空行 11，合计 92 行；上限 100 行代码）
+验证: `NGU_LUA=$TEMP/nguwin ./target/debug/ngu.exe`（真 Lua 5.5，脚本在仓库外）→ `34 passed, 0 failed`；覆盖查表/大小写/最长命中/整词边界（`mimosa-7b` 不命中 mimo）/未知回落 32768/`set` 压过表/首尾空白/拒绝 0、999、20000000、1024.5、空 id、字符串，拒绝后不留脏记录/只导出 2 个函数、无全局泄露。`cargo build` **未通过，但与本文件无关**：`host/net.rs` 与 `host/net/mod.rs`、`host/proc.rs` 与 `host/proc/mod.rs` 同时存在（前几批子代理新增），rustc 报 E0761 二义性；Lua 不参与 Rust 编译，删掉旧的两个 `host/net.rs`/`host/proc.rs` 即可
+没做: 没读 `settings.context_window`（`window.of` 只按契约吃 `model` 一个参数，配置成"表之前的一层"要主代理定接口）；没做 `source` 返回值（契约只要 number，猜/事实之分无处可放）；没做持久化（`set` 只记在进程内，跨进程要靠 settings，属别模块）；未提交 git、未删 `tmp/` 验证产物

@@ -1,0 +1,4 @@
+行数: 代码 113 / 注释 51 / 空行 18（总 182），上限 150，余 37
+验证: 整文件 `load()` 语法通过；`ngu --script` 三套驱动共 38 项断言全过（`I:
+guruvilu-v2	mpbridge_test{,2,3}.lua`，桩替 `host.http`）：start 前 emit 入队、start 后按原顺序补齐；publish 返 "busy" 时停手、解堵后从队头续传；溢出 1200 条后队里恰好 510 条正文 + 1 条 error（message 报"已丢弃最旧的 691 条"），且环形队绕回复用格子不会把提示盖到后来入队的正文上；提示送达后再溢出能排一条新的；publish 抛错不打断 emit（只试一次、那行留队、下次补上）；编码坏表点名 ev 当场抛；缺 host.http.serve / host.http.publish 分别点名缺哪个；二次 start、非整数 port、非表 emit、缺 ev 均抛；`_G` 无新增全局；导出只有 start / emit。
+没做: 1) 真 host.http 还不存在（`task-ui-server-http.md` 那边才有），我按下面形状调用并写进文件头：`host.http.serve{host,port} -> {addr}`、`host.http.publish(line) -> true | nil,"busy"`，两者都必须立刻返回——宿主那边要是阻塞，这个桥就白写了；2) 不处理单个客户端慢，只处理整体队列满（分割到每个客户端的背压归宿主的广播频道）；3) 没有 `bridge.stop()`，任务书只要 start/emit，停服务靠进程退出；4) 事件不做 `session` 补齐（`agent.loop` 已经在 emit 时补），不做大小截断（截断会产出不可解析的行，那归宿主）；5) 队列容量写死 512，不接受参数。

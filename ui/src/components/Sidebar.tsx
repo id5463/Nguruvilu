@@ -1,0 +1,168 @@
+import { useEffect, useState } from 'react';
+import type { Session } from '../types';
+
+export type SidebarProps = {
+  sessions: Session[];
+  active: string | null;
+  onOpen: (id: string) => void;
+  onNew: () => void;
+};
+
+const DAY = 86400000;
+
+const CSS = `
+.ngu-sidebar{display:flex;flex-direction:column;gap:14px;height:100%;box-sizing:border-box;
+  min-width:0;padding:12px 10px;overflow-y:auto;
+  background:var(--panel,#141414);border-right:1px solid var(--border,#3a3a3a);color:var(--fg,#e8e8e8)}
+.ngu-sidebar-new{flex:none;width:100%;padding:9px 12px;border:1px solid var(--border,#3a3a3a);
+  border-radius:9px;background:var(--accent,#4c8dff);color:#fff;font:inherit;font-weight:600;
+  cursor:pointer;transition:filter .12s ease}
+.ngu-sidebar-new:hover{filter:brightness(1.1)}
+.ngu-sidebar-new:focus-visible{outline:2px solid var(--accent,#4c8dff);outline-offset:2px}
+.ngu-sidebar-group{display:flex;flex-direction:column;gap:2px}
+.ngu-sidebar-label{margin:0 0 2px;padding:0 4px;font-size:12px;font-weight:600;letter-spacing:.04em;
+  color:var(--muted,#8a8a8a)}
+.ngu-sidebar-item{display:flex;align-items:center;gap:8px;width:100%;min-width:0;padding:8px 10px;
+  border:1px solid transparent;border-radius:8px;background:none;color:inherit;font:inherit;
+  text-align:left;cursor:pointer;transition:background-color .12s ease}
+.ngu-sidebar-item:hover{background:var(--hover,rgba(255,255,255,.06))}
+.ngu-sidebar-item:focus-visible{outline:2px solid var(--accent,#4c8dff);outline-offset:-2px}
+.ngu-sidebar-item[data-active]{background:var(--active,rgba(76,141,255,.16));
+  border-color:var(--accent,#4c8dff)}
+.ngu-sidebar-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ngu-sidebar-meta{flex:none;display:flex;align-items:center;gap:6px;font-size:12px;
+  color:var(--muted,#8a8a8a);font-variant-numeric:tabular-nums}
+.ngu-sidebar-dot{width:7px;height:7px;border-radius:50%;background:var(--ok,#3fb950);
+  box-shadow:0 0 0 3px rgba(63,185,80,.18);animation:ngu-sidebar-pulse 1.4s ease-in-out infinite}
+.ngu-sidebar-empty{padding:12px 6px;font-size:13px;color:var(--muted,#8a8a8a)}
+.ngu-sidebar-toggle{position:fixed;top:12px;left:12px;z-index:32;display:none;align-items:center;
+  padding:7px 10px;border:1px solid var(--border,#3a3a3a);border-radius:9px;
+  background:var(--panel,#141414);color:var(--fg,#e8e8e8);font:inherit;cursor:pointer}
+.ngu-sidebar-toggle:focus-visible{outline:2px solid var(--accent,#4c8dff);outline-offset:2px}
+.ngu-sidebar-scrim{display:none;position:fixed;inset:0;z-index:29;background:rgba(0,0,0,.5)}
+@keyframes ngu-sidebar-pulse{50%{opacity:.45}}
+@media (max-width:767px){
+  .ngu-sidebar-toggle{display:inline-flex}
+  .ngu-sidebar-scrim{display:block}
+  .ngu-sidebar{position:fixed;top:0;bottom:0;left:0;z-index:30;width:min(84vw,300px);
+    transform:translateX(-101%);transition:transform .22s ease;box-shadow:2px 0 24px rgba(0,0,0,.5)}
+  .ngu-sidebar[data-open]{transform:none}
+}
+/* 被 Layout 装进它的抽屉里时，滑出和遮罩已经由外层负责：再来一套就会两层遮罩、
+   且在抽屉关着时浮出一个按钮。CSS 判祖先是唯一的同步判定，不用等挂载。 */
+.nv-sidebar .ngu-sidebar-toggle,
+.nv-sidebar .ngu-sidebar-scrim{display:none}
+.nv-sidebar .ngu-sidebar{position:static;width:100%;transform:none;box-shadow:none}
+@media (prefers-reduced-motion:reduce){
+  .ngu-sidebar{transition:none}
+  .ngu-sidebar-dot{animation:none}
+}
+`;
+
+// 列表记的是「条数」，会话读出来的是数组：两种形状都认，这里只管显示
+function count(s: Session): number {
+  const m: unknown = s.messages;
+  return Array.isArray(m) ? m.length : typeof m === 'number' ? m : 0;
+}
+
+function stamp(s: Session): number {
+  const v: unknown = s.updated_at;
+  const ms = typeof v === 'number' ? v : Date.parse(String(v ?? ''));
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+// 按本地零点折算的天号：时钟是 UTC 字符串，分组却要按用户眼里的「今天」
+function dayNumber(ms: number): number {
+  const d = new Date(ms);
+  d.setHours(0, 0, 0, 0);
+  return Math.round(d.getTime() / DAY);
+}
+
+function groupByDay(sessions: Session[]): { label: string; items: Session[] }[] {
+  const today = dayNumber(Date.now());
+  const buckets = [
+    { label: '今天', items: [] as Session[] },
+    { label: '昨天', items: [] as Session[] },
+    { label: '更早', items: [] as Session[] },
+  ];
+  const sorted = [...sessions].sort((a, b) => stamp(b) - stamp(a));
+  for (const s of sorted) {
+    const day = dayNumber(stamp(s));
+    // 时钟偏差会让「未来」的会话冒出来，归到今天比扔进更早更不奇怪
+    buckets[day >= today ? 0 : day === today - 1 ? 1 : 2].items.push(s);
+  }
+  return buckets.filter((b) => b.items.length > 0);
+}
+
+export function Sidebar({ sessions, active, onOpen, onNew }: SidebarProps) {
+  const [open, setOpen] = useState(false);
+  const close = () => setOpen(false);
+
+  // 抽屉盖住界面时 Esc 要能退出来，否则窄屏上只能靠点遮罩
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open]);
+
+  const groups = groupByDay(sessions);
+
+  return (
+    <>
+      <style>{CSS}</style>
+      <button
+        type="button"
+        className="ngu-sidebar-toggle"
+        aria-label="打开会话列表"
+        aria-expanded={open}
+        onClick={() => setOpen(true)}
+      >
+        ☰
+      </button>
+      {open && <div className="ngu-sidebar-scrim" onClick={close} aria-hidden="true" />}
+      <aside className="ngu-sidebar" data-open={open || undefined} aria-label="会话列表">
+        <div className="ngu-sidebar-group">
+          <button
+            type="button"
+            className="ngu-sidebar-new"
+            onClick={() => {
+              onNew();
+              close();
+            }}
+          >
+            ＋ 新对话
+          </button>
+        </div>
+        {groups.length === 0 && <p className="ngu-sidebar-empty">还没有会话</p>}
+        {groups.map((g) => (
+          <section className="ngu-sidebar-group" key={g.label}>
+            <h2 className="ngu-sidebar-label">{g.label}</h2>
+            {g.items.map((s) => (
+              <button
+                type="button"
+                key={s.id}
+                className="ngu-sidebar-item"
+                data-active={(s.id === active) || undefined}
+                aria-current={s.id === active ? 'true' : undefined}
+                title={s.running ? `${s.title} · 运行中` : s.title}
+                onClick={() => {
+                  onOpen(s.id);
+                  close();
+                }}
+              >
+                <span className="ngu-sidebar-title">{s.title || '未命名会话'}</span>
+                <span className="ngu-sidebar-meta">
+                  {s.running && <span className="ngu-sidebar-dot" role="img" aria-label="运行中" />}
+                  <span>{count(s)} 条</span>
+                </span>
+              </button>
+            ))}
+          </section>
+        ))}
+      </aside>
+    </>
+  );
+}

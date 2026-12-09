@@ -1,0 +1,131 @@
+import { memo, useState, type CSSProperties } from 'react';
+import type { ChatMessage as Msg, Usage } from '../types';
+import Button from './Button';
+import Markdown from './Markdown';
+import ToolRow from './ToolRow';
+
+export type ChatMessageProps = {
+  message: Msg;
+  /** 参数是这条消息的 id，由上层决定是「编辑后另开分支」还是「重新生成」。 */
+  onBranch: (id: string) => void;
+};
+
+// 悬停才浮现动作，但纯行内样式写不出 :hover，所以挂一张样式表；
+// :focus-within 一并算上，否则键盘 Tab 进来的按钮是不可见的（透明）。
+const CSS = `
+.ngu-msg .ngu-msg-actions{opacity:0;transition:opacity .12s ease}
+.ngu-msg:hover .ngu-msg-actions,.ngu-msg:focus-within .ngu-msg-actions{opacity:1}
+@media (hover:none){.ngu-msg .ngu-msg-actions{opacity:1}}
+@media (prefers-reduced-motion:reduce){.ngu-msg .ngu-msg-actions{transition:none}}
+`;
+
+if (typeof document !== 'undefined' && !document.getElementById('ngu-msg-css')) {
+  const sheet = document.createElement('style');
+  sheet.id = 'ngu-msg-css';
+  sheet.textContent = CSS;
+  document.head.appendChild(sheet);
+}
+
+const S: Record<string, CSSProperties> = {
+  wrap: { position: 'relative', padding: '10px 0 2px', minWidth: 0 },
+  wrapUser: { position: 'relative', display: 'flex', flexDirection: 'column', alignItems: 'flex-end', padding: '10px 0 2px', minWidth: 0 },
+  bubble: { maxWidth: 'calc(100% - 48px)', boxSizing: 'border-box', padding: '9px 14px', borderRadius: 16, background: 'var(--code-bg, #f4f4f5)', color: 'var(--fg, #18181b)', fontSize: 15, lineHeight: 1.6, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' },
+  body: { fontSize: 15, lineHeight: 1.65, minWidth: 0 },
+  think: { margin: '0 0 8px', border: '1px solid var(--border, #e4e4e7)', borderRadius: 8, background: 'var(--code-bg, #f4f4f5)' },
+  thinkHead: { display: 'flex', alignItems: 'center', gap: 6, width: '100%', boxSizing: 'border-box', padding: '5px 10px', border: 0, background: 'transparent', color: 'var(--muted, #71717a)', font: 'inherit', fontSize: 12.5, textAlign: 'left', cursor: 'pointer' },
+  thinkBody: { padding: '0 12px 10px', maxHeight: 340, overflowY: 'auto', color: 'var(--muted, #71717a)', fontSize: 13, lineHeight: 1.6, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' },
+  chev: { flex: 'none', display: 'inline-block', fontSize: 10, transition: 'transform .12s ease' },
+  hint: { marginLeft: 'auto', fontSize: 12 },
+  actions: { display: 'flex', alignItems: 'center', gap: 8, marginTop: 6 },
+  usage: { marginTop: 6, color: 'var(--muted, #71717a)', fontSize: 12, fontVariantNumeric: 'tabular-nums' },
+  error: { marginTop: 6, color: 'var(--danger, #dc2626)', fontSize: 13, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' },
+};
+
+// token 动辄上万，界面只需要一个量级；完整数字留在 aria-label 里给读屏。
+const k = (n: number): string => (n >= 1000 ? `${(n / 1000).toFixed(1).replace(/\.0$/, '')}k` : String(n));
+
+const usageLine = (u: Usage): string => {
+  const parts = [`↑ ${k(u.in)}`, `↓ ${k(u.out)}`];
+  if (u.cached > 0) parts.push(`缓存 ${k(u.cached)}`);
+  return parts.join(' · ');
+};
+
+const usageLabel = (u: Usage): string => {
+  const base = `用量：输入 ${u.in}，输出 ${u.out}`;
+  return u.cached > 0 ? `${base}，缓存命中 ${u.cached}` : base;
+};
+
+export const ChatMessage = memo(function ChatMessage({ message, onBranch }: ChatMessageProps) {
+  // 流式思考时正文还没开始，默认展开更好读；历史消息（已有正文）默认折叠。
+  const [openThink, setOpenThink] = useState(() => !message.text);
+  const user = message.role === 'user';
+  const thinking = typeof message.thinking === 'string' ? message.thinking : '';
+  const tools = message.tools ?? [];
+
+  const branch = (
+    <div className="ngu-msg-actions" style={S.actions}>
+      <Button kind="ghost" onClick={() => onBranch(message.id)} title="从这里重写">
+        从这里重写
+      </Button>
+    </div>
+  );
+
+  if (user) {
+    return (
+      <div className="ngu-msg" data-role="user" style={S.wrapUser}>
+        <div style={S.bubble}>{message.text}</div>
+        {message.error ? (
+          <div role="alert" style={S.error}>
+            {message.error}
+          </div>
+        ) : null}
+        {branch}
+      </div>
+    );
+  }
+
+  return (
+    <div className="ngu-msg" data-role={message.role} style={S.wrap}>
+      {thinking !== '' ? (
+        <div style={S.think}>
+          <button
+            type="button"
+            style={S.thinkHead}
+            aria-expanded={openThink}
+            aria-label={`思考内容，${thinking.length} 字，${openThink ? '收起' : '展开'}`}
+            onClick={() => setOpenThink((v) => !v)}
+          >
+            <span style={{ ...S.chev, transform: openThink ? 'rotate(90deg)' : 'none' }} aria-hidden="true">
+              ▶
+            </span>
+            <span>思考</span>
+            <span>{k(thinking.length)} 字</span>
+            <span style={S.hint}>{openThink ? '收起' : '展开'}</span>
+          </button>
+          {openThink ? <div style={S.thinkBody}>{thinking}</div> : null}
+        </div>
+      ) : null}
+      {message.text !== '' ? (
+        <div style={S.body}>
+          <Markdown text={message.text} />
+        </div>
+      ) : null}
+      {tools.map((call) => (
+        <ToolRow key={call.id} call={call} />
+      ))}
+      {message.usage ? (
+        <div style={S.usage} aria-label={usageLabel(message.usage)}>
+          {usageLine(message.usage)}
+        </div>
+      ) : null}
+      {message.error ? (
+        <div role="alert" style={S.error}>
+          {message.error}
+        </div>
+      ) : null}
+      {branch}
+    </div>
+  );
+});
+
+export default ChatMessage;

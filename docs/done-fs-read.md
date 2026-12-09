@@ -1,0 +1,3 @@
+行数: 代码 40 / 注释 10
+验证: `cargo build` 目前**不通过**，但失败点都不在本文件：`host/fs/mod.rs` 声明的 `list`、`write` 两个模块文件还不存在，且 `host/lib.rs` 的 `net`、`proc` 同时有 `.rs` 和 `mod.rs` 两份（E0583 ×2、E0761 ×2）。本文件单独编译干净：`rustc --crate-type lib --emit=metadata -D warnings host/fs/read.rs` → exit 0；另在 `/tmp/readcheck/check.rs` 里挂了个 `#[path]` 测试（未进仓库），4 个 test 全过：整文件读、`(1,0)` 丢末尾半行 `fiv`、`(2,2)` 取 `["two","three"]`、`(9,0)` 空、`(1,3)` 截断、`from=0` 报错、CRLF 去 `\r`、空文件、缺文件报错、非法 UTF-8 报错。`rustfmt --check` 无 diff。
+没做: 没加 `#[cfg(test)]`（测试写在仓库外的临时 crate 里，因为 `host/fs/mod.rs` 现在编不过，仓内测试跑不起来）；没做缓存、路径沙箱、编码转换（按要求）；没加 `read` 的按字节/按范围重载（契约只要两个签名）。

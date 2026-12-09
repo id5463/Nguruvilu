@@ -1,0 +1,3 @@
+行数: 代码 128 / 注释 16（另有空行 16；全文 160 行）
+验证: `NGU_HOME=I:/nguruvilu-v2/tmp/probe-search/home NGU_LUA=I:/nguruvilu-v2/tmp/probe-search/kernel ./target/debug/ngu.exe` → `66 passed, 0 failed`（真 Lua 5.5 + 真 `host.fs` + 真 `host.sq`、真 sqlite 文件；只有 `host.json_decode` 用了临时替身，因为宿主还没实现它）；另查无全局变量泄漏、只导出 `search`。`cargo build` 未通过，但错在 `host/net/request.rs`、`host/net/stream.rs`（21 处 `cannot find module or crate 'reqwest'` + 5 处 `[u8]` 尺寸错误），与本文件无关——需要主代理在 `Cargo.toml` 加 `reqwest`。
+没做: 不是 FTS5（用 `LIKE '%词%'`，索引帮不上忙，几万条以内够用，再大要换 `messages_fts` + 分词器）；不做跨会话排序之外的排序（不按相关度打分）；不做"会话正在写时只索引到最后一个完整行"之外的并发保护（同一 mtime 秒内新增的消息要等下一次写入才进索引）；`scope` 只支持单个 id 或 id 数组，不支持路径/时间范围。

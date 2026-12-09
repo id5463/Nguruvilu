@@ -1,0 +1,3 @@
+- 行数：Button.tsx 23 + Button.module.css 54 = 77（不含注释、空行）
+- 验证：strict + noUnusedLocals 下 `tsc --noEmit` 通过（JSX react-jsx、React 18 类型）；react-dom/server 渲染四种情况（默认 primary / ghost / danger+disabled / 带 title）输出正确，均为 `type="button"` 且类名 `btn <kind>`；postcss 解析 CSS 通过，11 条规则，用到的 token 全在 --bg/--fg/--muted/--border/--accent/--danger/--code-bg 内；焦点环 `.btn:focus-visible`（2px 实线，offset 2px），danger 用 --danger 色，另有 `:focus:not(:focus-visible)` 兜底不抹掉老浏览器默认环。
+- 没做：ghost / danger 的边框与文字对比度未做实测（等 theme.ts 的 token 值定下来再看）；没加 size/iconOnly/loading 等本任务未要求的变体；`ui/` 下还没有 package.json，无法在工程内跑 vite 构建，验证用的是临时目录里的独立 tsconfig（已删除）。

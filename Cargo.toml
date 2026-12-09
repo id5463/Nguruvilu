@@ -1,0 +1,34 @@
+[package]
+name = "ngu"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+
+[[bin]]
+name = "ngu"
+path = "host/main.rs"
+
+[lib]
+name = "ngu_host"
+path = "host/lib.rs"
+
+[dependencies]
+mlua = { version = "0.12", features = ["lua55", "vendored", "send", "async", "serialize"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+tokio = { version = "1", features = ["full"] }
+futures-util = "0.3"
+reqwest = { version = "0.12", features = ["blocking", "stream", "json", "rustls-tls"], default-features = false }
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+# 窗口与内嵌浏览器。只在 host/window.rs 里用，并且只有 Windows/macOS/Linux 桌面
+# 目标会编它 —— 一个只跑 `-p` 的服务器构建不需要这些。
+[target.'cfg(not(target_os = "android"))'.dependencies]
+tao = "0.30"
+wry = "0.47"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

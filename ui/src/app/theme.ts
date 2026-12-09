@@ -1,0 +1,153 @@
+export type Mode = 'light' | 'dark';
+export type Choice = Mode | 'system';
+
+export const NAMES = [
+  '--bg',
+  '--fg',
+  '--muted',
+  '--border',
+  '--accent',
+  '--danger',
+  '--ok',
+  '--code-bg',
+  '--panel',
+  '--hover',
+  '--active',
+] as const;
+
+export type TokenName = (typeof NAMES)[number];
+export type Tokens = Record<TokenName, string>;
+export type Theme = Record<Mode, Tokens>;
+export type Overrides = { [M in Mode]?: Partial<Tokens> };
+
+const BASE: Theme = {
+  light: {
+    '--bg': '#ffffff',
+    '--fg': '#1a1c1f',
+    '--muted': '#6b7280',
+    '--border': '#e3e6ea',
+    '--accent': '#2f6feb',
+    '--danger': '#d33a3a',
+    '--ok': '#1f9254',
+    '--code-bg': '#f5f6f8',
+    '--panel': '#f7f8fa',
+    '--hover': 'rgba(0,0,0,.045)',
+    '--active': 'rgba(47,111,235,.12)',
+  },
+  dark: {
+    '--bg': '#16181c',
+    '--fg': '#e6e8ea',
+    '--muted': '#9aa2ad',
+    '--border': '#2a2e35',
+    '--accent': '#6b9bff',
+    '--danger': '#ff6b6b',
+    '--ok': '#4ec98a',
+    '--code-bg': '#1f2228',
+    '--panel': '#1a1d22',
+    '--hover': 'rgba(255,255,255,.06)',
+    '--active': 'rgba(107,155,255,.16)',
+  },
+};
+
+const KEY = 'ngu.theme';
+const QUERY = '(prefers-color-scheme: dark)';
+
+// 每次都重建一份，避免调用方改了返回的表把默认配色改脏
+export function tokens(over: Overrides = {}): Theme {
+  const build = (mode: Mode): Tokens => {
+    const set = { ...BASE[mode] };
+    const patch = over[mode];
+    if (patch) {
+      for (const name of NAMES) {
+        const value = patch[name];
+        if (typeof value === 'string' && value.trim()) set[name] = value;
+      }
+    }
+    return set;
+  };
+  return { light: build('light'), dark: build('dark') };
+}
+
+const DEFAULT: Theme = tokens();
+
+function mq(): MediaQueryList | null {
+  if (typeof window === 'undefined') return null;
+  const want = window.matchMedia as Window['matchMedia'] | undefined;
+  return want ? want.call(window, QUERY) : null;
+}
+
+function parse(raw: unknown): Choice | null {
+  return raw === 'light' || raw === 'dark' || raw === 'system' ? raw : null;
+}
+
+export function stored(): Choice | null {
+  try {
+    return parse(localStorage.getItem(KEY));
+  } catch {
+    return null; // 隐私模式或禁用存储，退化成跟随系统
+  }
+}
+
+function remember(choice: Choice): void {
+  try {
+    if (choice === 'system') localStorage.removeItem(KEY);
+    else localStorage.setItem(KEY, choice);
+  } catch {
+    /* 存不了就算了，本次会话仍然生效 */
+  }
+}
+
+export function system(handler: (mode: Mode) => void): () => void {
+  const list = mq();
+  if (!list) {
+    handler('light');
+    return () => {};
+  }
+  const pick = (): Mode => (list.matches ? 'dark' : 'light');
+  const fire = (): void => handler(pick());
+  if (typeof list.addEventListener === 'function') {
+    list.addEventListener('change', fire);
+    handler(pick());
+    return () => list.removeEventListener('change', fire);
+  }
+  // 老 Safari 只有 addListener，没有 addEventListener
+  const legacy = list as MediaQueryList & {
+    addListener?: (fn: () => void) => void;
+    removeListener?: (fn: () => void) => void;
+  };
+  legacy.addListener?.(fire);
+  handler(pick());
+  return () => legacy.removeListener?.(fire);
+}
+
+let detach: (() => void) | null = null;
+
+// 两种调用都收：apply(主题表) 和 apply('dark', 主题表)，省得调用方记顺序
+export function apply(first?: Choice | Theme, supplied?: Theme): Mode {
+  const choice: Choice = typeof first === 'string' ? first : (stored() ?? 'system');
+  const theme: Theme = (typeof first === 'object' ? first : supplied) ?? DEFAULT;
+  detach?.();
+  detach = null;
+  const paint = (mode: Mode): void => {
+    const root = document.documentElement;
+    const set = theme[mode];
+    for (const name of NAMES) root.style.setProperty(name, set[name]);
+    root.dataset.theme = mode;
+    root.style.colorScheme = mode; // 让原生滚动条、控件跟着变
+  };
+  let active: Mode = 'light';
+  const track = (mode: Mode): void => {
+    active = mode;
+    paint(mode);
+  };
+  if (choice === 'system') detach = system(track);
+  else track(choice);
+  remember(choice);
+  return active;
+}
+
+export function current(): Choice {
+  return stored() ?? 'system';
+}
+
+export default { tokens, apply, system, stored, current, NAMES };

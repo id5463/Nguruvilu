@@ -1,0 +1,544 @@
+//! `host.http` — the server that puts the kernel on a socket.
+//!
+//! # Two threads, one queue
+//!
+//! Lua is single-threaded and its state may only be touched from the thread
+//! that made it. A conversation blocks for seconds, so serving requests on the
+//! same thread means the browser sees nothing until the model finishes.
+//!
+//! The split:
+//!
+//! * **this thread** — HTTP. It never calls Lua. A prompt goes into a queue;
+//!   polled events come out of another.
+//! * **the kernel thread** — takes a prompt from that queue, runs it, pushes
+//!   events back.
+//!
+//! Nothing crosses except `String`s behind a mutex, which is the only kind of
+//! sharing a single-threaded runtime can do safely.
+//!
+//! # What it does not do
+//!
+//! No TLS, no keep-alive, no chunked responses, no compression. It binds to
+//! loopback and serves one machine's browser.
+
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+
+/// A queue of strings that several threads may touch.
+///
+/// `Condvar` rather than polling: the kernel thread blocks here between
+/// conversations, and a sleep loop would wake it 100 times a second for nothing.
+#[derive(Default)]
+pub struct Queue {
+    items: Mutex<VecDeque<String>>,
+    ready: Condvar,
+}
+
+impl Queue {
+    pub fn push(&self, item: String) {
+        let mut items = self.items.lock().unwrap_or_else(|p| p.into_inner());
+        items.push_back(item);
+        // Cap it: a browser that fires prompts faster than the kernel runs them
+        // would otherwise grow this without bound.
+        if items.len() > 64 {
+            items.pop_front();
+        }
+        self.ready.notify_one();
+    }
+
+    /// Wait up to `wait` for one item.
+    ///
+    /// `None` on timeout, so the caller can do its own housekeeping (log
+    /// rotation, checking a stop flag) instead of blocking forever.
+    pub fn take(&self, wait: Duration) -> Option<String> {
+        let deadline = Instant::now() + wait;
+        let mut items = self.items.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if let Some(item) = items.pop_front() {
+                return Some(item);
+            }
+            let left = deadline.checked_duration_since(Instant::now())?;
+            let (next, timed_out) = self
+                .ready
+                .wait_timeout(items, left)
+                .unwrap_or_else(|p| p.into_inner());
+            items = next;
+            if timed_out.timed_out() && items.is_empty() {
+                return None;
+            }
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+}
+
+/// One line pushed to every connected browser.
+///
+/// # 为什么要一个序号，而不是"已经发了多少条"
+///
+/// 这里以前把"版本号"和"数组下标"当成同一个数：`since` 传进来的是版本号，
+/// 却拿去做 `lines[start..]` 的下标，而缓冲区满了会把最旧的丢掉。结果是累计
+/// 事件一旦超过缓冲区容量，**下标就永远追不上版本号，浏览器再也收不到任何
+/// 新事件**（实测：发 2055 条之后 `since=2050` 返回 0 条，最后 5 条永久丢失）。
+///
+/// 现在每条事件带一个单调递增的 `seq`，`since` 只和 `seq` 比，和长度无关。
+/// 缓冲区丢掉的跨度用 `gap` 明确告诉调用方 —— 静默丢事件是这类 bug 里最难查的
+/// 一种：内核在跑、事件在产生、页面却停在几小时前，而且没有任何地方报错。
+#[derive(Default)]
+struct Inner {
+    /// 最后一条事件的序号。0 表示一条都还没有。
+    head: u64,
+    lines: VecDeque<(u64, String)>,
+}
+
+#[derive(Default)]
+pub struct Bus {
+    inner: Mutex<Inner>,
+    ready: Condvar,
+    /// The last session list the kernel published, as JSON.
+    sessions: Mutex<Vec<u8>>,
+}
+
+/// 缓冲区上限。够一次长回合的追赶，又不至于把内存留给没人读的历史。
+const CAP: usize = 2000;
+
+impl Bus {
+    pub fn push(&self, line: String) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.head += 1;
+        let seq = inner.head;
+        inner.lines.push_back((seq, line));
+        while inner.lines.len() > CAP {
+            inner.lines.pop_front();
+        }
+        // notify_all 而不是 notify_one：SSE 的每条连接都在等同一片内存，
+        // 叫醒一个会让其余的等到心跳超时才发现自己漏了。
+        self.ready.notify_all();
+    }
+
+    /// `from` 之后的事件、当前头序号、以及"有没有断档"。
+    ///
+    /// `gap` 为真表示调用方要的第一条已经被缓冲区丢掉了，它必须重拉状态而不是
+    /// 假装自己看到的还是连续的。
+    pub fn since(&self, from: u64) -> (Vec<String>, u64, bool) {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        Self::collect(&inner, from)
+    }
+
+    fn collect(inner: &Inner, from: u64) -> (Vec<String>, u64, bool) {
+        let oldest = inner.lines.front().map(|(seq, _)| *seq).unwrap_or(inner.head + 1);
+        let gap = from + 1 < oldest;
+        let events = inner
+            .lines
+            .iter()
+            .filter(|(seq, _)| *seq > from)
+            .map(|(_, line)| line.clone())
+            .collect();
+        (events, inner.head, gap)
+    }
+
+    /// 阻塞到 `from` 之后有新事件，或者超时。
+    ///
+    /// 这是 `/events` 能用一条长连接的原因：等在这里的是宿主的条件变量，不是
+    /// 浏览器每 250ms 问一次。超时返回空表示"还没有"，调用方拿去发心跳。
+    pub fn wait_since(&self, from: u64, wait: Duration) -> (Vec<String>, u64, bool) {
+        let deadline = Instant::now() + wait;
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if inner.head > from {
+                return Self::collect(&inner, from);
+            }
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                return (Vec::new(), inner.head, false);
+            };
+            let (next, _) = self
+                .ready
+                .wait_timeout(inner, left)
+                .unwrap_or_else(|p| p.into_inner());
+            inner = next;
+        }
+    }
+
+    /// Replace the published session list. The kernel pushes this whenever it
+    /// finishes a turn, so the next page load sees the new session.
+    pub fn publish_sessions(&self, json: Vec<u8>) {
+        *self.sessions.lock().unwrap_or_else(|p| p.into_inner()) = json;
+    }
+
+    pub fn sessions(&self) -> Vec<u8> {
+        let stored = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        if stored.is_empty() {
+            b"[]".to_vec()
+        } else {
+            stored.clone()
+        }
+    }
+
+    pub fn head(&self) -> u64 {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).head
+    }
+}
+
+pub struct Server {
+    pub bus: Arc<Bus>,
+    pub prompts: Arc<Queue>,
+    listener: TcpListener,
+}
+
+impl Server {
+    pub fn bind(addr: &str) -> Result<Self> {
+        let listener = TcpListener::bind(addr).with_context(|| format!("binding {addr}"))?;
+        Ok(Self {
+            bus: Arc::new(Bus::default()),
+            prompts: Arc::new(Queue::default()),
+            listener,
+        })
+    }
+
+    pub fn port(&self) -> Result<u16> {
+        Ok(self.listener.local_addr()?.port())
+    }
+
+    /// Serve on a background thread and return immediately.
+    ///
+    /// The listener moves with it; this struct is consumed so the caller cannot
+    /// accidentally hold two accept loops on one port.
+    pub fn spawn(self, dist: Option<String>) -> Result<u16> {
+        let port = self.port()?;
+        let bus = Arc::clone(&self.bus);
+        let prompts = Arc::clone(&self.prompts);
+        std::thread::spawn(move || {
+            for stream in self.listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                let bus = Arc::clone(&bus);
+                let prompts = Arc::clone(&prompts);
+                let dist = dist.clone();
+                // One thread per connection is what lets `/api/poll` answer
+                // while a prompt is queued.
+                std::thread::spawn(move || {
+                    let _ = answer(stream, &bus, &prompts, dist.as_deref());
+                });
+            }
+        });
+        Ok(port)
+    }
+}
+
+fn answer(stream: TcpStream, bus: &Bus, prompts: &Queue, dist: Option<&str>) -> Result<()> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+
+    let mut request_line = String::new();
+    reader.read_line(&mut request_line)?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("GET").to_string();
+    let path = parts.next().unwrap_or("/").to_string();
+
+    let mut length = 0usize;
+    loop {
+        let mut header = String::new();
+        if reader.read_line(&mut header)? == 0 {
+            break;
+        }
+        let header = header.trim_end();
+        if header.is_empty() {
+            break;
+        }
+        if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+            length = value.trim().parse().unwrap_or(0);
+        }
+    }
+
+    let mut body = vec![0u8; length];
+    if length > 0 {
+        reader.read_exact(&mut body)?;
+    }
+
+    // 长连接事件流。这是旧内核（`I:\nguruvilu\desktop\src\serve.rs` 的 `sse()`）
+    // 就有的东西，v2 重写时退化成了 250 毫秒轮询，于是流式最快只有 4Hz。
+    // 连接一直开着不占 Lua 线程：Lua 只负责 `host.emit`，拿走的是这里。
+    if path.split('?').next() == Some("/events") {
+        return sse(stream, bus);
+    }
+
+    if path.starts_with("/api/poll") {
+        let since = query_of(&path, "since").and_then(|v| v.parse().ok()).unwrap_or(0);
+        let (lines, head, gap) = bus.since(since);
+        // `version` 仍然是序号而不是"已经发了多少条"，所以前端把上一次拿到的
+        // `version` 原样传回来就是对的 —— 这条接口的语义在 2026-12-09 之前是坏的
+        // （版本号被当数组下标用），换了语义之后老前端不改也能正常工作。
+        let payload = serde_json::json!({ "version": head, "events": lines, "gap": gap });
+        return write_response(
+            stream,
+            200,
+            "application/json; charset=utf-8",
+            payload.to_string().into_bytes(),
+        );
+    }
+
+    if path == "/api/prompt" && method == "POST" {
+        let text = String::from_utf8_lossy(&body).to_string();
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+        if parsed.get("text").and_then(|v| v.as_str()).is_none_or(str::is_empty) {
+            return write_response(
+                stream,
+                400,
+                "application/json; charset=utf-8",
+                "{\"error\":\"text 不能为空\"}".as_bytes().to_vec(),
+            );
+        }
+        // Queued, not run: this thread must stay free to answer the poll that
+        // carries the progress of what it just queued.
+        prompts.push(text);
+        return write_response(
+            stream,
+            200,
+            "application/json; charset=utf-8",
+            "{\"ok\":true,\"queued\":true}".as_bytes().to_vec(),
+        );
+    }
+
+    // Session list is answered from the bus rather than queued: it is a read of
+    // something the kernel already published on `session.list`, and a round trip
+    // through the prompt queue would serialise it behind a running conversation.
+    if path == "/api/sessions" {
+        return write_response(
+            stream,
+            200,
+            "application/json; charset=utf-8",
+            bus.sessions(),
+        );
+    }
+
+    // One session, read straight off disk. The prefix match has to come after the
+    // exact match above, or `/api/sessions` would be treated as an id.
+    if let Some(id) = path.strip_prefix("/api/sessions/") {
+        let id = decode_path_segment(id);
+        let home = std::env::var("NGU_HOME").unwrap_or_else(|_| ".".to_string());
+        return match crate::session_read::read(&home, &id) {
+            Some(read) => write_response(
+                stream,
+                200,
+                "application/json; charset=utf-8",
+                crate::session_read::to_json(&read),
+            ),
+            None => write_response(
+                stream,
+                404,
+                "application/json; charset=utf-8",
+                format!(r#"{{"error":"没有这个会话：{id}"}}"#).into_bytes(),
+            ),
+        };
+    }
+
+    // 停止按钮。翻转那块原子内存而不是排一条消息：按下的人要的是"立刻就停"，
+    // 而排队意味着它得等当前这一轮先跑完 —— 那正是按停止想避免的事。
+    //
+    // 不看 method、不看 body：前端发的是 `POST` 带 `{session}`，但标识是进程级
+    // 的一块内存，服务的是整个进程，所以一条命令行列也一样能用。
+    if path.split('?').next() == Some("/api/cancel") {
+        crate::cancel::shared().request();
+        return write_response(
+            stream,
+            200,
+            "application/json; charset=utf-8",
+            b"{\"ok\":true}".to_vec(),
+        );
+    }
+
+    if path.starts_with("/api/") {
+        return write_response(
+            stream,
+            404,
+            "application/json; charset=utf-8",
+            format!(r#"{{"error":"没有这个路由：{path}"}}"#).into_bytes(),
+        );
+    }
+
+    // Static files, last: a browser asking for the app should cost one read.
+    match dist.and_then(|root| read_static(root, &path, method.as_str())) {
+        Some(bytes) => write_response(stream, 200, content_type(&path), bytes),
+        None => write_response(
+            stream,
+            404,
+            "text/plain; charset=utf-8",
+            b"not found".to_vec(),
+        ),
+    }
+}
+
+/// 把 URL 里的一段解成明文。会话 id 只含字母数字和短横线，但调用方可能把
+/// `%2e%2e` 编码进来 —— 解码是在校验之前，所以解出来的东西还要被 id 规则挡一次。
+fn decode_path_segment(raw: &str) -> String {
+    let mut out = Vec::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn query_of(path: &str, key: &str) -> Option<String> {
+    let query = path.split_once('?')?.1;
+    for pair in query.split('&') {
+        let (name, value) = pair.split_once('=')?;
+        if name == key {
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+fn write_response(mut stream: TcpStream, status: u16, kind: &'static str, bytes: Vec<u8>) -> Result<()> {
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {len}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        reason = reason(status),
+        len = bytes.len()
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(&bytes)?;
+    stream.flush()?;
+    Ok(())
+}
+
+/// 同时挂着的长连接上限。
+///
+/// 每条 `/events` 占一个线程并且一直不结束，而这里没有 tokio 那样的任务调度器
+/// 兜底。旧内核给的是 16（`serve.rs:58` 的 `MAX_SSE_SUBSCRIBERS`），同一台机器
+/// 上一个浏览器标签页算一条，够用；不设上限时"开一百个标签页"就是一百个常驻线程。
+const MAX_SUBSCRIBERS: usize = 16;
+
+static SUBSCRIBERS: AtomicUsize = AtomicUsize::new(0);
+
+/// 一条长连接的席位，Drop 时归还。
+struct Slot;
+
+impl Slot {
+    fn acquire() -> Option<Slot> {
+        if SUBSCRIBERS.fetch_add(1, Ordering::Relaxed) >= MAX_SUBSCRIBERS {
+            SUBSCRIBERS.fetch_sub(1, Ordering::Relaxed);
+            return None;
+        }
+        Some(Slot)
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        SUBSCRIBERS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// `/events`：页面的长连接事件流。
+///
+/// # 形状
+///
+/// 一次头，然后一条一条写；空闲时每 15 秒一个注释帧（`: ping`），让中间的空闲
+/// 代理不会判定连接已死。写失败就是对面走了，直接退出。
+///
+/// # 为什么落后了要说出来
+///
+/// 缓冲区只有 [`CAP`] 条。落后太多时**修不了**，只能告诉页面"你漏了，去重拉"：
+/// 静默跳过会让页面把几小时前的历史当成现在。旧内核的 `event: resync` 就是这个
+/// 意思，这里的语义一致。
+fn sse(mut stream: TcpStream, bus: &Bus) -> Result<()> {
+    let Some(_slot) = Slot::acquire() else {
+        return write_response(
+            stream,
+            503,
+            "text/plain; charset=utf-8",
+            format!("已经有 {MAX_SUBSCRIBERS} 条事件流挂着，先关掉别的标签页\n").into_bytes(),
+        );
+    };
+
+    let head = "HTTP/1.1 200 OK\r\n\
+                Content-Type: text/event-stream\r\n\
+                Cache-Control: no-cache\r\n\
+                Connection: keep-alive\r\n\r\n";
+    stream.write_all(head.as_bytes())?;
+    stream.flush()?;
+
+    // 起点是"现在"：连上的页面自己会拉一次会话，不该被灌一缓冲区旧事件。
+    let mut last = bus.head();
+    loop {
+        let (lines, head, gap) = bus.wait_since(last, Duration::from_secs(15));
+        if gap {
+            let frame = format!("event: resync\ndata: {{\"version\":{head}}}\n\n");
+            if stream.write_all(frame.as_bytes()).is_err() {
+                break;
+            }
+            last = head;
+        } else if lines.is_empty() {
+            if stream.write_all(b": ping\n\n").is_err() {
+                break;
+            }
+        } else {
+            for line in lines {
+                last += 1;
+                let frame = format!("id: {last}\ndata: {line}\n\n");
+                if stream.write_all(frame.as_bytes()).is_err() {
+                    return Ok(());
+                }
+            }
+        }
+        if stream.flush().is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        204 => "No Content",
+        400 => "Bad Request",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        500 => "Internal Server Error",
+        _ => "OK",
+    }
+}
+
+fn content_type(path: &str) -> &'static str {
+    if path.ends_with(".js") {
+        "text/javascript; charset=utf-8"
+    } else if path.ends_with(".css") {
+        "text/css; charset=utf-8"
+    } else if path.ends_with(".html") || path == "/" {
+        "text/html; charset=utf-8"
+    } else if path.ends_with(".svg") {
+        "image/svg+xml"
+    } else if path.ends_with(".json") {
+        "application/json; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+fn read_static(root: &str, path: &str, _method: &str) -> Option<Vec<u8>> {
+    let relative = path.split('?').next()?.trim_start_matches('/');
+    let relative = if relative.is_empty() { "index.html" } else { relative };
+    // No `..`: a request is not allowed to name a file outside the build.
+    if relative.contains("..") {
+        return None;
+    }
+    std::fs::read(std::path::Path::new(root).join(relative)).ok()
+}

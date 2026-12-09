@@ -1,0 +1,5 @@
+行数: 代码 21 / 注释 5
+
+验证: 本仓库 `cargo build` 跑不通，不是我这份文件的问题 —— `host/fs/mod.rs` 声明了 `list`/`write` 子模块但 `host/fs/list.rs`、`host/fs/write.rs` 还不存在（别的子代理的活），另外 `host/net.rs` 与 `host/net/mod.rs`、`host/proc.rs` 与 `host/proc/mod.rs` 同时存在报 E0761。报错里没有一行指向 `host/fs/hash.rs`。所以我把这份文件单独拷到 `C:\Users\a\AppData\Local\Temp\hashcheck` 建了个只依赖 anyhow 的小 crate 验证：`cargo build --offline` 和 `cargo clippy --offline` 都是 0 warning 0 error；然后用 python 独立实现 FNV-1a 当 oracle，对 0/1/7/56/1024/65535/65536/65537/200000 字节九个文件（跨 64 KiB 缓冲区边界）逐个比对，9/9 一致；公开向量也对上了：`""` → `cbf29ce484222325`、`"a"` → `af63dc4c8601ec8c`、`"hello"` → `a430d84680aabd0b`、`"foobar"` → `85944171f73967e8`。不存在的文件返回 `Err`，消息里带路径和 os error 2。
+
+没做: 1) 契约 3.1 第 56 行写的是 `hash(path) -- sha256 hex`，本任务书要求 FNV-1a 64 —— 两者冲突，我按任务书做了 FNV-1a，**契约那一行需要主代理改**，否则章节 `docs/done-fs.md` 里"hash 是真 SHA-256"的说法和现在的实现对不上。2) 没引任何依赖，`Cargo.toml` 不用动。3) `host/fs/mod.rs` 的 `pub mod hash; pub use hash::hash;` 已经存在，我没碰它，编译期接线等别的模块补齐后自然生效。4) 没写 `#[cfg(test)]`：任务书只给了 60 行预算，测试放进去就超，验证用的外部 oracle 见上。

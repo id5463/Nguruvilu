@@ -1,0 +1,3 @@
+行数：150 行（不含注释 3、空行 9；总数 161）—— 只写了 `ui/src/components/Layout.tsx`，内联 `<style>` 里放全部 CSS（不新增 .module.css 文件），无 float、无 position/absolute。
+验证：`tsc --strict --noEmit` 通过；无头 Chrome + CDP 实量 1400/900/767/480/360 五档：≥768 为 `260px | 自适应 | 300px`（不给 details 时变 `260px | 自适应`），<768 时侧栏 280px 从左侧滑入、右栏 300px 从右侧滑入，同占 "main" 网格区、靠 z-index 压在遮罩上；点遮罩/Esc/再点按钮均可关闭，抽屉关闭时内容 visibility:hidden 且不可 Tab 到；侧栏、主区、右栏各自独立滚动，页面本身不滚动；主区超高内容可滚动（修过一次：外层如加 flex-column 会把子元素压扁，故拆出 .nv-main-inner）。抽屉开合受控/非受控两种用法都测过。
+没做：没接路由/断点持久化（未传 width 变化自动关抽屉）、没有焦点陷阱与关闭后焦点归还、抽屉滑入动画只做 transform+visibility（未做 inert 属性）、未在真实 Vite 工程里跑（仓库 ui/ 还没有 package.json/tsconfig/vite，是在临时目录单独过的编译与浏览器验证）。

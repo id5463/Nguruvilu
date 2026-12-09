@@ -1,0 +1,3 @@
+行数: 代码 107 / 注释 20
+验证: 跑了 `./target/debug/ngu.exe --script I:/opencode-tmp/provtest/test.lua`，输出 `90 checks passed`，退出码 0（Lua 5.5，仓外测试脚本，仓库里只多了 `lua/llm/providers.lua`）。覆盖：9 家齐全且顺序固定、每家的 id/name/base_url/api/env_keys/models 形状、每家声明的 `api` 在 `lua/llm/api/<api>.lua` 真有文件、`get` 忽略大小写与首尾空格、空名/nil/未知厂商都报错且未知名字的错误里列出全部 id、`get` 与 `list` 每次返回副本（改返回值不影响下一次）、azure 的 base_url 故意为空且 env_keys 有多条、anthropic 走 `anthropic-messages`、模块加载前后 `_G` 键集合不变（无全局泄漏）。
+没做: 没做 API 实测（一个 key 都没有，也没有可打的端点）；`models` 只是常用几项、手抄自文档而非自动发现（真正的列表要 `/models` 接口，属 `llm.provider`）；azure 只声明成 `openai-completions`——它的 `api-version` 查询参数、按部署名拼路径都还没表达，`llm.provider` 落地时会缺一块；google 走的是 Google 的 OpenAI 兼容端点而不是原生 generateContent；没加 `openrouter` 等其余厂商，也没加从 `env_keys` 里真去读 `host.env` 的逻辑（宿主目前没有 `host.env`）。

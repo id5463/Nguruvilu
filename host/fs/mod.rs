@@ -1,0 +1,75 @@
+//! `host.fs` — bytes in, bytes out. Nothing here knows what a session or a pack is.
+
+pub mod hash;
+pub mod list;
+pub mod read;
+pub mod write;
+
+pub use hash::hash;
+pub use list::{list, Entry};
+pub use read::{read, read_lines};
+pub use write::{append, mkdirp, remove, write};
+
+use anyhow::Result;
+use mlua::{Lua, Table};
+
+/// The inner `Err` becomes Lua's `nil, err` pair; the outer one is reserved for
+/// "Lua itself failed to build the value", which really is a thrown error. A
+/// missing file must not throw — the kernel decides per call whether that is fatal.
+type Outcome<T> = std::result::Result<T, String>;
+
+fn message(error: anyhow::Error) -> String {
+    format!("{error:#}")
+}
+
+fn outcome<T>(result: Result<T>) -> mlua::Result<Outcome<T>> {
+    Ok(result.map_err(message))
+}
+
+pub fn install(lua: &Lua, host: &Table) -> Result<()> {
+    let table = lua.create_table()?;
+
+    table.set("read", lua.create_function(|_, path: String| outcome(read(&path)))?)?;
+    table.set(
+        "read_lines",
+        lua.create_function(|lua, (path, from, count): (String, Option<usize>, Option<usize>)| {
+            let lines = match read_lines(&path, from.unwrap_or(1), count.unwrap_or(0)) {
+                Ok(lines) => lines,
+                Err(error) => return Ok(Err(message(error))),
+            };
+            let out = lua.create_table()?;
+            for (index, line) in lines.iter().enumerate() {
+                out.set(index + 1, line.as_str())?;
+            }
+            Ok(Ok(out))
+        })?,
+    )?;
+    table.set("write", lua.create_function(|_, (path, text): (String, String)| outcome(write(&path, &text).map(|()| true)))?)?;
+    table.set("append", lua.create_function(|_, (path, text): (String, String)| outcome(append(&path, &text).map(|()| true)))?)?;
+    table.set("exists", lua.create_function(|_, path: String| Ok(std::path::Path::new(&path).exists()))?)?;
+    table.set(
+        "list",
+        lua.create_function(|lua, dir: String| {
+            let entries = match list(&dir) {
+                Ok(entries) => entries,
+                Err(error) => return Ok(Err(message(error))),
+            };
+            let out = lua.create_table()?;
+            for (index, entry) in entries.iter().enumerate() {
+                let row = lua.create_table()?;
+                row.set("name", entry.name.as_str())?;
+                row.set("is_dir", entry.is_dir)?;
+                row.set("size", entry.size)?;
+                row.set("mtime", entry.mtime)?;
+                out.set(index + 1, row)?;
+            }
+            Ok(Ok(out))
+        })?,
+    )?;
+    table.set("remove", lua.create_function(|_, path: String| outcome(remove(&path).map(|()| true)))?)?;
+    table.set("mkdirp", lua.create_function(|_, path: String| outcome(mkdirp(&path).map(|()| true)))?)?;
+    table.set("hash", lua.create_function(|_, path: String| outcome(hash(&path)))?)?;
+
+    host.set("fs", table)?;
+    Ok(())
+}

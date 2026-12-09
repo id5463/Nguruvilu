@@ -1,0 +1,395 @@
+-- 命令行入口：把内核装配成能跑一轮的东西，然后把参数交给 cli.run。
+--
+-- init.lua 只负责"把模块都 require 进来"，它不知道一次对话需要什么。
+-- 需要哪些依赖、按什么顺序接线，是命令行这个场景的事。
+
+local M = {}
+
+local function need(name)
+  local module = package.loaded[name]
+  if module == nil then
+    local ok, loaded = pcall(require, name)
+    if not ok then
+      error(("cli.main: 内核缺少模块 %q"):format(name), 0)
+    end
+    module = loaded
+  end
+  return module
+end
+
+--- settings 查询函数。优先级：命令行 > 环境变量 > 设置文件。
+---
+--- 命令行那一层必须在这里叠上去：`settings.load` 只读文件，让它知道参数就得把
+--- 参数解析塞进 settings —— 那是耦合。
+local function settings_for(flags)
+  local settings = need("settings")
+  settings.load(host.home)
+
+  local overrides = {
+    model = flags.model or host.env("NGU_MODEL"),
+    base_url = flags.base_url or host.env("NGU_BASE_URL"),
+    -- `--api-key` 在 `cli/args.lua` 里落进 `flags.api_key`，而这里以前只读
+    -- `flags.key`：那个键根本没有旗子会写，于是 `--api-key` 被静默丢掉。
+    api_key = flags.key or flags.api_key or host.env("NGU_API_KEY")
+      or host.env("OPENAI_API_KEY"),
+  }
+  if not overrides.api_key then
+    overrides.api_key = settings.read("api_key")
+  end
+
+  return function(key)
+    local given = overrides[key]
+    if given ~= nil then
+      return given
+    end
+    return settings.read(key)
+  end
+end
+
+--- 当前是哪一段对话。包的分层（`pack.scope`）靠它决定读哪一层的账本。
+local function session_id()
+  local scope = package.loaded["pack.scope"]
+  if type(scope) == "table" and type(scope.session) == "function" then
+    local ok, id = pcall(scope.session)
+    if ok and type(id) == "string" then return id end
+  end
+  local env = type(host.env) == "function" and host.env("NGU_SESSION") or nil
+  return type(env) == "string" and env or nil
+end
+
+--- 这段对话看得见哪些包：`--packs none|all|a,b`，`--bare` 等于 none。
+---
+--- # 为什么必须读它
+---
+--- `--packs` / `--bare` 在 `cli/args.lua` 里一直被解析、却从来没人读过，于是
+--- `agent.spawn` 和 v2-delegate 传给子进程的 `--bare --packs none` 完全无效：
+--- 子代理会连带父进程装配的所有包一起起一遍。这是"派出去一个干净的子代理"
+--- 这件事一直不成立的原因。
+local function packs_of(flags)
+  if flags.bare then return "none" end
+  local raw = flags.packs
+  if type(raw) == "table" then raw = raw[#raw] end
+  if type(raw) ~= "string" then return "all" end
+  raw = raw:gsub("^%s+", ""):gsub("%s+$", "")
+  if raw == "" or raw == "all" then return "all" end
+  if raw == "none" then return "none" end
+  local list = {}
+  for name in raw:gmatch("[^,]+") do
+    list[#list + 1] = (name:gsub("^%s+", ""):gsub("%s+$", ""))
+  end
+  return #list > 0 and list or "all"
+end
+
+--- 工具表：基础工具（read/write/edit/bash/read_skill）+ 包里装的工具。
+---
+--- 冻结在回合开头（契约 §2）：中途换表会让模型已经看到的调用对不上号。
+--- 必须放进 `package.loaded`，因为 `cli.run` 按名字从那里取——两处不是同一个
+--- 对象的话，模型会看到一个空工具表，而且不会有任何报错。
+local function tools_for(flags)
+  local registry = need("tools.registry")
+  if type(registry.reset) == "function" then
+    registry.reset()
+  end
+  for _, def in ipairs(need("tools.builtin").all()) do
+    registry.register(def)
+  end
+
+  -- 装着的包把工具挂到同一张表上。接不上就说出来：装了包却看不到工具，是包装
+  -- 系统里最贵的那种静默失败（实测过：26 个包目录躺着、模型一个包工具都没有）。
+  local mode = packs_of(flags or {})
+  if mode ~= "none" and package.loaded["pack.load"] then
+    local ok, report = pcall(package.loaded["pack.load"].load, {
+      registry = registry,
+      session = session_id(),
+      only = type(mode) == "table" and mode or nil,
+    })
+    if not ok then
+      io.stderr:write("[packs] 装载失败：" .. tostring(report) .. "\n")
+    elseif type(report) == "table" then
+      for _, line in ipairs(package.loaded["pack.load"].summary(report)) do
+        io.stderr:write(line .. "\n")
+      end
+    end
+  end
+
+  package.loaded["tools"] = registry
+  return registry
+end
+
+local function system_for(get)
+  local parts = {}
+  local soul = get("soul")
+  if type(soul) == "string" and soul ~= "" then
+    parts[#parts + 1] = soul
+  end
+  parts[#parts + 1] = "你可以调用工具来读写文件、执行命令。用最小必要的工具完成任务。"
+
+  -- 技能清单挂在这里而不是 `context.build`：真正发出去的系统提示是这条路径拼的
+  -- （cli.run → agent.loop → llm.stream 的 `system`），`context.build` 目前没有
+  -- 调用方。写进没人读的地方，技能会一直是"装了但不进提示词"。
+  --
+  -- 只放 name + description：正文由模型用 `read_skill` 按需读（渐进披露第二级）。
+  local scanned, scan = {}, need("skills.scan")
+  if type(scan) == "table" and type(scan.scan) == "function" then
+    local ok, list = pcall(scan.scan, type(scan.roots) == "function" and scan.roots() or {})
+    if ok and type(list) == "table" then scanned = list end
+  end
+  local section = need("skills.prompt").render(scanned)
+  if section then
+    parts[#parts + 1] = section
+  end
+  local text = table.concat(parts, "\n\n")
+
+  -- 包可以整段改写系统提示词：`dispatch` 上有一条 `system.prompt` 就用它的返回值。
+  -- 人格、注入、语言约束这三件事在旧版都走这条路，v2 里拼提示词的地方只有这里，
+  -- 所以钩子也只挂这里。
+  local dispatch = package.loaded["dispatch"]
+  if type(dispatch) == "table" and type(dispatch.has) == "function"
+    and dispatch.has("system.prompt") and type(dispatch.call) == "function" then
+    local ok, replaced = pcall(dispatch.call, "system.prompt", { text = text, get = get })
+    if ok and type(replaced) == "string" and replaced ~= "" then
+      return replaced
+    end
+  end
+  return text
+end
+
+--- 开一个窗口，里面是 loopback 上的界面。
+---
+--- # 两件事必须同时进行
+---
+--- 窗口的事件循环要占着主线程，而内核这边只有主线程能碰 Lua。所以对话循环
+--- 不能"在窗口之前跑完"，也不能"在另一个线程上跑"——它得在窗口的事件之间
+--- 往前走。`host.window` 每 16 毫秒叫一次 `tick`，那就是它的时间片。
+---
+--- 一次 `tick` 只做一件小事：队列里有活就取一个出来跑，没有就立刻返回。
+--- 跑一轮对话可能要几十秒，那期间的 `tick` 会重入——所以用 `busy` 挡住，
+--- 不然同一个会话会被跑两遍。
+function M.window(flags)
+  local port = host.serve { addr = "127.0.0.1:0", dist = flags.dist or "ui/dist" }
+  if not port then
+    io.stderr:write("cli.main: 起不了 HTTP 服务")
+    io.stderr:write("\n")
+    return 1
+  end
+
+  -- 启动时先发一次会话列表：第一个打开页面的人不该看到空列表。
+  M.publish()
+
+  local busy = false
+  local tick = function()
+    if busy then return end
+    busy = true
+    local ok, err = pcall(M.handle_prompt, flags)
+    busy = false
+    if not ok then
+      io.stderr:write("cli.main: 这一轮出错: " .. tostring(err))
+      io.stderr:write("\n")
+    end
+  end
+
+  host.window(("http://127.0.0.1:%d/"):format(port), "Nguruvilu", tick)
+  return 0
+end
+
+--- 把当前会话列表推给 HTTP 线程。
+---
+--- 推送而不是查询：`/api/sessions` 由 HTTP 线程回答，而它碰不到 Lua。
+function M.publish()
+  local ok, list = pcall(function() return need("session").list() end)
+  if ok and type(list) == "table" then
+    host.publish_sessions(host.json_encode(list))
+  else
+    io.stderr:write("[serve] 读不了会话列表")
+    io.stderr:write("\n")
+  end
+end
+
+--- 跑掉队列里的一条 prompt。队列空着就立刻返回 false。
+---
+--- 窗口那个 tick 和 serve 那个死循环都叫它，所以它自己不能带状态：一轮对话
+--- 跑多久，这里就阻塞多久，调用方负责别重入。
+---
+--- `wait_ms` 是"没活的时候在宿主里等多久"。窗口的 tick 必须给 0（它占着事件
+--- 循环，多等一毫秒界面就卡一帧）；`--serve` 给一个正数，让等待落在宿主的条件
+--- 变量上而不是 Lua 的空转上 —— 以前这里恒为 0，于是服务一启动就把一整颗 CPU
+--- 烧在"没有活"这件事上（实测空闲 101% 单核）。
+function M.handle_prompt(flags, wait_ms)
+  local raw = host.next_prompt(wait_ms or 0)
+  if not raw then return false end
+
+  local runner = need("cli.run")
+  local get = settings_for(flags)
+
+  local ok, body = pcall(host.json_decode, raw)
+  if not (ok and type(body) == "table" and type(body.text) == "string") then
+    return false
+  end
+
+  local run_ok, run_err = pcall(runner.run, {
+    prompt = body.text,
+    session = body.session,
+    settings = get,
+    -- 停止按钮的读端。宿主的 `/api/cancel` 翻转一块原子内存，这里每一帧问一次；
+    -- 循环在两次请求之间、两段流之间、每个工具之间都会问，所以按下去之后的下一步
+    -- 就停，而不是等这一轮跑完。
+    cancel = function() return host.cancelled() end,
+    deps = {
+      message = need("message"),
+      llm = need("llm"),
+      tools = tools_for(),
+      ["session.append"] = need("session.append"),
+    },
+    -- 函数而不是字符串：`agent.loop` 在包集合变化时会再问一次（对话中途换包）。
+    system = function() return system_for(get) end,
+    model = get("model"),
+    -- 代际号变了就重建工具表：`tools_for` 会 reset 再重新装一遍包的工具。
+    refresh = function() tools_for(flags) end,
+    on_event = function(event)
+      -- 终端那份由 cli.run 内部渲染，这里只推给浏览器：两处都调会让每行打两遍。
+      local emit_ok, emit_err = pcall(host.emit, host.json_encode(event))
+      if not emit_ok then
+        io.stderr:write("[serve] emit 失败: " .. tostring(emit_err))
+        io.stderr:write("\n")
+      end
+    end,
+  })
+  if not run_ok then
+    host.emit(host.json_encode({ ev = "error", message = tostring(run_err) }))
+  end
+
+  -- 每轮之后刷新：新会话要出现在列表里。
+  M.publish()
+  return true
+end
+
+--- 起 HTTP 服务，然后在这个线程上等活干。
+---
+--- # 为什么是这个形状
+---
+--- Lua 状态只能由创建它的线程碰，所以 HTTP 在宿主的另一个线程上跑，它不调
+--- Lua：prompt 进队列，事件出队列，中间只过字符串。这个线程从 `host.next_prompt`
+--- 拉一条，跑完，再拉下一条。对话阻塞的是这里，浏览器那边照样能轮询进度。
+function M.serve(flags)
+  local addr = type(flags.serve) == "string" and flags.serve or "127.0.0.1:8765"
+  local port = host.serve { addr = addr, dist = flags.dist or "ui/dist" }
+  if not port then
+    io.stderr:write("cli.main: 起不了 HTTP 服务 " .. addr)
+    io.stderr:write("\n")
+    return 1
+  end
+
+  print(("服务在 http://127.0.0.1:%d/"):format(port))
+  print("Ctrl+C 结束")
+
+  -- 启动时先发一次：第一个打开页面的人不该看到空列表。
+  M.publish()
+
+  -- 等活的时候把等待交给宿主的条件变量（`Queue::take` 里是 `wait_timeout`），
+  -- 而不是自己 while 空转：宿主的实现里，等 0 毫秒就是立刻返回，于是这个循环
+  -- 会以 CPU 能做到的最快速度重复问"有活吗"——实测空闲时占满一个核。
+  -- 500 毫秒只是"没有活时最长睡多久"，有活立刻醒，所以它不影响响应速度。
+  while true do
+    M.handle_prompt(flags, 500)
+  end
+end
+
+--- 装配并跑一次对话。返回退出码。
+function M.run(argv)
+  local args = need("cli.args")
+
+  local ok_args, parsed = pcall(args.args, argv)
+  if not ok_args then
+    io.stderr:write(tostring(parsed), "\n")
+    return 2
+  end
+
+  if parsed.command == "version" then
+    print(("ngu 0.1.0 / %s / %s-%s"):format(_VERSION, host.os, host.arch))
+    return 0
+  end
+
+  -- 设置相关。这两条必须排在窗口和 `-p` 之前：它们不跑对话，掉了进去就会
+  -- 报"没有问题可答"，而那看起来像命令没写对，其实是没有实现。
+  if parsed.command == "config" then
+    return need("cli.config").run(parsed.positionals or {}, parsed.flags)
+  end
+
+  if parsed.command == "doctor" then
+    return need("cli.doctor").run(parsed.flags)
+  end
+
+  -- `pack` 是唯一一条既不改设置、也不跑对话的命令：它改的是"哪段对话看得见哪个包"。
+  -- 排在窗口和 `-p` 之前，原因和 config/doctor 一样——掉的进去就是一句"没有问题可答"。
+  if parsed.command == "pack" then
+    return need("cli.pack").run(parsed.positionals or {}, parsed.flags)
+  end
+
+  -- `--serve` 是另一条路：不跑一轮对话，起服务让浏览器连上来。
+  if parsed.flags.serve ~= nil then
+    return M.serve(parsed.flags)
+  end
+
+  -- 没有命令、没有问题、没有 `--serve`：开窗口。
+  --
+  -- 这是双击启动走的那条路。窗口是套在 loopback 地址上的一层壳，所以界面和
+  -- 浏览器里看到的是同一份东西，不存在"窗口版和网页版行为不同"这种问题。
+  if parsed.flags.prompt == nil and parsed.command == nil then
+    return M.window(parsed.flags)
+  end
+
+  local get = settings_for(parsed.flags)
+
+  local prompt = parsed.flags.prompt
+  if prompt == nil or prompt == "-" then
+    prompt = io.stdin:read("a")
+  end
+  if prompt == nil or prompt == "" then
+    io.stderr:write("cli.main: 没有问题可答（用 -p 或从 stdin 给）\n")
+    return 2
+  end
+
+  local runner = need("cli.run")
+
+  -- `--json` 走另一条渲染路：一行一个事件，stdout 只留给它们。
+  --
+  -- 派子代理的程序要的是 session_id 和结果，不是给人看的排版。没有这条，
+  -- 调用方只能正则去刮 `session xxx closed` 那种句子，而那正是刚才两个
+  -- worker 拿不到 session 的原因 —— 它们连这句话都没等到。
+  local sink
+  if parsed.flags.json then
+    sink = function(event)
+      io.stdout:write(host.json_encode(event), "\n")
+      io.stdout:flush()
+    end
+  end
+
+  local result = runner.run {
+    prompt = prompt,
+    session = parsed.flags.session,
+    settings = get,
+    deps = {
+      message = need("message"),
+      llm = need("llm"),
+      tools = tools_for(),
+      ["session.append"] = need("session.append"),
+    },
+    -- 函数而不是字符串：`agent.loop` 在包集合变化时会再问一次（对话中途换包）。
+    system = function() return system_for(get) end,
+    model = get("model"),
+    -- 代际号变了就重建工具表：`tools_for` 会 reset 再重新装一遍包的工具。
+    refresh = function() tools_for(flags) end,
+    on_event = sink,
+    quiet = parsed.flags.json == true,
+  }
+  -- 一次性 CLI 跑完就把包起的服务器收掉：中继进程攥着控制台，
+  -- 让命令"打完了却退不出去"。--serve / 窗口不这么干，它们的服务器要活着。
+  local client = package.loaded["mcp.client"]
+  if type(client) == "table" and type(client.stop_all) == "function" then
+    pcall(client.stop_all)
+  end
+
+  return type(result) == "number" and result or 0
+end
+
+return M

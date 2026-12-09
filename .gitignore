@@ -1,0 +1,9 @@
+target/
+*.exe
+*.pdb
+*.dSYM
+.DS_Store
+node_modules/
+dist/
+*.log
+tmp/

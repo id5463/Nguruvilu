@@ -1,0 +1,3 @@
+行数: 代码 200 / 注释 31
+验证: 用真 Lua 5.5（`NGU_LUA` 指最小内核跑 `./target/debug/ngu.exe`）。`tmp/ctx-build/test.lua` 31 passed / 0 failed，覆盖：人格+任务条+技能目录进 prefix、技能按名排序、规则命中 `pdf` 进 tail、`enabled=false` 跳过、组内只留重成员、`activated` 带名字、人格与任务条在 `budget_percent=0` 时仍注入而普通规则全拒、`used` 只计非 exempt、`bare`/`skills_routed` 关掉技能、无 `missions/` 时不报错、opts 非表时报错。另跑 `tmp/ctx-build/budget.lua`：`budget_percent=0` → `tail:0 used:0`；`=100` → `tail:3 used:14`，组内 `重` 胜 `轻`。`loadfile` 语法 OK，无全局变量泄漏。
+没做: 递归激活（旧版 `max_recursion` 链式触发）与 `scan_scope` 没搬，任务只要四个来源；`at_depth`/`role` 深度注入没做，返回形状只有 `prefix`/`tail`；技能扫描与选择在 `skills.scan`/`skills.select`，本文件只渲染传入列表；`host.json_decode` 尚未被 `host/lua.rs` 挂上，真机运行时 `read_json` 走 `pcall` 兜底、规则文件暂时读不到——这是宿主缺口，不在本文件边界内。

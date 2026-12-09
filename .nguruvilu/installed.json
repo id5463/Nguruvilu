@@ -1,0 +1,83 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "kind": "plugin",
+      "id": "documents",
+      "source": "plugin:bin/ngu-documents",
+      "path": "C:\\Users\\a\\.nguruvilu\\packs\\documents-1.0.0\\bin/ngu-documents.exe",
+      "scope": "global",
+      "pack": "documents-1.0.0",
+      "installed_at": "2026-11-26T00:56:03.411Z"
+    },
+    {
+      "kind": "mcp",
+      "id": "ticket",
+      "source": "stdio:node bin/ticket-mcp.mjs",
+      "scope": "session",
+      "pack": "greatwall-dev-1.1.0",
+      "installed_at": "2026-11-26T00:56:03.445Z"
+    },
+    {
+      "kind": "skill",
+      "id": "ticket-protocol",
+      "source": "C:\\Users\\a\\.nguruvilu\\packs\\greatwall-dev-1.1.0\\skills",
+      "path": "C:\\Users\\a\\.nguruvilu\\packs\\greatwall-dev-1.1.0\\skills",
+      "scope": "session",
+      "pack": "greatwall-dev-1.1.0",
+      "installed_at": "2026-11-26T00:56:03.446Z"
+    },
+    {
+      "kind": "skill",
+      "id": "ticket-review",
+      "source": "C:\\Users\\a\\.nguruvilu\\packs\\greatwall-dev-1.1.0\\skills",
+      "path": "C:\\Users\\a\\.nguruvilu\\packs\\greatwall-dev-1.1.0\\skills",
+      "scope": "session",
+      "pack": "greatwall-dev-1.1.0",
+      "installed_at": "2026-11-26T00:56:03.448Z"
+    },
+    {
+      "kind": "plugin",
+      "id": "long-horizon",
+      "source": "plugin:bin/ngu-long-horizon",
+      "path": "C:\\Users\\a\\.nguruvilu\\packs\\long-horizon-1.0.0\\bin/ngu-long-horizon.exe",
+      "scope": "global",
+      "pack": "long-horizon-1.0.0",
+      "installed_at": "2026-11-26T00:56:03.562Z"
+    },
+    {
+      "kind": "skill",
+      "id": "mission-protocol",
+      "source": "C:\\Users\\a\\.nguruvilu\\packs\\long-horizon-1.0.0\\skills",
+      "path": "C:\\Users\\a\\.nguruvilu\\packs\\long-horizon-1.0.0\\skills",
+      "scope": "session",
+      "pack": "long-horizon-1.0.0",
+      "installed_at": "2026-11-26T00:56:03.563Z"
+    },
+    {
+      "kind": "mcp",
+      "id": "cua-driver",
+      "source": "stdio:C:/Users/a/.nguruvilu/packs/starter-1.0.0/files/mcp/cua-driver/cua-driver.exe mcp",
+      "scope": "session",
+      "pack": "starter-1.0.0",
+      "installed_at": "2026-11-26T00:56:03.612Z"
+    },
+    {
+      "kind": "mcp",
+      "id": "web-search",
+      "source": "stdio:python bin/web_search.py",
+      "scope": "session",
+      "pack": "web-search-1.0.0",
+      "installed_at": "2026-11-26T00:56:03.653Z"
+    },
+    {
+      "kind": "skill",
+      "id": "web-search-skill",
+      "source": "C:\\Users\\a\\.nguruvilu\\packs\\web-search-1.0.0\\skills",
+      "path": "C:\\Users\\a\\.nguruvilu\\packs\\web-search-1.0.0\\skills",
+      "scope": "session",
+      "pack": "web-search-1.0.0",
+      "installed_at": "2026-11-26T00:56:03.653Z"
+    }
+  ]
+}

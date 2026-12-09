@@ -1,0 +1,339 @@
+-- 设置：磁盘上的那一份、被覆盖后的那一份，以及"改了要不要重开回合"。
+--
+-- # 为什么要分三层
+--
+-- 同一个键有四个出处：命令行、包、文件、内置默认。合并顺序写在 `LAYERS` 一处，
+-- 调用方看不出差别，只有 `effective()` 知道谁赢了。分层而不是"load 时把四者
+-- 拼成一个表再丢掉来源"，是因为 `write` 只能写文件那一层——如果把命令行值先
+-- 焊进内存的表里，`write` 会把一个本次启动专用的覆盖值落盘，下次启动就变成了
+-- 用户的设置。
+--
+-- # 为什么未知键必须原样留着
+--
+-- 旧版用 serde 的 `deny_unknown_fields`：一个手写的、包的、或者新版本写的键
+-- 让整个文件解析失败，`load` 于是回落到默认值，下一次 `config set` 又把默认值
+-- 写回去——一个错字赔掉 api_key、model、网络参数和 judge 凭据。所以这里不校验
+-- 键名，`file` 就是解码出来的那张表本身，写回时未知键自然还在。
+--
+-- # 为什么写盘前要把文件再解析一遍
+--
+-- load 之后可能有人手改过文件。写盘是把整张表重新编码覆盖，覆盖一个已经坏掉
+-- 的文件就是把用户还能手工修复的字节换成一份"看起来正常"的默认值。所以坏文件
+-- 一律拒绝写入，错误里说清文件没动。
+--
+-- # 为什么区分 IMMEDIATE 和 DEFERRED
+--
+-- 回合一开头就把 tools / skill_mode / packs 冻结成快照交给循环（见 `agent`），
+-- 回合中途换工具表会让已经发出去的工具调用对不上号。而 model、base_url 这些
+-- 是每一步请求现读的，改了下一条就生效。`write` 的第二个返回值正是为了让调用
+-- 方知道要不要 `agent.renew`，而不是由调用方背一份同样的名单。
+
+local M = {}
+
+-- 内置默认。`base_url` 故意是空串而不是某个端点：猜一个端点，在不服务该厂商的
+-- 地区会回一个和"配置"毫无关系的 403，而空串报的是"没配"，那是可以照做的。
+-- `max_output_tokens` / `context_window` 不设默认：不写就是不发给厂商，让服务端
+-- 自己决定上限，比内核替它挑一个数字安全。
+local DEFAULTS = {
+  base_url = "",
+  -- 走哪个代理连网关。空 = 直连。旧内核就有这个键，v2 一直没读它。
+  proxy = "",
+  api_key = "",
+  model = "deepseek-v4.1-flash",
+  reasoning_effort = "",
+  compact_percent = 75,
+  compact_keep_recent = 8,
+  max_steps = 50,
+  tool_timeout_secs = 120,
+  -- 流多久没数据算断线。旧默认 45 秒把所有"读完了没人告诉调用方"
+  -- 的路径都变成了一次 45 秒的干等：两秒的答案要 47 秒。
+  stream_idle_secs = 3,
+  mcp_timeout_secs = 60,
+  plugin_timeout_secs = 600,
+  job_wait_secs = 30,
+  tool_output = {
+    enabled = true,
+    head_chars = 4000,
+    tail_chars = 1000,
+    keep_recent = 8,
+    keep_images = 2,
+  },
+  packs = {},
+  extra_body = {},
+}
+
+-- 这些改了下一步就用，写它们不需要任何后续动作。
+local IMMEDIATE = { "model", "max_output_tokens", "base_url", "reasoning_effort" }
+
+-- 这些改了要 `agent.renew` 才生效（回合冻结）。
+local DEFERRED = { "tools", "skill_mode", "packs" }
+
+-- 最外层键 → 写完要不要重开回合。不在这里面的键（包的、新版本写的）不需要任何
+-- 后续动作：内核既然没把它们冻进回合，就没有东西要重开。名单只此一份，调用方
+-- 不该再抄一遍。
+local AFTER_WRITE = {}
+for _, key in ipairs(IMMEDIATE) do
+  AFTER_WRITE[key] = "now"
+end
+for _, key in ipairs(DEFERRED) do
+  AFTER_WRITE[key] = "deferred"
+end
+
+-- 磁盘那一层（解码出来的整张表，未知键在里面），以及两个更高的层。
+-- home 单独存：`path()` 要在任何时候都能回答文件在哪，不是只在 load 之后。
+local home
+local file = {}
+local from_packs = {}
+local from_args = {}
+
+-- 合并结果缓存。`read` 在每一步请求里都会被调到，每次重算全表纯属浪费；三个
+-- 层只在 load / write 时变，所以失效点也只有这两处。
+local resolved
+
+--- 把 "a.b.c" 拆成段。
+---
+--- 空键和不带点的怪键在这里就拒绝：它们会在 `put` 里造出 "" 这样的字段，写进
+--- 文件以后没人能再读回来。
+local function split(key)
+  if type(key) ~= "string" or key == "" then
+    error("settings: 键必须是非空字符串", 3)
+  end
+  local parts = {}
+  for part in key:gmatch("[^%.]+") do
+    parts[#parts + 1] = part
+  end
+  if #parts == 0 then
+    error(("settings: %q 不是一个键"):format(key), 3)
+  end
+  return parts
+end
+
+--- 深拷贝一张表。
+---
+--- 合并结果是交给调用方（还有 `context`、`llm`）的表，如果里面嵌着 DEFAULTS 的
+--- `tool_output` 或 `packs` 本体，任何一处改动都会永久污染这个进程的默认值。
+local function copy(value)
+  if type(value) ~= "table" then return value end
+  local out = {}
+  for k, v in pairs(value) do
+    out[k] = copy(v)
+  end
+  return out
+end
+
+--- 把 source 叠到 target 上，高的赢，表递归合并。
+---
+--- 递归而不是整块替换，是因为 `tool_output.head_chars` 这种"只想改一个子项"的
+--- 写法必须能只改那一个；而数组（纯数字键）整块替换，因为按位置合并两个列表
+--- 得到的既不是其中任何一个。
+local function overlay(target, source)
+  for k, v in pairs(source) do
+    if type(v) == "table" and type(target[k]) == "table" then
+      overlay(target[k], v)
+    else
+      target[k] = copy(v)
+    end
+  end
+end
+
+-- 一个路径段落到键上。纯数字段先按键查，查不到再当数组下标：JSON 里
+-- `{"nested": [1,2,3]}` 和 `{"nested": {"1": ...}}` 在 Lua 里是两种表，而设置
+-- 文件里两种都会出现（数组从包里来，数字键从手写来）。只认数字会让
+-- `a.nested.1` 这种最自然的写法读不到。
+local function field(node, part)
+  local value = node[part]
+  if value ~= nil then
+    return value
+  end
+  local index = tonumber(part)
+  if index and index == math.floor(index) then
+    return node[index]
+  end
+end
+
+--- 沿点路径取值，取不到就是 nil。
+local function at(table_, parts)
+  local node = table_
+  for _, part in ipairs(parts) do
+    if type(node) ~= "table" then return nil end
+    node = field(node, part)
+  end
+  return node
+end
+
+--- 沿点路径写值，中间的层不存在就建出来。
+---
+--- 中间层已经是标量时报错而不是覆盖它：`{"model": "x"}` 上写 `model.temperature`
+--- 只有两种解释——把模型名毁掉，或者说明用户写错了键。后者才是真的。
+local function put(table_, parts, value)
+  local node = table_
+  for index = 1, #parts - 1 do
+    local part = parts[index]
+    if node[part] == nil then
+      node[part] = {}
+    elseif type(node[part]) ~= "table" then
+      error(("settings: %q 已经是 %s，不能当作一张表往下写")
+        :format(table.concat(parts, ".", 1, index), type(node[part])), 3)
+    end
+    node = node[part]
+  end
+  -- nil 表示删掉这个键：调用方要"恢复默认"时，写 nil 比写默认值更诚实——
+  -- 文件里没有这个键，厂商或下一版改默认值时它还能跟着变。
+  node[parts[#parts]] = value
+end
+
+--- 设置文件在哪。
+---
+--- 用 `/` 拼而不是反斜杠：Windows 的文件 API 两种都收，而 `/` 在日志、错误
+--- 信息和非 Windows 平台上都原样可读。
+function M.path()
+  local base = home or (host and host.home)
+  if type(base) ~= "string" or base == "" then
+    error("settings.path: 没有 home 目录，先调 settings.load(home)", 2)
+  end
+  return base .. "/settings.json"
+end
+
+--- 解析一段设置文本，只收顶层是对象的那种。
+---
+--- 顶层的 `[1,2]`、`"x"`、`42` 都是合法 JSON 却不是设置，收进来的后果是
+--- `write` 往一张数组形状的表上挂键，编码回去变成一个谁都没见过的文件。所以
+--- 这里就拒掉，"顶层不是对象"这个说法和报错文案一致。
+local function parse(text)
+  local decoded, err = host.json_decode(text)
+  if type(decoded) ~= "table" or decoded[1] ~= nil then
+    return nil, err or "顶层不是对象"
+  end
+  return decoded
+end
+
+-- 按 LOW → HIGH 的顺序叠出合并结果。优先级只写在这一行里：改了顺序就是改了
+-- "谁说了算"，而没有任何一处调用点需要跟着改。
+local function merge()
+  if not resolved then
+    local out = {}
+    for _, layer in ipairs({ DEFAULTS, file, from_packs, from_args }) do
+      overlay(out, layer)
+    end
+    resolved = out
+  end
+  return resolved
+end
+
+--- 三层合并后的设置（副本，改它不影响内核）。
+---
+--- 给的是副本：调用方拿到的是"这一刻的配置"，不是内核状态的把手。让它改回来
+--- 会影响下一次请求而写盘完全不知情，那种改动没人查得到。
+function M.effective()
+  return copy(merge())
+end
+
+--- 生效中的值。`"a.b.c"` → value；没有就是 nil。
+---
+--- 读的是合并后的值而不是文件里的值：调用方要的是"现在到底用哪个"，把它逼去
+--- 自己再合并一遍，就是让每个模块都抄一份优先级。
+function M.read(key)
+  local parts = split(key)
+  return at(merge(), parts)
+end
+
+--- 读盘。返回合并后的设置。
+---
+--- `options.args` 是命令行给的覆盖，`options.packs` 是包提供的；两者都不落盘。
+--- 文件不存在是"第一次运行"，不是错误；文件存在但解析不了是错误——因为调用方
+--- 往往紧接着就要写，而拿默认值去写会把用户能救回来的文件毁掉。
+function M.load(home_dir, options)
+  home = home_dir or (host and host.home)
+  if type(home) ~= "string" or home == "" then
+    error("settings.load: 需要 home 目录", 2)
+  end
+
+  -- 先把盘上那份解析出来，成功了才替换内存里的状态。先清空再读的写法会让一次
+  -- 失败的 load 留下"文件层是空的、合并结果还是旧的"的半截状态——下一次 write
+  -- 就会用空表把文件压平。
+  local path = M.path()
+  local loaded = {}
+  local text, read_err = host.fs.read(path)
+  if text then
+    local decoded, decode_err = parse(text)
+    if not decoded then
+      error(("settings.load: %s 不是合法的设置（%s），文件原样没动")
+        :format(path, tostring(decode_err)), 2)
+    end
+    loaded = decoded
+  elseif host.fs.exists(path) then
+    -- 有文件却读不出来是权限或句柄问题，不是第一次运行。悄悄当空的处理方式会
+    -- 让下一次 write 用一份空表覆盖它。
+    error(("settings.load: 读不了 %s：%s"):format(path, tostring(read_err)), 2)
+  end
+
+  file = loaded
+  options = options or {}
+  from_packs = options.packs or {}
+  from_args = options.args or {}
+  resolved = nil
+  return M.effective()
+end
+
+--- 写盘 + 更新内存。`true` 立刻生效，`true, "deferred"` 需要 `agent.renew`。
+---
+--- 只写文件那一层：命令行和包给的覆盖还在内存里压着，落盘会让它们变成用户的
+--- 永久设置。`value == nil` 是删键，不是写一个 null。
+function M.write(key, value)
+  local parts = split(key)
+  local path = M.path()
+
+  -- 写之前先确认盘上那份还是能解析的。这是 load 里那条"坏了就报错"的兜底：
+  -- 调用方忽略了 load 的错误（或根本没 load）时，仍然不可能把文件压平。
+  if host.fs.exists(path) then
+    local text, read_err = host.fs.read(path)
+    if not text then
+      return nil, ("settings.write: 读不了 %s：%s"):format(path, tostring(read_err))
+    end
+    if not parse(text) then
+      return nil, ("settings.write: %s 不是合法设置，拒绝覆盖（文件一个字没改）")
+        :format(path)
+    end
+  end
+
+  -- 先改副本：编码失败时内存里的设置必须还是上一份，否则"写失败"会变成
+  -- "内存和磁盘不一致"，那种状态没人能推理。
+  local draft = copy(file)
+  local put_ok, put_err = pcall(put, draft, parts, value)
+  if not put_ok then
+    return nil, tostring(put_err)
+  end
+
+  local encoded, encode_err = host.json_encode(draft)
+  if not encoded then
+    return nil, ("settings.write: 编码失败（%s）"):format(tostring(encode_err))
+  end
+
+  local dir = path:match("^(.*)[/\\][^/\\]+$")
+  if dir then
+    local made, mkdir_err = host.fs.mkdirp(dir)
+    if not made then
+      return nil, ("settings.write: 建不了目录 %s：%s"):format(dir, tostring(mkdir_err))
+    end
+  end
+
+  -- host.fs.write 是原子的（临时文件 + rename），所以这里不做第二套原子写。
+  local wrote, write_err = host.fs.write(path, encoded .. "\n")
+  if not wrote then
+    return nil, ("settings.write: 写不了 %s：%s"):format(path, tostring(write_err))
+  end
+
+  file = draft
+  resolved = nil
+
+  -- 只按最外层键判断：`packs.judge` 属于 packs，它和 `packs` 一样要重开回合。
+  if AFTER_WRITE[parts[1]] == "deferred" then
+    return true, "deferred"
+  end
+  -- 立刻生效的键和内核不认识的键（包的、新版本写的）都返回裸 `true`：没有东西
+  -- 被冻进回合，就没有东西要重开。报成 deferred 会让每个包的自定义设置在无关
+  -- 的回合里被白重开一次。
+  return true
+end
+
+return M

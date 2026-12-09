@@ -1,0 +1,116 @@
+/**
+ * 内核 HTTP 接口的唯一出口（总则第三节：组件不发请求）。
+ *
+ * 失败一律抛 Error，不返回空数组/空对象：列表页上的空状态必须等于"真的没有会话"，
+ * 否则网络断了和没有历史长得一模一样，用户没法自己判断。
+ */
+
+import type { Session, SessionRead } from '../types'
+
+const PROMPT_PATH = '/api/prompt'
+const SESSIONS_PATH = '/api/sessions'
+const CANCEL_PATH = '/api/cancel'
+
+// 服务端的错误体有三种形状（{"error":"..."}、{"error":{"message":"..."}}、裸文本），
+// 界面只需要一句能给人看的话，所以在这里抹平而不是让每个调用方各猜一遍。
+const reasonOf = (status: number, body: string): string => {
+  const text = body.trim()
+  try {
+    const parsed: unknown = JSON.parse(text)
+    if (typeof parsed === 'string') {
+      return parsed || `HTTP ${status}`
+    }
+    const record = parsed as { error?: unknown; message?: unknown }
+    const error = record?.error
+    if (typeof error === 'string' && error !== '') {
+      return error
+    }
+    if (typeof record?.message === 'string' && record.message !== '') {
+      return record.message
+    }
+    const nested = (error as { message?: unknown })?.message
+    if (typeof nested === 'string' && nested !== '') {
+      return nested
+    }
+  } catch {
+    // 不是 JSON：后面直接展示原文
+  }
+  return text === '' ? `HTTP ${status}` : text.slice(0, 300)
+}
+
+const send = async (path: string, init: RequestInit): Promise<unknown> => {
+  let response: Response
+  try {
+    response = await fetch(path, init)
+  } catch (cause) {
+    // fetch 只在请求没到达服务端时 reject；这句话要和"服务端说不"区分开。
+    const detail = cause instanceof Error ? cause.message : String(cause)
+    throw new Error(`${path} 请求没发出去：${detail}`)
+  }
+  const text = await response.text().catch(() => '')
+  if (!response.ok) {
+    throw new Error(`${path} 失败（HTTP ${response.status}）：${reasonOf(response.status, text)}`)
+  }
+  if (text.trim() === '') {
+    return undefined
+  }
+  try {
+    return JSON.parse(text)
+  } catch {
+    throw new Error(`${path} 返回的不是 JSON：${text.slice(0, 300)}`)
+  }
+}
+
+const post = (path: string, body: object): Promise<unknown> =>
+  send(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+
+// 空字符串会让内核白跑一回合（还可能计费），所以在门口拦住而不是交给服务端。
+const requiredId = (who: string, value: string): void => {
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new Error(`${who}：会话 id 是必填的非空字符串`)
+  }
+}
+
+/**
+ * 发一条用户消息。`session` 省略表示新开一个会话，由内核分配 id 并在回执里带回；
+ * 回执形状没进契约，所以按"可能是任何对象"处理，调用方自己取 `session`。
+ */
+export async function prompt(text: string, session?: string): Promise<{ session?: string }> {
+  if (typeof text !== 'string' || text.trim() === '') {
+    throw new Error('prompt：消息文本是空的')
+  }
+  const body = await post(PROMPT_PATH, session ? { text, session } : { text })
+  return typeof body === 'object' && body !== null ? (body as { session?: string }) : {}
+}
+
+/** 列会话。形状不对就抛错——静默返回 [] 会让列表页骗人说"你没有历史"。 */
+export async function sessions(): Promise<Session[]> {
+  const body = await send(SESSIONS_PATH, { method: 'GET' })
+  const list = Array.isArray(body) ? body : (body as { sessions?: unknown })?.sessions
+  if (!Array.isArray(list)) {
+    throw new Error(`${SESSIONS_PATH} 返回的形状不是会话数组：${JSON.stringify(body)?.slice(0, 300)}`)
+  }
+  return list as Session[]
+}
+
+/** 打开一个会话（契约 5.3 的 session.read）。正在跑的会话也能读。 */
+export async function openSession(id: string): Promise<SessionRead> {
+  requiredId('openSession', id)
+  const path = `${SESSIONS_PATH}/${encodeURIComponent(id)}`
+  const body = await send(path, { method: 'GET' })
+  const messages = (body as SessionRead | undefined)?.messages
+  if (!Array.isArray(messages)) {
+    throw new Error(`${path} 没有返回 messages 数组：${JSON.stringify(body)?.slice(0, 300)}`)
+  }
+  return body as SessionRead
+}
+
+/** 让这一回合停下来。停一个已经停了的会话不算错，服务端自己判定。 */
+export async function cancel(session: string): Promise<void> {
+  requiredId('cancel', session)
+  await post(CANCEL_PATH, { session })
+}

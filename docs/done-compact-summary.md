@@ -1,0 +1,3 @@
+行数: 代码 130 / 注释 17
+验证: 未运行真实模型（本地无凭据）；用 `./target/debug/ngu.exe --script` 跑了 10 组假 client 用例，全部通过：单条 user 消息的请求形状（732 字节、不回放 tool 消息、工具调用转成 `[assistant] called bash({...})`、图片只计数为「2 张图片，未转写」、带 CONTEXT CHECKPOINT 指令）；首次误调工具后第 2 次成功并剥掉 ``` 围栏；`finish_reason=length` 与空回复各重试 2 次后抛错而不是把半截当摘要；48000 字节日志按 message_chars=300 裁成 340 字节且头/尾都是原文真子串，`utf8.len` 合法（另有 12 组中文/emoji/混合与 7 个临界 limit 的单测均未切碎多字节字符）；缺 model、空历史、client 形状错都大声抛错；client 可传裸函数或带 `.stream` 的表；未泄漏全局变量。
+没做: 没接真模型（无 api_key，无法验证它是否真按四小节回、也没测真实 usage/stop 事件的时序）；`compact.should/plan/apply` 在兄弟文件里，未联动测试；没做 approve/取消的回调中断（client 的 `on_event` 恒返回 true，摘要很短，中止由上层负责）。

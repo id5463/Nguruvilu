@@ -1,0 +1,5 @@
+行数: 代码 138 / 注释 15（总 169 行，空行 17）— 上限 180，没超
+
+验证: 真浏览器（Playwright + 本机 Chrome，900×700 视口）跑 21 条断言全 PASS，用的是仓里原件 `ChatStream.tsx` + 真 `ChatMessage/ToolRow/Markdown/Button`，esbuild 打包后 `file://` 打开：空状态出 `role="note"` 提示且不显示「回到最新」；从空到有自动贴底；贴底时追加消息、流式长高都 `gap=0`；`scrollTop=100` 上翻后加两条 + 流式加 1500 字，scrollTop 原封不动（100→100）；真实滚轮上滚（gap 1273）后加内容仍不拽回；离开底部才出现「回到最新」，点它回到底部且按钮消失；上翻后整段换成另一个会话，落到新会话底部（gap 1500→0）；running 且末条不是 assistant 时显示「正在回应…」，末条是 assistant 就收起；悬停 assistant 消息点「从这里重写」→ onBranch 收到该 id；`role=log` + `aria-label="对话消息"` + `tabIndex=0`；60 条消息贴底零 gap；全程无 console/page 错误。另跑 `tsc --strict --noUnusedLocals --noUnusedParameters`（5.4.5，含真兄弟组件）EXIT=0，无 any、无 `@ts-ignore`。临时 harness 已删，仓库里没留测试文件。
+
+没做: ① 只有 `messages` 变、`ResizeObserver` 变更这两条贴底通路，没做「流式时新内容只在同一事件循环内合并」之类的节流——内容很长（几千条）时每帧一次 `scrollHeight` 读会有点贵，没压测过。② 判「贴底」是 `STICKY_GAP=48` 固定像素，没做成可配、也没按视口高度比例算。③ `message.error` 只在 `ChatMessage` 里渲染，流本身不额外加错误条，`ChatState.error` 这条顶端提示留给 App。④ 没做 `prefers-reduced-motion` 之外的动效（新消息渐入、跳到最新时的平滑滚动——平滑与流式追高冲突，见代码注释，是故意的）。⑤ 无虚拟滚动：几百条消息全渲染，条数再上一个量级要换方案。⑥ 空状态文案写死中文，没接 i18n。

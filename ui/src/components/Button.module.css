@@ -1,0 +1,69 @@
+/* 颜色全走主题 token，切主题时按钮不用改 */
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+/* 键盘焦点环。:focus-visible 只在键盘走到时出现，鼠标点完不留一圈 */
+.btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* 不认得 :focus-visible 的浏览器会把上面整条丢掉、退回默认环；
+   所以这里不能写成 .btn:focus { outline: none } 把它抹掉 */
+.btn:focus:not(:focus-visible) {
+  outline: none;
+}
+
+.btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.ghost {
+  border-color: var(--border);
+}
+
+.ghost:not(:disabled):hover {
+  background: var(--code-bg);
+  border-color: var(--muted);
+}
+
+.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--bg);
+}
+
+.primary:not(:disabled):hover {
+  filter: brightness(1.1);
+}
+
+.danger {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.danger:not(:disabled):hover {
+  background: var(--danger);
+  color: var(--bg);
+}
+
+/* 危险操作的焦点环用危险色，与强调色区分 */
+.danger:focus-visible {
+  outline-color: var(--danger);
+}

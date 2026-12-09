@@ -1,0 +1,365 @@
+//! The Lua kernel: load it, hand it the host table, run it.
+//!
+//! This module is the whole boundary. Lua never sees a Rust type; it sees
+//! plain tables and strings. Anything richer would make the kernel depend on
+//! this crate's shapes, which is the coupling the rewrite exists to remove.
+
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use mlua::{Lua, LuaSerdeExt};
+
+/// Start the kernel and run one command line.
+///
+/// A Lua error is returned as an error, not thrown across the FFI: the process
+/// exit code and the message on stderr are how a caller learns the kernel
+/// failed, and a panic would print a backtrace instead of the reason.
+pub fn run(kernel_dir: &Path, home: &Path, args: &[String]) -> Result<()> {
+    let lua = Lua::new();
+
+    {
+        let globals = lua.globals();
+        let host = lua.create_table()?;
+        host.set("home", home.to_string_lossy().to_string())?;
+        host.set("os", std::env::consts::OS)?;
+        host.set("arch", std::env::consts::ARCH)?;
+        globals.set("host", &host)?;
+
+        let argv = lua.create_table()?;
+        for (index, arg) in args.iter().enumerate() {
+            argv.set(index + 1, arg.as_str())?;
+        }
+        globals.set("arg", argv)?;
+
+        // Each host module installs itself onto the same table Lua already
+        // holds. A module that is not implemented yet simply has no key, and
+        // Lua calling it gets "attempt to call a nil value" naming the field —
+        // which is more useful than a stub that returns nil and pretends.
+        crate::fs::install(&lua, &host)?;
+        crate::proc::install(&lua, &host)?;
+        crate::net::install(&lua, &host)?;
+        crate::sq::install(&lua, &host)?;
+        install_plain(&lua, &host)?;
+        install_serve(&lua, &host)?;
+    }
+
+    // `package.path` is set rather than relying on `dofile`: every kernel file
+    // is loaded by name (`require "dispatch"`), which is what makes a pack able
+    // to replace one module without editing an entry file.
+    {
+        let package: mlua::Table = lua.globals().get("package")?;
+        let current: String = package.get("path")?;
+        let lua_dir = kernel_dir.to_string_lossy().replace('\\', "/");
+        package.set("path", format!("{lua_dir}/?.lua;{lua_dir}/?/init.lua;{current}"))?;
+    }
+
+    let init = kernel_dir.join("init.lua");
+    let source = std::fs::read_to_string(&init)
+        .with_context(|| format!("reading the kernel entry {}", init.display()))?;
+
+    let result: mlua::Result<()> = lua.load(&source).set_name("@init.lua").exec();
+
+    result.map_err(|error| anyhow::anyhow!("{error}"))
+}
+
+/// The functions that are not a service: time, ids, JSON, logging.
+///
+/// They live here rather than in a module because each is three lines and none
+/// of them owns state. A module per function would be the coupling this
+/// rewrite exists to remove.
+/// The bus a `host.emit` writes to, swapped in when a server starts.
+///
+/// A single global rather than a per-server handle because a running handler
+/// has no way to reach the server it belongs to: it is called by address, not
+/// by reference. One process serves one port, so one slot is enough.
+static ACTIVE_BUS: std::sync::OnceLock<std::sync::Mutex<Option<std::sync::Arc<crate::http::Bus>>>> =
+    std::sync::OnceLock::new();
+
+fn active_bus() -> &'static std::sync::Mutex<Option<std::sync::Arc<crate::http::Bus>>> {
+    ACTIVE_BUS.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn install_plain(lua: &Lua, host: &mlua::Table) -> anyhow::Result<()> {
+    host.set(
+        "now",
+        lua.create_function(|_, ()| {
+            Ok(std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0))
+        })?,
+    )?;
+
+    // A real sleep, because the kernel waits for child processes by polling.
+    host.set(
+        "sleep",
+        lua.create_function(|_, ms: u64| {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            Ok(())
+        })?,
+    )?;
+
+    host.set(
+        "json_encode",
+        lua.create_function(|lua, value: mlua::Value| {
+            let json = lua.from_value::<serde_json::Value>(value)?;
+            Ok(serde_json::to_string(&json).map_err(|e| mlua::Error::RuntimeError(format!("{e}")))?)
+        })?,
+    )?;
+
+    host.set(
+        "json_decode",
+        lua.create_function(|lua, text: String| match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(value) => Ok(lua.to_value(&value)?),
+            Err(error) => Err(mlua::Error::RuntimeError(format!("{error}"))),
+        })?,
+    )?;
+
+    // `host.emit` exists from the start, before any server binds. It drops its
+    // argument while no server is running, so a kernel that emits during a CLI
+    // run does not have to check.
+    host.set(
+        "emit",
+        lua.create_function(|_, line: String| {
+            if let Some(bus) = active_bus()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+            {
+                bus.push(line);
+            }
+            Ok(())
+        })?,
+    )?;
+
+    host.set(
+        "env",
+        lua.create_function(|_, name: String| Ok(std::env::var(name).ok()))?,
+    )?;
+
+    // `host.setenv` exists for one reason: a child process inherits the
+    // environment, and a Lua table does not cross a process boundary. The
+    // current session id is the thing that needs both — the kernel reads it
+    // from `state`, a spawned sub-agent reads it from here.
+    //
+    // Not `unsafe` in this edition, but it is still process-global: setting it
+    // from Lua changes what every later `std::env::var` in this process sees,
+    // which is exactly what "this process is now that session" means.
+    host.set(
+        "setenv",
+        lua.create_function(|_, (name, value): (String, String)| {
+            std::env::set_var(&name, &value);
+            Ok(())
+        })?,
+    )?;
+
+    host.set(
+        "uuid",
+        lua.create_function(|_, ()| {
+            let n = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            Ok(format!("{:x}-{:x}", std::process::id(), n))
+        })?,
+    )?;
+
+    host.set(
+        "log",
+        // 契约写的是 `host.log { level = "info", text = "..." }`（一张表），而这里
+        // 原来是两个位置参数。两边的差异一直没暴露，因为 `loader.apply` 从来没被
+        // 调用过 —— 一旦包真的装起来，`record()` 第一句就撞上"Lua table 转不了
+        // String"。两种形状都收：调用方不该为了打一行日志去猜宿主的口味。
+        lua.create_function(|_, args: mlua::MultiValue| {
+            let mut parts = args.into_iter();
+            let first = parts.next().unwrap_or(mlua::Value::Nil);
+            let (level, text) = match first {
+                mlua::Value::Table(table) => (
+                    table.get::<Option<String>>("level")?.unwrap_or_else(|| "info".into()),
+                    table.get::<Option<String>>("text")?.unwrap_or_default(),
+                ),
+                mlua::Value::String(level) => {
+                    let text = match parts.next() {
+                        Some(mlua::Value::String(value)) => {
+                            value.to_str().map(|one| one.to_string()).unwrap_or_default()
+                        }
+                        Some(other) => other.to_string().unwrap_or_default(),
+                        None => String::new(),
+                    };
+                    (level.to_str().map(|one| one.to_string()).unwrap_or_default(), text)
+                }
+                other => ("info".to_string(), other.to_string().unwrap_or_default()),
+            };
+            eprintln!("[{level}] {text}");
+            Ok(())
+        })?,
+    )?;
+
+    Ok(())
+}
+
+
+/// `host.serve` — start HTTP on its own thread and return at once.
+///
+/// # Why this does not take a handler
+///
+/// A handler would have to call Lua, and Lua may only be touched from the thread
+/// that made it. So the split is: HTTP runs on a spawned thread and never calls
+/// Lua; the kernel thread pulls work out of a queue with `host.next_prompt` and
+/// pushes results back with `host.emit`.
+///
+/// Nothing crosses except strings behind a mutex.
+fn install_serve(lua: &Lua, host: &mlua::Table) -> anyhow::Result<()> {
+    host.set(
+        "serve",
+        lua.create_function(|_, spec: mlua::Table| {
+            let addr: String = spec.get("addr")?;
+            let dist: Option<String> = spec.get("dist")?;
+
+            let server = crate::http::Server::bind(&addr)
+                .map_err(|e| mlua::Error::RuntimeError(format!("{e:#}")))?;
+
+            let bus = std::sync::Arc::clone(&server.bus);
+            *active_bus().lock().unwrap_or_else(|p| p.into_inner()) = Some(bus);
+
+            let queue = std::sync::Arc::clone(&server.prompts);
+            *active_prompts()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some(queue);
+
+            let port = server
+                .spawn(dist)
+                .map_err(|e| mlua::Error::RuntimeError(format!("{e:#}")))?;
+            Ok(port)
+        })?,
+    )?;
+
+    // 一个原生窗口，里面是 loopback 地址上的界面。
+    //
+    // 阻塞到用户关窗为止：窗口的事件循环必须占着主线程，而内核这边唯一能碰
+    // Lua 的也只有主线程。两者共用同一个线程的办法是 `tick` —— 窗口在事件之间
+    // 叫它一声，对话循环就在那里往前走一步。
+    host.set(
+        "window",
+        lua.create_function(
+            |lua, (url, title, tick): (String, Option<String>, Option<mlua::Function>)| {
+                let home = std::path::PathBuf::from(
+                    std::env::var("NGU_HOME").unwrap_or_else(|_| ".".to_string()),
+                );
+                let tick_key = match tick {
+                    Some(f) => Some(lua.create_registry_value(f)?),
+                    None => None,
+                };
+                let state = lua.clone();
+                crate::window::run(
+                    &url,
+                    title.as_deref().unwrap_or("Nguruvilu"),
+                    &home,
+                    move || {
+                        if let Some(key) = &tick_key {
+                            if let Ok(f) = state.registry_value::<mlua::Function>(key) {
+                                let _ = f.call::<mlua::Value>(());
+                            }
+                        }
+                    },
+                )
+                .map_err(|e| mlua::Error::RuntimeError(format!("{e:#}")))?;
+                Ok(())
+            },
+        )?,
+    )?;
+
+    // The session list is published, not queried: `/api/sessions` is answered by
+    // the HTTP thread, which may not call Lua. The kernel refreshes it after each
+    // turn so the next page load is current.
+    host.set(
+        "publish_sessions",
+        lua.create_function(|_, json: String| {
+            let bus = active_bus().lock().unwrap_or_else(|p| p.into_inner()).clone();
+            if let Some(bus) = bus {
+                bus.publish_sessions(json.into_bytes());
+            }
+            Ok(())
+        })?,
+    )?;
+
+    // The kernel thread waits here between conversations. `None` means nothing
+    // arrived within the wait, which is the caller's cue to do its own
+    // housekeeping rather than block forever.
+    //
+    // 交出提示词的那一刻清掉停止标志，而不是等这一轮跑完再清：清早了，这一轮
+    // 中途会读到 false 接着跑；清晚了，下一次对话刚开口就被上一次的停止键停掉。
+    host.set(
+        "next_prompt",
+        lua.create_function(|_, wait_ms: Option<u64>| {
+            let queue = active_prompts().lock().unwrap_or_else(|p| p.into_inner()).clone();
+            let Some(queue) = queue else {
+                return Ok(None);
+            };
+            let taken = queue.take(std::time::Duration::from_millis(wait_ms.unwrap_or(500)));
+            if taken.is_some() {
+                crate::cancel::shared().clear();
+            }
+            Ok(taken)
+        })?,
+    )?;
+
+    // 停止标志的读端。循环每一帧问一次，工具在阻塞中问一次 —— 后者是它能真的
+    // 停掉 `sleep 60` 的唯一办法：等工具返回再检查，检查的是已经跑完的结果。
+    host.set(
+        "cancelled",
+        lua.create_function(|_, ()| Ok(crate::cancel::shared().cancelled()))?,
+    )?;
+
+    Ok(())
+}
+
+/// The queue the kernel thread pulls from, set when a server starts.
+static ACTIVE_PROMPTS: std::sync::OnceLock<
+    std::sync::Mutex<Option<std::sync::Arc<crate::http::Queue>>>,
+> = std::sync::OnceLock::new();
+
+fn active_prompts() -> &'static std::sync::Mutex<Option<std::sync::Arc<crate::http::Queue>>> {
+    ACTIVE_PROMPTS.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// A `&'static str` content type from a runtime string.
+///
+/// The set is tiny and fixed, so leaking one short string per response is not a
+/// leak in any meaningful sense — and it keeps the handler's return type a plain
+/// `&'static str` instead of threading a lifetime through the server.
+fn leak(value: String) -> &'static str {
+    match value.as_str() {
+        "application/json" | "application/json; charset=utf-8" => "application/json; charset=utf-8",
+        "text/plain" | "text/plain; charset=utf-8" => "text/plain; charset=utf-8",
+        "text/html" | "text/html; charset=utf-8" => "text/html; charset=utf-8",
+        other => Box::leak(other.to_string().into_boxed_str()),
+    }
+}
+
+fn content_type(path: &str) -> &'static str {
+    if path.ends_with(".js") {
+        "text/javascript; charset=utf-8"
+    } else if path.ends_with(".css") {
+        "text/css; charset=utf-8"
+    } else if path.ends_with(".html") || path == "/" {
+        "text/html; charset=utf-8"
+    } else if path.ends_with(".svg") {
+        "image/svg+xml"
+    } else if path.ends_with(".json") {
+        "application/json; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+fn read_static(root: &str, path: &str) -> Option<Vec<u8>> {
+    let relative = path.trim_start_matches('/');
+    let relative = if relative.is_empty() { "index.html" } else { relative };
+    // No `..`: a request is not allowed to name a file outside the build.
+    if relative.contains("..") {
+        return None;
+    }
+    let full = std::path::Path::new(root).join(relative);
+    std::fs::read(&full).ok()
+}

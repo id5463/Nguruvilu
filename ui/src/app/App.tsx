@@ -1,0 +1,201 @@
+import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
+import type { CSSProperties } from 'react';
+import type { ChatMessage, ChatState, Ev, Session, SessionRead } from '../types';
+import Layout from '../components/Layout';
+import { Sidebar } from '../components/Sidebar';
+import ChatStream from '../components/ChatStream';
+import Composer from '../components/Composer';
+import { cancel, openSession, prompt, sessions as listSessions } from '../services/api';
+import { connect } from '../services/sse';
+import type { LinkState } from '../services/sse';
+import { initial, reduce as applyEvent } from '../services/events';
+import { visible } from '../services/branches';
+import { apply as applyTheme } from './theme';
+
+/** 内核事件之外，界面自己要做的事：放一条用户消息、换会话、截断重写。 */
+type Action =
+  | { t: 'ev'; ev: Ev } | { t: 'say'; id: string; text: string }
+  | { t: 'session'; session: string } | { t: 'load'; session: string; messages: ChatMessage[] }
+  | { t: 'cut'; id: string } | { t: 'fail'; message: string }
+  | { t: 'idle' } | { t: 'reset' };
+
+const COLUMN: CSSProperties = { width: '100%', maxWidth: 820, boxSizing: 'border-box', margin: '0 auto' };
+
+const S: Record<'banner' | 'error' | 'composer', CSSProperties> = {
+  banner: {
+    flex: 'none', padding: '6px 16px', fontSize: 12.5, textAlign: 'center', color: 'var(--muted,#6b7280)',
+    borderBottom: '1px solid var(--border,#e3e6ea)', background: 'var(--code-bg,#f5f6f8)',
+  },
+  error: {
+    ...COLUMN, flex: 'none', margin: '0 auto 8px', padding: '8px 12px', fontSize: 13, lineHeight: 1.6,
+    whiteSpace: 'pre-wrap', borderRadius: 8, color: 'var(--danger,#d33a3a)', border: '1px solid var(--danger,#d33a3a)',
+  },
+  composer: { ...COLUMN, flex: 'none', padding: '0 16px 16px' },
+};
+
+const reasonOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+
+// 本地消息也要有稳定 id：分支服务和 React 的 key 都靠它
+let seq = 0;
+const uid = (): string => `local-${Date.now().toString(36)}-${(seq += 1).toString(36)}`;
+
+const argsOf = (raw: string | undefined): Record<string, unknown> => {
+  try {
+    const parsed: unknown = JSON.parse(raw ?? '{}');
+    return typeof parsed === 'object' && parsed !== null ? (parsed as Record<string, unknown>) : {};
+  } catch { return {}; }
+};
+
+/** 内核 JSONL 的一条 → 界面的一条。tool 消息不单独成气泡，正文回填给发起它的那次调用。 */
+const hydrate = (read: SessionRead): ChatMessage[] => {
+  const body = new Map<string, string>();
+  for (const one of read.messages) {
+    if (one.role === 'tool' && one.tool_call_id) body.set(one.tool_call_id, one.content ?? '');
+  }
+  return read.messages.flatMap((one, index) => {
+    if (one.role === 'tool') return [];
+    const tools = (one.tool_calls ?? []).map((call) => ({ id: call.id, name: call.name,
+      args: argsOf(call.arguments), ok: true, body: body.get(call.id) ?? '' }));
+    const role = one.role === 'assistant' ? 'assistant' as const : one.role === 'user' ? 'user' as const : 'system' as const;
+    return [{ id: one.id || `hist-${read.from + index}`, role, text: one.content ?? '', tools }];
+  });
+};
+
+const run = (state: ChatState, action: Action): ChatState => {
+  switch (action.t) {
+    case 'ev': return applyEvent(state, action.ev);
+    // 先把用户那句话放上去，网络再慢也有反应；reduce 靠它把两轮 assistant 隔开
+    case 'say':
+      return { ...state, error: undefined, running: true,
+        messages: [...state.messages, { id: action.id, role: 'user', text: action.text }] };
+    case 'session':
+      return state.session === action.session ? state : { ...state, session: action.session };
+    case 'load': return { session: action.session, messages: action.messages, running: false };
+    case 'cut': {
+      const at = state.messages.findIndex((message) => message.id === action.id);
+      if (at < 0) return state;
+      return { ...state, messages: state.messages.slice(0, at + 1), running: false, error: undefined };
+    }
+    case 'fail': return { ...state, running: false, error: action.message };
+    case 'idle': return state.running ? { ...state, running: false } : state;
+    default: return initial();
+  }
+};
+
+export function App() {
+  const [state, dispatch] = useReducer(run, undefined, initial);
+  const [list, setList] = useState<Session[]>([]);
+  const [link, setLink] = useState<LinkState>('open');
+  // SSE 回调读不到下一帧的 state，当前会话 id 必须同步可见
+  const active = useRef('');
+  // 只有我们自己发过消息时才认领 session.start：子代理也在同一路事件流上跑
+  const waiting = useRef(false);
+
+  // 列表拉失败就保留上一次的内容：清空会假报「你没有历史」
+  const refresh = useCallback(async () => {
+    try { setList(await listSessions()); } catch { /* 保持上一次的列表 */ }
+  }, []);
+
+  useEffect(() => {
+    applyTheme();
+    void refresh();
+  }, [refresh]);
+
+  useEffect(
+    () =>
+      connect({
+        onState: setLink,
+        onEvent: (ev) => {
+          if (active.current === '') {
+            if (ev.ev !== 'session.start' || !waiting.current) return;
+            active.current = ev.session;
+            dispatch({ t: 'session', session: ev.session });
+          } else if (ev.session !== active.current) {
+            return;
+          }
+          dispatch({ t: 'ev', ev });
+          if (ev.ev === 'turn.end' || ev.ev === 'session.end') {
+            waiting.current = false;
+            void refresh();
+          }
+        },
+      }),
+    [refresh],
+  );
+
+  const fail = useCallback((e: unknown) => {
+    waiting.current = false;
+    dispatch({ t: 'fail', message: reasonOf(e) });
+  }, []);
+
+  const send = useCallback((text: string) => {
+    waiting.current = true;
+    dispatch({ t: 'say', id: uid(), text });
+    prompt(text, active.current || undefined)
+      .then((ack) => {
+        if (!ack.session) return;
+        active.current = ack.session;
+        dispatch({ t: 'session', session: ack.session });
+      })
+      .catch(fail);
+  }, [fail]);
+
+  const stop = useCallback(() => {
+    if (active.current === '') return;
+    cancel(active.current).then(() => dispatch({ t: 'idle' })).catch(fail);
+  }, [fail]);
+
+  const open = useCallback((id: string) => {
+    openSession(id)
+      .then((read) => {
+        active.current = id;
+        dispatch({ t: 'load', session: id, messages: hydrate(read) });
+      })
+      .catch(fail);
+  }, [fail]);
+
+  const fresh = useCallback(() => {
+    active.current = '';
+    waiting.current = false;
+    dispatch({ t: 'reset' });
+  }, []);
+
+  const cut = useCallback((id: string) => dispatch({ t: 'cut', id }), []);
+
+  const title = state.session
+    ? list.find((one) => one.id === state.session)?.title || state.session
+    : '新对话';
+  const hint =
+    link === 'retrying' ? '连接断了，正在重连…'
+      : link === 'closed' ? '连接已关闭，刷新页面重试' : '';
+
+  return (
+    <Layout
+      title={title}
+      sidebar={
+        <Sidebar
+          sessions={list}
+          active={state.session || null}
+          onOpen={open}
+          onNew={fresh}
+        />
+      }
+      main={
+        <>
+          {hint !== '' && <div role="status" style={S.banner}>{hint}</div>}
+          <ChatStream messages={visible(state.messages)} running={state.running} onBranch={cut} />
+          {state.error !== undefined && <div role="alert" style={S.error}>{state.error}</div>}
+          <div style={S.composer}>
+            <Composer
+              onSend={send}
+              onCancel={stop}
+              running={state.running}
+            />
+          </div>
+        </>
+      }
+    />
+  );
+}
+
+export default App;
