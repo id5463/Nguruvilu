@@ -7,3 +7,7 @@ node_modules/
 dist/
 *.log
 tmp/
+
+# 构建产物要进版本：启动.cmd 依赖 ui/dist/index.html，而它没有别的来源
+!ui/dist/
+!ui/dist/**

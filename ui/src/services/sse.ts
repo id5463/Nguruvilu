@@ -13,23 +13,43 @@ export interface SseHandlers {
   onError?: (err: Error) => void
   onRetry?: (info: RetryInfo) => void
   onState?: (state: LinkState) => void
+  /** 服务端说「你漏了事件，重拉一次状态」时调用（长连接落后过多会发这个）。 */
+  onResync?: () => void
 }
 
-// 轮询而不是 EventSource。
+// 长连接而不是轮询。
 //
-// 内核的 Lua 只有一个线程，EventSource 要让连接一直开着，那条连接就得占一个
-// 能调 Lua 的线程——而 Lua 状态不能跨线程。轮询是「有没有新事件？」这样一个
-// 立刻能答的问题，答完就释放。环回上一秒几次的成本可以忽略。
+// # 为什么换回来
+//
+// 这里以前是 250 毫秒轮询：界面最快 4 次/秒，模型在思考（不发增量）时 1 秒才刷
+// 一次。而内核对每个流式增量都推一条事件 —— 也就是说绝大多数事件被人为扔掉了。
+// 轮询当年是被逼的：宿主只有"一问一答"的 HTTP，没有长连接；现在 `/events` 有了
+// （keep-alive + 15 秒心跳 + 落后时 `event: resync`），就没有理由再轮询。
+//
+// # 为什么还留着轮询
+//
+// `EventSource` 在浏览器放弃重连之后是**永久关闭**的，而这里没有别的信号能告诉
+// 页面「内核还活着」。所以连不上就退回轮询：慢，但至少还在走。降级路径不优雅，
+// 但比一块不动的界面诚实。
+
 const POLL_MS = 250
 const IDLE_MS = 1000
 const BASE_MS = 1000
 const MAX_MS = 30_000
 
-function asError(e: unknown): Error {
-  return e instanceof Error ? e : new Error(String(e))
+const asError = (e: unknown): Error => (e instanceof Error ? e : new Error(String(e)))
+
+const parse = (raw: string): Ev | null => {
+  try {
+    const value = JSON.parse(raw) as Ev
+    return value && typeof value.ev === 'string' ? value : null
+  } catch {
+    return null
+  }
 }
 
-export function connect(handlers: SseHandlers): () => void {
+/** 轮询兜底：原来的实现，只在长连接被浏览器彻底放弃之后用。 */
+function poll(handlers: SseHandlers): () => void {
   let since = 0
   let timer: ReturnType<typeof setTimeout> | null = null
   let attempt = 0
@@ -37,60 +57,37 @@ export function connect(handlers: SseHandlers): () => void {
   let started = false
 
   const emitState = (state: LinkState) => {
-    try {
-      handlers.onState?.(state)
-    } catch (e) {
-      console.error('[poll] onState handler threw', e)
-    }
+    try { handlers.onState?.(state) } catch (e) { console.error('[poll] onState', e) }
   }
 
   const schedule = (ms: number) => {
     if (closed) return
-    timer = setTimeout(() => {
-      void tick()
-    }, ms)
+    timer = setTimeout(() => { void tick() }, ms)
   }
 
   const tick = async () => {
     if (closed) return
     try {
       const response = await fetch(`/api/poll?since=${since}`, { cache: 'no-store' })
-      if (!response.ok) {
-        throw new Error(`poll ${response.status}`)
-      }
-      const payload = (await response.json()) as { version?: number; events?: unknown[] }
-
-      // 只有真的收到回应才算连通：控制台里的「连上就断」不该把退避压在 1 秒。
+      if (!response.ok) throw new Error(`poll ${response.status}`)
+      const payload = (await response.json()) as { version?: number; events?: unknown[]; gap?: boolean }
       if (!started) {
         started = true
         attempt = 0
-        try {
-          handlers.onOpen?.()
-        } catch (e) {
-          console.error('[poll] onOpen handler threw', e)
-        }
+        try { handlers.onOpen?.() } catch (e) { console.error('[poll] onOpen', e) }
         emitState('open')
       }
-
+      if (payload.gap === true) {
+        try { handlers.onResync?.() } catch (e) { console.error('[poll] onResync', e) }
+      }
       const events = Array.isArray(payload.events) ? payload.events : []
       for (const raw of events) {
         if (typeof raw !== 'string') continue
-        let ev: Ev
-        try {
-          ev = JSON.parse(raw) as Ev
-        } catch {
-          continue
-        }
-        if (!ev || typeof ev.ev !== 'string') continue
-        try {
-          handlers.onEvent(ev)
-        } catch (e) {
-          console.error('[poll] onEvent handler threw', e)
-        }
+        const ev = parse(raw)
+        if (!ev) continue
+        try { handlers.onEvent(ev) } catch (e) { console.error('[poll] onEvent', e) }
       }
-      if (typeof payload.version === 'number') {
-        since = payload.version
-      }
+      if (typeof payload.version === 'number') since = payload.version
       schedule(events.length > 0 ? POLL_MS : IDLE_MS)
     } catch (e) {
       attempt += 1
@@ -99,15 +96,12 @@ export function connect(handlers: SseHandlers): () => void {
       try {
         handlers.onRetry?.({ attempt, delayMs })
         handlers.onError?.(asError(e))
-      } catch {
-        // 回调自己炸了不该让循环停下
-      }
+      } catch { /* 回调自己炸了不该让循环停下 */ }
       schedule(delayMs)
     }
   }
 
   void tick()
-
   return () => {
     closed = true
     if (timer !== null) {
@@ -115,5 +109,87 @@ export function connect(handlers: SseHandlers): () => void {
       timer = null
     }
     emitState('closed')
+  }
+}
+
+/**
+ * 接上内核的事件流。返回一个断开函数。
+ *
+ * 优先 `EventSource`（一个增量一条事件，浏览器自己重连）；只有它彻底放弃时才
+ * 退回轮询。
+ */
+export function connect(handlers: SseHandlers): () => void {
+  if (typeof EventSource === 'undefined') return poll(handlers)
+
+  let closed = false
+  let attempt = 0
+  let source: EventSource | null = null
+  let fallback: (() => void) | null = null
+
+  const emitState = (state: LinkState) => {
+    try { handlers.onState?.(state) } catch (e) { console.error('[sse] onState', e) }
+  }
+
+  // 浏览器放弃重连：退回轮询。只在 readyState 变成 CLOSED 时降级 —— CONNECTING
+  // 是它在自己退避重连，不该插手。
+  const degrade = () => {
+    if (closed || fallback) return
+    source?.close()
+    source = null
+    emitState('retrying')
+    try { handlers.onError?.(new Error('长连接断了，改用轮询')) } catch { /* 忽略 */ }
+    fallback = poll(handlers)
+  }
+
+  const open = () => {
+    try {
+      source = new EventSource('/events')
+    } catch (e) {
+      try { handlers.onError?.(asError(e)) } catch { /* 忽略 */ }
+      fallback = poll(handlers)
+      return
+    }
+
+    source.onopen = () => {
+      if (closed) return
+      attempt = 0
+      try { handlers.onOpen?.() } catch (e) { console.error('[sse] onOpen', e) }
+      emitState('open')
+    }
+
+    source.onmessage = (message) => {
+      if (closed) return
+      const ev = parse(message.data)
+      if (!ev) return
+      try { handlers.onEvent(ev) } catch (e) { console.error('[sse] onEvent', e) }
+    }
+
+    // 服务端在"落后太多、缓冲区已经把它要的那一段丢了"时发这一条。收到就重拉
+    // 状态：漏掉的事件不可恢复，硬接下去只会让界面停在过去的某一帧。
+    source.addEventListener('resync', () => {
+      if (closed) return
+      try { handlers.onResync?.() } catch (e) { console.error('[sse] onResync', e) }
+    })
+
+    source.onerror = () => {
+      if (closed) return
+      if (source !== null && source.readyState === EventSource.CLOSED) {
+        degrade()
+        return
+      }
+      attempt += 1
+      emitState('retrying')
+      try { handlers.onRetry?.({ attempt, delayMs: BASE_MS * 2 ** (attempt - 1) }) } catch { /* 忽略 */ }
+    }
+  }
+
+  open()
+
+  return () => {
+    closed = true
+    source?.close()
+    source = null
+    fallback?.()
+    fallback = null
   }
 }

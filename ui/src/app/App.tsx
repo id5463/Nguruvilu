@@ -10,6 +10,8 @@ import { connect } from '../services/sse';
 import type { LinkState } from '../services/sse';
 import { initial, reduce as applyEvent } from '../services/events';
 import { visible } from '../services/branches';
+import { Slot } from '../components/Slot';
+import { loadPackUi } from '../services/packui';
 import { apply as applyTheme } from './theme';
 
 /** 内核事件之外，界面自己要做的事：放一条用户消息、换会话、截断重写。 */
@@ -90,6 +92,8 @@ export function App() {
   const active = useRef('');
   // 只有我们自己发过消息时才认领 session.start：子代理也在同一路事件流上跑
   const waiting = useRef(false);
+  // 事件回调建在 `open` 之前（它要 stare 一份稳定的），所以通过 ref 拿到最新的那个。
+  const openRef = useRef<(id: string) => void>(() => undefined);
 
   // 列表拉失败就保留上一次的内容：清空会假报「你没有历史」
   const refresh = useCallback(async () => {
@@ -99,6 +103,8 @@ export function App() {
   useEffect(() => {
     applyTheme();
     void refresh();
+    // 包带的界面（主题 / 插槽脚本 / 右栏面板）。失败不影响壳自己跑。
+    void loadPackUi();
   }, [refresh]);
 
   useEffect(
@@ -118,6 +124,12 @@ export function App() {
             waiting.current = false;
             void refresh();
           }
+        },
+        // 服务端说"你漏了事件"：漏掉的那几条不可恢复，直接重拉会话状态。
+        // 硬接下去只会让界面停在过去的某一帧，而且没有任何地方会报错。
+        onResync: () => {
+          void refresh();
+          if (active.current !== '') openRef.current(active.current);
         },
       }),
     [refresh],
@@ -160,6 +172,9 @@ export function App() {
     dispatch({ t: 'reset' });
   }, []);
 
+  // 每次渲染把它指到最新的 `open`：事件流那边只认这个引用。
+  openRef.current = open;
+
   const cut = useCallback((id: string) => dispatch({ t: 'cut', id }), []);
 
   const title = state.session
@@ -173,24 +188,32 @@ export function App() {
     <Layout
       title={title}
       sidebar={
-        <Sidebar
-          sessions={list}
-          active={state.session || null}
-          onOpen={open}
-          onNew={fresh}
-        />
+        <>
+          <Slot name="sidebar.header" />
+          <Sidebar
+            sessions={list}
+            active={state.session || null}
+            onOpen={open}
+            onNew={fresh}
+          />
+          <Slot name="sidebar.footer" />
+        </>
       }
+      details={<Slot name="panel" style={{ height: '100%' }} />}
       main={
         <>
+          <Slot name="main.above" />
           {hint !== '' && <div role="status" style={S.banner}>{hint}</div>}
           <ChatStream messages={visible(state.messages)} running={state.running} onBranch={cut} />
           {state.error !== undefined && <div role="alert" style={S.error}>{state.error}</div>}
           <div style={S.composer}>
+            <Slot name="composer.above" />
             <Composer
               onSend={send}
               onCancel={stop}
               running={state.running}
             />
+            <Slot name="composer.below" />
           </div>
         </>
       }

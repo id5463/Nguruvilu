@@ -283,6 +283,20 @@ fn install_serve(lua: &Lua, host: &mlua::Table) -> anyhow::Result<()> {
         })?,
     )?;
 
+    // 哪些包带界面。和 `publish_sessions` 同一个理由：HTTP 线程不能碰 Lua，所以
+    // 内核推一份快照过来，路由那边只读它。包的界面文件本身由 `/packs/...` 路由
+    // 直接从磁盘读，不经过这里。
+    host.set(
+        "publish_packs",
+        lua.create_function(|_, json: String| {
+            let bus = active_bus().lock().unwrap_or_else(|p| p.into_inner()).clone();
+            if let Some(bus) = bus {
+                bus.publish_packs(json.into_bytes());
+            }
+            Ok(())
+        })?,
+    )?;
+
     // The kernel thread waits here between conversations. `None` means nothing
     // arrived within the wait, which is the caller's cue to do its own
     // housekeeping rather than block forever.

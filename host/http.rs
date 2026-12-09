@@ -105,6 +105,9 @@ pub struct Bus {
     ready: Condvar,
     /// The last session list the kernel published, as JSON.
     sessions: Mutex<Vec<u8>>,
+    /// The last "which packs ship UI" list the kernel published, as JSON.
+    /// Same shape as the session list, same reason: the HTTP thread may not call Lua.
+    packs: Mutex<Vec<u8>>,
 }
 
 /// 缓冲区上限。够一次长回合的追赶，又不至于把内存留给没人读的历史。
@@ -175,6 +178,19 @@ impl Bus {
 
     pub fn sessions(&self) -> Vec<u8> {
         let stored = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        if stored.is_empty() {
+            b"[]".to_vec()
+        } else {
+            stored.clone()
+        }
+    }
+
+    pub fn publish_packs(&self, json: Vec<u8>) {
+        *self.packs.lock().unwrap_or_else(|p| p.into_inner()) = json;
+    }
+
+    pub fn packs(&self) -> Vec<u8> {
+        let stored = self.packs.lock().unwrap_or_else(|p| p.into_inner());
         if stored.is_empty() {
             b"[]".to_vec()
         } else {
@@ -305,6 +321,42 @@ fn answer(stream: TcpStream, bus: &Bus, prompts: &Queue, dist: Option<&str>) -> 
         );
     }
 
+    // 哪些包带界面。和 /api/sessions 同一个理由：内核已经发布过，这里只是读一份
+    // 快照，不走 prompt 队列。
+    if path.split('?').next() == Some("/api/packs") {
+        return write_response(
+            stream,
+            200,
+            "application/json; charset=utf-8",
+            bus.packs(),
+        );
+    }
+
+    // 包自己的界面文件。路径在 <home>/packs/<id>/ui/ 下，id 和剩余路径都不许带
+    // 分隔符或 `..` —— 那会把"包能提供界面"变成"包能读任意文件"。
+    if let Some(rest) = path.strip_prefix("/packs/") {
+        let rest = rest.split('?').next().unwrap_or(rest);
+        let (id, file) = match rest.split_once('/') {
+            Some((id, file)) => (id, file),
+            None => (rest, "index.html"),
+        };
+        if crate::http::safe_segment(id) && !file.contains("..") && crate::http::safe_segment_path(file) {
+            let home = std::env::var("NGU_HOME").unwrap_or_else(|_| ".".to_string());
+            // URL 是 `/packs/<目录名>/ui/<文件…>`，所以 `file` 里已经带着 `ui/`，
+            // 这里不能再 join 一次（拼成 `ui/ui/x` 就是永远 404）。
+            let full = std::path::Path::new(&home).join("packs").join(id).join(file);
+            if let Ok(bytes) = std::fs::read(&full) {
+                return write_response(stream, 200, content_type(file), bytes);
+            }
+        }
+        return write_response(
+            stream,
+            404,
+            "text/plain; charset=utf-8",
+            format!("包里没有这个界面文件：{rest}").into_bytes(),
+        );
+    }
+
     // Session list is answered from the bus rather than queued: it is a read of
     // something the kernel already published on `session.list`, and a round trip
     // through the prompt queue would serialise it behind a running conversation.
@@ -372,6 +424,22 @@ fn answer(stream: TcpStream, bus: &Bus, prompts: &Queue, dist: Option<&str>) -> 
             b"not found".to_vec(),
         ),
     }
+}
+
+/// 包 id：只允许字母数字下划线短横线点。它是路径的一段，所以不许有分隔符。
+pub fn safe_segment(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+        && value != "."
+        && value != ".."
+}
+
+/// 包里的文件路径：可以有子目录，但每一段都必须过 `safe_segment`。
+pub fn safe_segment_path(value: &str) -> bool {
+    value.split('/').all(safe_segment)
 }
 
 /// 把 URL 里的一段解成明文。会话 id 只含字母数字和短横线，但调用方可能把

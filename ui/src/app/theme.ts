@@ -131,7 +131,22 @@ export function apply(first?: Choice | Theme, supplied?: Theme): Mode {
   const paint = (mode: Mode): void => {
     const root = document.documentElement;
     const set = theme[mode];
-    for (const name of NAMES) root.style.setProperty(name, set[name]);
+    // 写进一张固定 id 的 <style>，不是 documentElement 的 inline style。
+    //
+    // inline style 的优先级高于任何样式表 —— 一旦写在那里，包带的 theme.css 就
+    // 永远盖不掉（实测：包把 --accent 设成绿色，页面上仍是壳的蓝色）。而"包能
+    // 换掉整个外观"正是这套前端存在的理由。
+    //
+    // 壳先写这张 <style>（prepend 到 head 最前面），包的 <link> 后插进 head，
+    // 同优先级下后者胜 —— 这就是包该有的位置。
+    let sheet = document.getElementById('ngu-theme') as HTMLStyleElement | null;
+    if (sheet === null) {
+      sheet = document.createElement('style');
+      sheet.id = 'ngu-theme';
+      document.head.prepend(sheet);
+    }
+    const vars = NAMES.map((name) => `${name}:${set[name]};`).join('');
+    sheet.textContent = `:root{color-scheme:${mode};${vars}}`;
     root.dataset.theme = mode;
     root.style.colorScheme = mode; // 让原生滚动条、控件跟着变
   };

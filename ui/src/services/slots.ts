@@ -1,0 +1,144 @@
+// 具名插槽：壳只保证"这里有个容器"，里面放什么由包决定。
+//
+// # 为什么是 DOM 挂载，不是 React 组件
+//
+// 包是磁盘上的普通文件，不该被要求带 TypeScript、React 或构建工具。所以接口只有
+// 一个：给你一块 HTMLElement，你自己往里放东西。React、Vue、裸 DOM、一段
+// innerHTML 都行 —— 壳不关心，也就永远不会因为换了框架而拒绝一个包。
+//
+// # 为什么注册晚了也能挂上
+//
+// 包的 JS 是异步加载的，而插槽容器早就渲染好了。所以注册时如果已经有容器在等，
+// 就立刻挂上去；反之容器出现时把已注册的都挂一遍。两条路都走通，顺序就不重要。
+
+export type Mount = (host: HTMLElement) => void | (() => void)
+
+interface Entry {
+  mount: Mount
+  /** 是谁挂的。卸载时按它整批撤（一个包 / `kernel`）。 */
+  owner: string
+}
+
+const registry = new Map<string, Entry[]>()
+const hosts = new Map<string, Set<HTMLElement>>()
+// 每个容器里已经挂了哪些，卸载时按容器清。WeakMap 而不是 Map：容器被丢掉时
+// 这份记录也该一起走。
+const mounted = new WeakMap<HTMLElement, Array<() => void>>()
+
+/** 这个容器里立刻挂上一条，并把清理函数记下来。 */
+function attach(host: HTMLElement, entry: Entry): void {
+  try {
+    const cleanup = entry.mount(host)
+    const list = mounted.get(host) ?? []
+    if (typeof cleanup === 'function') list.push(cleanup)
+    mounted.set(host, list)
+  } catch (e) {
+    // 一个包挂不上不该让整个界面白掉。说到明处，然后继续。
+    console.error(`[slots] ${entry.owner} 挂进插槽失败`, e)
+    const note = document.createElement('div')
+    note.textContent = `界面插件 ${entry.owner} 出错：${e instanceof Error ? e.message : String(e)}`
+    note.style.cssText = 'padding:6px 10px;font-size:12px;color:var(--danger,#d33a3a);'
+    host.appendChild(note)
+  }
+}
+
+/** 把一个插槽实现挂到某个容器上。返回卸载函数。 */
+export function mountInto(name: string, host: HTMLElement): () => void {
+  const set = hosts.get(name) ?? new Set<HTMLElement>()
+  set.add(host)
+  hosts.set(name, set)
+  for (const entry of registry.get(name) ?? []) attach(host, entry)
+  return () => {
+    set.delete(host)
+    for (const cleanup of mounted.get(host) ?? []) {
+      try { cleanup() } catch { /* 卸载失败不该挡住别的 */ }
+    }
+    mounted.delete(host)
+    host.replaceChildren()
+  }
+}
+
+/**
+ * 往插槽里挂一样东西。返回撤销函数。
+ *
+ * 同一插槽的多个实现**按注册顺序**追加，不是覆盖 —— 覆盖语义会让"后装的包把先装
+ * 的挤掉"，而谁后装取决于加载顺序，那是个没人能预测的变量。
+ */
+export function register(name: string, mount: Mount, owner = 'pack'): () => void {
+  if (typeof name !== 'string' || name === '') {
+    throw new Error('slots.register: 插槽名必须是非空字符串')
+  }
+  if (typeof mount !== 'function') {
+    throw new Error(`slots.register: ${name} 的挂载函数必须是函数`)
+  }
+  const entry: Entry = { mount, owner }
+  const list = registry.get(name) ?? []
+  list.push(entry)
+  registry.set(name, list)
+  for (const host of hosts.get(name) ?? []) attach(host, entry)
+  return () => {
+    const current = registry.get(name) ?? []
+    const at = current.indexOf(entry)
+    if (at >= 0) current.splice(at, 1)
+  }
+}
+
+/** 撤掉某个 owner 挂的全部东西（卸载一个包时用）。 */
+export function unregister(owner: string): number {
+  let removed = 0
+  for (const [name, list] of registry) {
+    for (let index = list.length - 1; index >= 0; index -= 1) {
+      if (list[index].owner === owner) {
+        list.splice(index, 1)
+        removed += 1
+      }
+    }
+    if (list.length === 0) registry.delete(name)
+  }
+  return removed
+}
+
+/** 壳暴露给包的插槽名。写在这里是为了让"有哪些地方能插"只有一份清单。 */
+export const NAMES = [
+  'sidebar.header',
+  'sidebar.footer',
+  'composer.above',
+  'composer.below',
+  'main.above',
+  'header.actions',
+  'panel',
+] as const
+
+export function has(name: string): boolean {
+  return (registry.get(name)?.length ?? 0) > 0
+}
+
+/** 每个插槽现在挂了几样东西。给设置面板和排错用。 */
+export function counted(): Record<string, number> {
+  const out: Record<string, number> = {}
+  for (const [name, list] of registry) out[name] = list.length
+  return out
+}
+
+// 壳的对外接口。包拿 `window.ngu` 就够了，不需要知道 React 存不存在。
+declare global {
+  interface Window {
+    ngu?: {
+      readonly version: string
+      readonly slots: readonly string[]
+      register: (name: string, mount: Mount, owner?: string) => () => void
+      unregister: (owner: string) => number
+      has: (name: string) => boolean
+    }
+  }
+}
+
+if (typeof window !== 'undefined' && window.ngu === undefined) {
+  window.ngu = {
+    version: '0.1.0',
+    slots: NAMES,
+    register,
+    unregister,
+    has,
+  }
+}

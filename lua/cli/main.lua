@@ -173,8 +173,9 @@ function M.window(flags)
     return 1
   end
 
-  -- 启动时先发一次会话列表：第一个打开页面的人不该看到空列表。
+  -- 启动时先发一次：第一个打开页面的人不该看到空列表。
   M.publish()
+  M.publish_packs()
 
   local busy = false
   local tick = function()
@@ -195,6 +196,58 @@ end
 --- 把当前会话列表推给 HTTP 线程。
 ---
 --- 推送而不是查询：`/api/sessions` 由 HTTP 线程回答，而它碰不到 Lua。
+--- 哪些包带界面，推给 HTTP 线程。
+---
+--- # 约定（不需要清单文件）
+---
+--- 一个包的 `ui/` 目录里最多三种东西，名字固定：
+---   * `theme.css`  —— 主题与外观。加载即生效，能整块换掉配色和间距
+---   * `slot.js`    —— ES 模块，拿 `window.ngu` 往具名插槽里挂东西
+---   * `panel.html` —— 右栏面板，跑在 iframe 里（包和壳互不污染）
+---
+--- 用约定而不是清单字段：清单多一个字段，作者就多一处可能写错的地方，而
+--- "目录里有没有这个文件"是零成本的真相。
+function M.publish_packs()
+  local packs = {}
+  local ledger = need("pack.ledger")
+  if type(ledger) == "table" and type(ledger.entries) == "function" then
+    local ok, entries = pcall(ledger.entries, {})
+    if ok and type(entries) == "table" then
+      for name, entry in pairs(entries) do
+        local dir = type(entry) == "table" and entry.dir or nil
+        if type(dir) == "string" and dir ~= "" then
+          local ui = dir .. "/ui"
+          -- `pcall` 返回两个值：成功与否、以及函数的结果。只接第一个的话
+          -- `off` 就是"调用有没有成功"，于是"停用"这个判断永远为假 ——
+          -- 实测表现是清单永远是空的，而且没有任何地方报错。
+          local called, off = pcall(ledger.disabled, name, {})
+          if host.fs.exists(ui) and not (called and off) then
+            -- 目录名是 `<名字>-<版本>`，不是包名。界面文件按目录取，
+            -- 所以清单里要把这个目录名带出去，页面才知道往哪要文件。
+            local one = {
+              id = name,
+              version = entry.version,
+              dir = dir:match("([^/]+)$"),
+            }
+            if host.fs.exists(ui .. "/theme.css") then one.css = true end
+            if host.fs.exists(ui .. "/slot.js") then one.js = true end
+            if host.fs.exists(ui .. "/panel.html") then one.panel = true end
+            if one.css or one.js or one.panel then packs[#packs + 1] = one end
+          end
+        end
+      end
+    end
+  end
+  -- 名字排序：pairs 的顺序不保证，而这份清单会进页面，两次运行该给同样的顺序。
+  table.sort(packs, function(a, b) return a.id < b.id end)
+  if type(host.publish_packs) == "function" then
+    -- 空表会被编码成 `{}` 而不是 `[]`（Lua 的空表既可能是字典也可能是数组），
+    -- 而页面那边按数组读 —— 收到 `{}` 就是"一个包都没有"，永远装不上任何界面。
+    host.publish_packs(#packs == 0 and "[]" or host.json_encode(packs))
+  end
+  return packs
+end
+
 function M.publish()
   local ok, list = pcall(function() return need("session").list() end)
   if ok and type(list) == "table" then
@@ -258,8 +311,9 @@ function M.handle_prompt(flags, wait_ms)
     host.emit(host.json_encode({ ev = "error", message = tostring(run_err) }))
   end
 
-  -- 每轮之后刷新：新会话要出现在列表里。
+  -- 每轮之后刷新：新会话要出现在列表里，包集合也可能变了（对话中途换包）。
   M.publish()
+  M.publish_packs()
   return true
 end
 
@@ -284,6 +338,7 @@ function M.serve(flags)
 
   -- 启动时先发一次：第一个打开页面的人不该看到空列表。
   M.publish()
+  M.publish_packs()
 
   -- 等活的时候把等待交给宿主的条件变量（`Queue::take` 里是 `wait_timeout`），
   -- 而不是自己 while 空转：宿主的实现里，等 0 毫秒就是立刻返回，于是这个循环
