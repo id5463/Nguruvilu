@@ -162,7 +162,15 @@ function M.parse(text, origin)
           break
         end
       end
-      local parent = stack[#stack].node
+      -- 同级列表项挂回**同一个列表**。
+      --
+      -- 走到这一行时，栈顶可能是一个**列表项**（缩进和当前相同）。以前直接拿栈顶
+      -- 的 node 当父表，于是第二个 `- ` 被挂进了第一个条目里：`mcp:` 下写两台服务
+      -- 器，解析出来只有一台（另一台藏在第一台的下标 1 里）。清单越像真实用法，
+      -- 丢得越干净 —— 而"声明十步、实际装一步"是没人会去查的那种错。
+      local frame = stack[#stack]
+      local parent = (list_item ~= nil and frame.list ~= nil and indent == frame.indent)
+        and frame.list or frame.node
 
       if list_item ~= nil then
         if type(parent) ~= "table" then
@@ -180,13 +188,14 @@ function M.parse(text, origin)
           else
             item[key] = scalar(rest)
           end
-          stack[#stack + 1] = { indent = indent, node = item }
+          stack[#stack + 1] = { indent = indent, node = item, list = parent }
         else
           local plain = scalar(list_item)
           if plain ~= nil then
+            -- 这一条是标量（`- 名字`）。先占位的空条目就是它自己，直接覆盖那一格。
             parent[#parent] = plain
           end
-          stack[#stack + 1] = { indent = indent, node = item }
+          stack[#stack + 1] = { indent = indent, node = item, list = parent }
         end
       else
         local key, rest = body:match("^([%w_%-%.%$]+)%s*:%s*(.*)$")

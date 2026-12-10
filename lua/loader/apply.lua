@@ -30,6 +30,8 @@ local PROVIDER = {
   plugin = { module = "plugin.protocol", entry = "start" },
   mcp = { module = "mcp.client", entry = "start" },
   skill = { module = "skills.scan", entry = "scan" },
+  -- 包自己的 Lua：没有"要调的模块"，它自己就是。`module = nil` 表示不许去取模块。
+  lua = { module = nil, entry = nil },
 }
 
 local SKIP, FAIL = "skip", "fail"
@@ -91,7 +93,7 @@ local function validate(steps, plan)
       fail(("第 %d 步不是表，是 %s"):format(index, type(step)))
     end
     if not PROVIDER[step.kind] then
-      fail(("第 %d 步的 kind 是 %q，只认 plugin / mcp / skill")
+      fail(("第 %d 步的 kind 是 %q，只认 plugin / mcp / skill / lua")
         :format(index, tostring(step.kind)))
     end
     if type(step.id) ~= "string" or trim(step.id) == "" then
@@ -104,6 +106,8 @@ end
 
 local function runner_for(kind, deps)
   local entry = PROVIDER[kind]
+  -- lua 步骤没有"要调的模块"：它自己就是。给它一个空表，让它能被当作"有 runner"。
+  if entry.module == nil then return {} end
   local module = deps[kind] or deps[entry.module] or package.loaded[entry.module]
   if type(module) ~= "table" or type(module[entry.entry]) ~= "function" then
     return nil, ("缺 %s.%s，这一步没法装上"):format(entry.module, entry.entry)
@@ -207,7 +211,58 @@ local function load_skill(step, module, base)
   return { root = root, skills = names }
 end
 
-local RUNNER = { plugin = start_plugin, mcp = start_mcp, skill = load_skill }
+-- 包自己的 Lua：能让包换掉的东西**不只是工具**。
+--
+-- 内核里每个协作者都是通过 `package.loaded[名字]` 取的（`agent.loop` 里的 `dep()`
+-- 就是它），所以"换掉 agent.loop / compact.strategy / session"在机制上一直成立 ——
+-- 只是包没有入口去碰它。这一种步骤补的就是那个入口。
+--
+-- 两条约定：
+--   * 文件必须 `return` 一张表（那就是新的模块）；
+--   * `replaces` 给了才真的顶上去。不给就只是"执行一遍"，用于装配时做初始化。
+--
+-- 顶上去之前的那个值留着，卸载时能还回去 —— 一个装得上但撤不掉的覆盖，会让
+-- 用户只能重启进程才能回到原来的行为，那不是可替换，那是单向门。
+local replaced = {}
+
+local function run_lua(step, _module, base)
+  local raw = trim((tostring(step.source or ""):gsub("^lua:", "")))
+  if raw == "" then return nil, "lua 步骤没有 source" end
+  local path = resolve(raw, base)
+  if not host.fs.exists(path) then return nil, ("找不到 %s"):format(path) end
+
+  local chunk, load_err = loadfile(path)
+  if not chunk then return nil, ("%s 编译不了：%s"):format(path, tostring(load_err)) end
+  local ran, value = pcall(chunk)
+  if not ran then return nil, ("%s 执行出错：%s"):format(path, tostring(value)) end
+
+  local target = trim(tostring(step.replaces or ""))
+  if target == "" then
+    return { id = step.id, file = path }
+  end
+  if type(value) ~= "table" then
+    return nil, ("%s 声明替换 %s，但它 return 的是 %s，不是模块表")
+      :format(path, target, type(value))
+  end
+
+  replaced[step.id] = { name = target, previous = package.loaded[target] }
+  package.loaded[target] = value
+  return { id = step.id, file = path, replaced = target }
+end
+
+local RUNNER = { plugin = start_plugin, mcp = start_mcp, skill = load_skill, lua = run_lua }
+
+--- 把一个 lua 步骤顶上去的模块还原。返回替换掉的模块名（没替换过就是 nil）。
+---
+--- 卸载一个包时要调用它：留着覆盖会让"卸载了但行为还是包的"，而那种事没有报错，
+--- 只有下一次启动才看得出来。
+function M.restore(id)
+  local one = replaced[id]
+  if type(one) ~= "table" then return nil end
+  package.loaded[one.name] = one.previous
+  replaced[id] = nil
+  return one.name
+end
 
 local function run(step, module, base)
   local ok, result, err = pcall(RUNNER[step.kind], step, module, base)

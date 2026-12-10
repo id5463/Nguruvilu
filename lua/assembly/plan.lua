@@ -12,6 +12,9 @@ local KINDS = {
   { "plugins", "plugin" },
   { "mcp", "mcp" },
   { "skills", "skill" },
+  -- 包自己的 Lua。前三种形态只能往工具表和技能目录里加东西；这一种能直接顶掉
+  -- 内核里的一个模块（`replaces: agent.loop`），也就是"万物可替换"的那个入口。
+  { "lua", "lua" },
 }
 
 -- MCP 条目真正要启动的东西在这一组字段里，整份搬进 config 给装载器。
@@ -72,6 +75,10 @@ local function source_of(kind, entry, where)
     if type(config.exe) == "string" and config.exe:match("%S") then
       return "plugin:" .. config.exe
     end
+  end
+  -- lua 步骤：`source` 就是那段 Lua 的路径（相对包目录）。
+  if kind == "lua" and type(entry.file) == "string" and entry.file:match("%S") then
+    return entry.file
   end
   fail(where, " 没有 source")
 end
@@ -237,6 +244,8 @@ local function plan_stage(stage, at, defaults, seen, steps)
       scope = pick(entry, defaults, "scope", DEFAULT_SCOPE),
       on_failure = pick(entry, defaults, "on_failure", DEFAULT_ON_FAILURE),
       stage = name,
+      -- lua 步骤要顶掉哪个模块（可选；不给就只是执行一遍）。
+      replaces = entry.replaces,
       -- 源码里的插件要先用这个造出可执行文件；装载器不该再去猜。
       build = entry.build,
       -- 依赖留到整份清单展开完再排：`after` 可以指向别的 stage 里的条目。
