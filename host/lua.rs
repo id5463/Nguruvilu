@@ -214,7 +214,27 @@ fn install_serve(lua: &Lua, host: &mlua::Table) -> anyhow::Result<()> {
         "serve",
         lua.create_function(|_, spec: mlua::Table| {
             let addr: String = spec.get("addr")?;
-            let dist: Option<String> = spec.get("dist")?;
+            // 界面目录的相对路径按 exe 所在目录解析，不按进程的当前目录。
+            //
+            // 传进来的是 `ui/dist` 这种相对路径，而"当前目录"取决于怎么启动的：
+            // 双击 启动.cmd 时它先 cd 到脚本目录，所以能跑；从快捷方式、从别的
+            // 目录、或被别的程序拉起时，同一个 exe 就找不到界面 —— 表现为首页
+            // 404，而没有任何地方说"是路径问题"。
+            let dist: Option<String> = match spec.get::<Option<String>>("dist")? {
+                Some(raw) if !raw.is_empty() => {
+                    let given = std::path::PathBuf::from(&raw);
+                    if given.is_absolute() {
+                        Some(raw)
+                    } else {
+                        let base = std::env::current_exe()
+                            .ok()
+                            .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))
+                            .unwrap_or_else(|| std::path::PathBuf::from("."));
+                        Some(base.join(given).to_string_lossy().to_string())
+                    }
+                }
+                _ => None,
+            };
 
             let server = crate::http::Server::bind(&addr)
                 .map_err(|e| mlua::Error::RuntimeError(format!("{e:#}")))?;
@@ -243,9 +263,7 @@ fn install_serve(lua: &Lua, host: &mlua::Table) -> anyhow::Result<()> {
         "window",
         lua.create_function(
             |lua, (url, title, tick): (String, Option<String>, Option<mlua::Function>)| {
-                let home = std::path::PathBuf::from(
-                    std::env::var("NGU_HOME").unwrap_or_else(|_| ".".to_string()),
-                );
+                let home = crate::home_dir();
                 let tick_key = match tick {
                     Some(f) => Some(lua.create_registry_value(f)?),
                     None => None,

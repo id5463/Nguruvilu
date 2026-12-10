@@ -341,7 +341,9 @@ fn answer(stream: TcpStream, bus: &Bus, prompts: &Queue, dist: Option<&str>) -> 
             None => (rest, "index.html"),
         };
         if crate::http::safe_segment(id) && !file.contains("..") && crate::http::safe_segment_path(file) {
-            let home = std::env::var("NGU_HOME").unwrap_or_else(|_| ".".to_string());
+            // 和内核用同一个函数取 home。自己写 `NGU_HOME` 兜底 `"."` 的话，
+        // 双击启动的实例会去当前目录里找会话文件 —— 列表看得见、点进去 404。
+        let home = crate::home_dir().to_string_lossy().to_string();
             // URL 是 `/packs/<目录名>/ui/<文件…>`，所以 `file` 里已经带着 `ui/`，
             // 这里不能再 join 一次（拼成 `ui/ui/x` 就是永远 404）。
             let full = std::path::Path::new(&home).join("packs").join(id).join(file);
@@ -373,7 +375,9 @@ fn answer(stream: TcpStream, bus: &Bus, prompts: &Queue, dist: Option<&str>) -> 
     // exact match above, or `/api/sessions` would be treated as an id.
     if let Some(id) = path.strip_prefix("/api/sessions/") {
         let id = decode_path_segment(id);
-        let home = std::env::var("NGU_HOME").unwrap_or_else(|_| ".".to_string());
+        // 和内核用同一个函数取 home。自己写 `NGU_HOME` 兜底 `"."` 的话，
+        // 双击启动的实例会去当前目录里找会话文件 —— 列表看得见、点进去 404。
+        let home = crate::home_dir().to_string_lossy().to_string();
         return match crate::session_read::read(&home, &id) {
             Some(read) => write_response(
                 stream,

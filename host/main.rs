@@ -43,19 +43,9 @@ fn use_utf8_console() {
 
 /// Where settings, sessions, packs and the index live.
 ///
-/// `NGU_HOME` wins so a second instance can run beside the first without
-/// fighting over one `~/.nguruvilu`; otherwise the same directory the kernel
-/// always used, because the packs on this machine already live there.
-fn home_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("NGU_HOME") {
-        return PathBuf::from(dir);
-    }
-    let base = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join(".nguruvilu")
-}
+/// 实现只有一个：`ngu_host::home_dir()`。这里再抄一份就会和 HTTP 线程分叉，
+/// 而分叉的表现是"列表里有、点进去 404"。
+use ngu_host::home_dir;
 
 /// Where the Lua sources live.
 ///

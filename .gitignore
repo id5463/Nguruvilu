@@ -11,3 +11,6 @@ tmp/
 # 构建产物要进版本：启动.cmd 依赖 ui/dist/index.html，而它没有别的来源
 !ui/dist/
 !ui/dist/**
+
+# 手工打的可搬目录（从 exe + lua + ui/dist 复制出来的，不是源码）
+portable/
