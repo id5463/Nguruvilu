@@ -17,12 +17,19 @@ local IS_COMMAND = {}
 for _, name in ipairs(COMMANDS) do IS_COMMAND[name] = true end
 
 -- 值为 true 的可以重复出现，存成数组（`--skill-dir a --skill-dir b`）。
+-- 只收**真有人读**的旗子。
+--
+-- 解析一个没有人读的旗子不是"留着以后用"，是**承诺一个做不到的东西**：用户给了
+-- `--max-steps 5`，程序接受了，然后完全无视它 —— 而那种静默比报错贵得多。
+-- 所以下面少掉的四个是故意的：max_steps（预算属于包，契约 §5.7）、assembly
+-- （装配清单由账本和 pack.load 决定）、into（装到哪层由 --scope 决定）、
+-- format（输出形状由 --json 决定）。
 local VALUE = {
   prompt = false, packs = false, model = false, base_url = false,
-  api_key = false, session = false, max_steps = false, system = false,
+  api_key = false, session = false, system = false,
   cwd = false, home = false, skill_dir = true, reasoning_effort = false,
-  delivery = false, persona = false, cache_policy = false, assembly = false,
-  out = false, into = false, format = false, platform = false,
+  delivery = false, persona = false, cache_policy = false,
+  out = false, platform = false,
   limit = false, prices = false, serve = false, dist = false,
   -- `pack` 的两个层选择：`--scope global|session` 说动哪一层，`--session <id>` 说
   -- 是哪一段对话。后者是值（可重复出现，取最后一个），因为一段对话只有一个 id。

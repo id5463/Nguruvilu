@@ -11,6 +11,21 @@ fn main() -> anyhow::Result<()> {
     use_utf8_console();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
+
+    // `--home` 必须在这里处理：内核在加载时就把 home 定下了（`host.home`、账本、
+    // 会话目录全从它派生）。等到 Lua 里再读，那时候目录已经指错了。
+    for (index, arg) in args.iter().enumerate() {
+        let value = match arg.as_str() {
+            "--home" | "-H" => args.get(index + 1).cloned(),
+            other if other.starts_with("--home=") => Some(other[7..].to_string()),
+            _ => None,
+        };
+        if let Some(dir) = value {
+            std::env::set_var("NGU_HOME", dir);
+            break;
+        }
+    }
+
     let home = home_dir();
     let kernel = kernel_dir();
 

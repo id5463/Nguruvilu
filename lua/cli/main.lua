@@ -47,6 +47,10 @@ local function settings_for(flags)
 end
 
 --- 当前是哪一段对话。包的分层（`pack.scope`）靠它决定读哪一层的账本。
+-- 本轮的会话 id。`--new-session` 明确要新的一份时，忽略 `--session`。
+---
+--- 为什么这条要有：`--session` 和 `--new-session` 同时给的语义是"别续那个，
+--- 给我一个新的"。以前后者完全不读，于是用户以为自己在开新会话，实际在往旧会话里写。
 local function session_id()
   local scope = package.loaded["pack.scope"]
   if type(scope) == "table" and type(scope.session) == "function" then
@@ -116,7 +120,11 @@ local function tools_for(flags)
   return registry
 end
 
-local function system_for(get)
+local function system_for(get, flags)
+  -- `--system` 直接顶掉`soul`/`look` 那些拼出来的东西：调提示词时不该还要去改设置。
+  local override = type(flags) == "table" and flags.system
+  if type(override) == "string" and override:match("%S") then return override end
+
   local parts = {}
   local soul = get("soul")
   if type(soul) == "string" and soul ~= "" then
@@ -294,7 +302,7 @@ function M.handle_prompt(flags, wait_ms)
       ["session.append"] = need("session.append"),
     },
     -- 函数而不是字符串：`agent.loop` 在包集合变化时会再问一次（对话中途换包）。
-    system = function() return system_for(get) end,
+    system = function() return system_for(get, parsed.flags) end,
     model = get("model"),
     -- 代际号变了就重建工具表：`tools_for` 会 reset 再重新装一遍包的工具。
     refresh = function() tools_for(flags) end,
@@ -357,6 +365,22 @@ function M.run(argv)
   if not ok_args then
     io.stderr:write(tostring(parsed), "\n")
     return 2
+  end
+
+  -- `--new-session` 明确要新的一份时，忽略 `--session`。
+  --
+  -- 以前这个旗子只被解析、没人读，于是"我要开新会话"实际是往旧会话里继续写 ——
+  -- 而那看起来完全正常，只是历史莫名其妙地接上了。
+  if parsed.flags and parsed.flags.new_session then parsed.flags.session = nil end
+
+  -- `--cwd`：先把进程的当前目录换掉，后面所有相对路径都按它解析。
+  -- 失败要说出来：给了一个不存在的目录，不该看起来像"它跑在别处"。
+  local cwd = parsed.flags and parsed.flags.cwd
+  if type(cwd) == "string" and cwd ~= "" then
+    local moved, why = host.fs.chdir(cwd)
+    if not moved then
+      io.stderr:write(("[warn] --cwd %s 换不了目录：%s\n"):format(cwd, tostring(why)))
+    end
   end
 
   if parsed.command == "version" then
