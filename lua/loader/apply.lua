@@ -132,6 +132,13 @@ local function start_plugin(step, module, base)
   if raw == "" then return nil, "source 里没有可执行文件，也没有 config.exe" end
 
   local exe = resolve(raw, base)
+  -- Windows 上清单里经常写的是不带扩展名的名字（`bin/ngu-delegate`），而磁盘上
+  -- 是 `ngu-delegate.exe` —— 老版本的内核会自己补 .exe，v2 没有，于是**所有进程
+  -- 插件包在 Windows 上都起不来**，报"可执行文件不存在"，看起来像包缺文件。
+  if not host.fs.exists(exe) and not exe:match("%.exe$") and host.os == "windows" then
+    local spelled = exe .. ".exe"
+    if host.fs.exists(spelled) then exe = spelled end
+  end
   if not host.fs.exists(exe) then
     local hint = (config.build or step.build)
       and "（清单声明了 build，但装载器不编译）" or ""

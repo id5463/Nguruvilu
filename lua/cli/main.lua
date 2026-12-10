@@ -290,7 +290,7 @@ function M.handle_prompt(flags, wait_ms)
     deps = {
       message = need("message"),
       llm = need("llm"),
-      tools = tools_for(),
+    tools = tools_for(flags),
       ["session.append"] = need("session.append"),
     },
     -- 函数而不是字符串：`agent.loop` 在包集合变化时会再问一次（对话中途换包）。
@@ -426,14 +426,14 @@ function M.run(argv)
     deps = {
       message = need("message"),
       llm = need("llm"),
-      tools = tools_for(),
+      tools = tools_for(parsed.flags),
       ["session.append"] = need("session.append"),
     },
     -- 函数而不是字符串：`agent.loop` 在包集合变化时会再问一次（对话中途换包）。
     system = function() return system_for(get) end,
     model = get("model"),
     -- 代际号变了就重建工具表：`tools_for` 会 reset 再重新装一遍包的工具。
-    refresh = function() tools_for(flags) end,
+    refresh = function() tools_for(parsed.flags) end,
     on_event = sink,
     quiet = parsed.flags.json == true,
   }

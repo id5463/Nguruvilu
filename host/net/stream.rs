@@ -74,7 +74,12 @@ async fn run(req: Request, idle_secs: u64, on_event: Box<dyn Fn(Event) -> bool +
     let mut attempt = 0;
     let mut response = loop {
         let sent = tokio::time::timeout(limit(deadline, idle), connect(&client, &req));
-        match sent.await {
+        // 等首字节时同样要能停：模型可能想很久，而"停止"不该等到它开口。
+        let sent = tokio::select! {
+            result = sent => result,
+            _ = cancelled() => return Ok(0),
+        };
+        match sent {
             Ok(Ok(response)) => break response,
             Ok(Err(error)) if attempt + 1 < ATTEMPTS && is_connect(&error) => {
                 tokio::time::sleep(Duration::from_millis(200u64 << attempt)).await;
@@ -97,13 +102,27 @@ async fn run(req: Request, idle_secs: u64, on_event: Box<dyn Fn(Event) -> bool +
 
     let mut buffer = String::new();
     let mut pending: Vec<u8> = Vec::new();
+    // 停止要"立刻"生效，而流可能正安静地在思考。
+    //
+    // 上一版只在**收到数据**时才问一次取消，于是按了停止之后还得等模型吐下一个
+    // 字 —— 实测从按下到收尾 9.9 秒，那期间界面看起来像卡住了。
+    //
+    // 这里用 `select!` 而不是把等待切成小片：切片会在每次超时时丢掉没读完的
+    // `chunk()`，那等于随机丢流里的字节。`select!` 让「读一块」和「被取消」
+    // 同时被 poll，取消时丢掉读取正是我们要的效果。
     loop {
-        let chunk = match tokio::time::timeout(limit(deadline, idle), response.chunk()).await {
-            Ok(Ok(Some(chunk))) => chunk,
-            Ok(Ok(None)) => break,
-            Ok(Err(error)) => return Err(anyhow::Error::from(error)).context("reading the stream body"),
-            Err(_) if spent(deadline) => bail!("the stream used up its total time budget"),
-            Err(_) => bail!("stream stalled: no data for {idle_secs}s"),
+        let chunk = tokio::select! {
+            result = tokio::time::timeout(limit(deadline, idle), response.chunk()) => match result {
+                Ok(Ok(Some(chunk))) => chunk,
+                Ok(Ok(None)) => break,
+                Ok(Err(error)) => {
+                    return Err(anyhow::Error::from(error)).context("reading the stream body")
+                }
+                Err(_) if spent(deadline) => bail!("the stream used up its total time budget"),
+                Err(_) => bail!("stream stalled: no data for {idle_secs}s"),
+            },
+            // 丢掉 response 就等于关 socket，这正是"停止"该做的事。
+            _ = cancelled() => return Ok(status),
         };
         for event in sse::push(&mut buffer, &decode(&mut pending, &chunk)) {
             // Dropping the response closes the socket now, which is the whole
@@ -122,6 +141,20 @@ async fn run(req: Request, idle_secs: u64, on_event: Box<dyn Fn(Event) -> bool +
         }
     }
     Ok(status)
+}
+
+/// 每 100 毫秒问一次"用户按了停止吗"。
+///
+/// 用它和真正的等待放进 `tokio::select!`：等待本身是一个 future，反复用
+/// `timeout` 切片会把没读完的 `chunk()` 丢掉（那会丢数据）；`select!` 则是
+/// 两个 future 同时被 poll，谁先完成谁赢，取消时把另一个丢掉正是我们要的。
+async fn cancelled() {
+    loop {
+        if crate::cancel::shared().cancelled() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 fn limit(deadline: Option<Instant>, idle: Duration) -> Duration {

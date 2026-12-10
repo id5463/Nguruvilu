@@ -20,7 +20,7 @@ local function request(entry, frame, timeout)
   if not sent then
     return nil, ("写不进插件 %q 的 stdin"):format(entry.id)
   end
-  local deadline = host.now() + (timeout or 60) * 1000
+  local deadline = host.now() + (timeout or 5) * 1000
   while host.now() < deadline do
     for index, message in ipairs(entry.inbox) do
       if message.op == frame.op and message.id == frame.id then
@@ -34,7 +34,7 @@ local function request(entry, frame, timeout)
     host.sleep(5)
   end
   return nil, ("插件 %q 在 %d 秒内没有回答 %s")
-    :format(entry.id, timeout or 60, frame.op)
+    :format(entry.id, timeout or 5, frame.op)
 end
 
 --- 起一个插件并问它有什么。
@@ -63,12 +63,31 @@ function M.start(spec)
     return nil, ("起插件 %q 失败：%s"):format(id, tostring(spec.exe))
   end
 
-  local entry = { id = id, pid = handle.pid, inbox = inbox, seq = 0 }
+  -- 宿主的 `host.proc.spawn` 返回的是 **pid 数字**（契约 §3.3 写的是 {pid=...}，
+  -- 而 `mcp/client` 一直是按数字用的）。这里两种都收：形状猜错会让整条插件路
+  -- 崩在一句"attempt to index a number value"上，而那句话看不出是形状问题。
+  local pid = type(handle) == "number" and handle
+    or (type(handle) == "table" and handle.pid or nil)
+  if type(pid) ~= "number" then
+    return nil, ("起插件 %q 失败：宿主没给 pid（拿到 %s）"):format(id, type(handle))
+  end
+
+  local entry = { id = id, pid = pid, inbox = inbox, seq = 0 }
   running[id] = entry
 
-  local described, err = request(entry, { op = "describe", id = 0 }, spec.timeout)
+  -- 超时压到 5 秒，而且失败时说清**为什么**。
+  --
+  -- 进程插件靠 `on_stdout` 回调收 `describe` 的回复，而宿主自己写着
+  -- （host/proc/mod.rs:112）："A callback cannot fire while Lua is blocked in a
+  -- host call"。也就是说这个形态在当前的宿主上是做不到的 —— 与其让用户等满
+  -- 60 秒再看到一句超时，不如 5 秒后直接说清楚。
+  local described, err = request(entry, { op = "describe", id = 0 }, spec.timeout or 5)
   if not described then
-    return nil, err
+    running[id] = nil
+    pcall(host.proc.kill, pid, true)
+    return nil, ("插件 %q 没能在 5 秒内应答 describe：%s。进程插件这条路在当前的宿主上"
+      .. "还不通 —— 宿主的 stdout 回调在 Lua 阻塞期间不会触发；改用 MCP 形态"
+      .. "（stdio:）可以跑通。"):format(id, tostring(err))
   end
   entry.tools = described.tools or {}
   entry.panels = described.panels or {}
