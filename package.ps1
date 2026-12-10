@@ -67,7 +67,7 @@ packaged : $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
 exe built: $built
 git      : $commit$(if ($dirty) { ' (dirty working tree)' } else { ' (clean)' })
 exe sha  : $sha
-contents : ngu.exe / lua\ / ui\dist\ / 启动.cmd
+contents : ngu.exe + lua\ + ui\dist\ + launcher .cmd
 data dir : %USERPROFILE%\.nguruvilu  (override with NGU_HOME)
 "@ | Set-Content (Join-Path $Out 'VERSION.txt') -Encoding ASCII
 
