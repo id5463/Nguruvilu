@@ -189,7 +189,7 @@ function M.window(flags)
     end
   end
 
-  host.window(("http://127.0.0.1:%d/"):format(port), "Nguruvilu", tick)
+  host.window(("http://127.0.0.1:%d/"):format(port), "Nguruvilu v2", tick)
   return 0
 end
 
