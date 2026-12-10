@@ -1,5 +1,6 @@
 //! `host.net` — HTTP and server-sent events.
 
+pub mod download;
 pub mod proxy;
 pub mod request;
 pub mod sse;
@@ -96,6 +97,28 @@ pub fn install(lua: &Lua, host: &Table) -> Result<()> {
             );
             let _ = lua.remove_registry_value(key_for_removal);
             Ok(result.map_err(message))
+        })?,
+    )?;
+
+    // 把 URL 落成文件，边下边算 sha256。字节流不经过 Lua 字符串 —— 经过一次 UTF-8
+    // 解码，zip 就已经不是原来的字节了。
+    table.set(
+        "download",
+        lua.create_function(|lua, spec: Table| {
+            let url: String = spec.get("url")?;
+            let path: String = spec.get("path")?;
+            let timeout: Option<u64> = spec.get("timeout")?;
+            // 不接 sha256 做校验：算出来的那个只回给调用方记账。
+            let done = match download::download(&url, &path, timeout) {
+                Ok(done) => done,
+                Err(error) => return Ok(Err(message(error))),
+            };
+            let out = lua.create_table()?;
+            out.set("status", done.status)?;
+            out.set("path", path.as_str())?;
+            out.set("bytes", done.bytes)?;
+            out.set("sha256", done.sha256.as_str())?;
+            Ok(Ok(out))
         })?,
     )?;
 

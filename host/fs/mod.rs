@@ -3,11 +3,13 @@
 pub mod hash;
 pub mod list;
 pub mod read;
+pub mod unzip;
 pub mod write;
 
 pub use hash::hash;
 pub use list::{list, Entry};
 pub use read::{read, read_lines};
+pub use unzip::unzip;
 pub use write::{append, mkdirp, remove, write};
 
 use anyhow::Result;
@@ -69,6 +71,25 @@ pub fn install(lua: &Lua, host: &Table) -> Result<()> {
     table.set("remove", lua.create_function(|_, path: String| outcome(remove(&path).map(|()| true)))?)?;
     table.set("mkdirp", lua.create_function(|_, path: String| outcome(mkdirp(&path).map(|()| true)))?)?;
     table.set("hash", lua.create_function(|_, path: String| outcome(hash(&path)))?)?;
+    // 解开一个 zip（`.ngupack` 同）到目录，返回写出去的相对路径清单。
+    // 包的分发格式就是 zip，而 `pack.install` 只认已解开的目录 —— 没有这个，
+    // "下载一个包再装"这条路从中间断掉。
+    table.set(
+        "unzip",
+        lua.create_function(
+            |lua, (archive, dest, strip): (String, String, Option<String>)| {
+                let written = match unzip(&archive, &dest, strip.as_deref()) {
+                    Ok(list) => list,
+                    Err(error) => return Ok(Err(message(error))),
+                };
+                let out = lua.create_table()?;
+                for (index, one) in written.iter().enumerate() {
+                    out.set(index + 1, one.as_str())?;
+                }
+                Ok(Ok(out))
+            },
+        )?,
+    )?;
 
     host.set("fs", table)?;
     Ok(())

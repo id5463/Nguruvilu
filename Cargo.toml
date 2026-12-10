@@ -21,6 +21,10 @@ tokio = { version = "1", features = ["full"] }
 futures-util = "0.3"
 reqwest = { version = "0.12", features = ["blocking", "stream", "json", "rustls-tls"], default-features = false }
 rusqlite = { version = "0.32", features = ["bundled"] }
+# 包的分发格式是 zip（.ngupack 只是扩展名不同）。只开 deflate：bzip2/zstd/aes
+# 在包归档里不会出现，而每多开一个 feature 就多一份要编译的 C 依赖。
+sha2 = "0.10"
+zip = { version = "2.4", default-features = false, features = ["deflate"] }
 
 # 窗口与内嵌浏览器。只在 host/window.rs 里用，并且只有 Windows/macOS/Linux 桌面
 # 目标会编它 —— 一个只跑 `-p` 的服务器构建不需要这些。

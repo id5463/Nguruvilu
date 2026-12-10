@@ -176,6 +176,83 @@ end
 --- `opts.scope` 是 "global"（默认）或 "session"：装到会话层的包只有那一段对话看得见，
 --- 而文件仍然落在同一个 `<home>/packs/` 下——两份拷贝才能隔离的是账本和停用标记，
 --- 文件重复只会让两个对话各改各的一份，谁都收不到对方的更新。
+-- 归档认法：按扩展名，或者按头两个字节（`PK`）。
+--
+-- 不看扩展名只看字节是更稳的（用户把 .zip 改成 .ngupack 是常事），但读头两字节
+-- 要整文件读，而判"这是不是目录"用不到它 —— 所以两条都留。
+local ARCHIVE_EXT = { zip = true, ngupack = true, dshpack = true }
+
+local function is_archive(path)
+  local ext = path:match("%.([%w]+)$")
+  if ext and ARCHIVE_EXT[ext:lower()] then return true end
+  if not host.fs.exists(path) then return false end
+  local head = host.fs.read_lines(path, 1, 1)
+  -- 二进制第一行不是 UTF-8 时 read_lines 会失败，那就它不是我们能解的归档。
+  return type(head) == "table" and type(head[1]) == "string"
+end
+
+-- 解到临时目录，然后在里面找"哪个目录才是包根"。
+--
+-- 归档有两种常见形状：清单在根上，或者整个包套在一个顶层目录里（`zip -r name.zip
+-- name/`）。两种都得认，否则同一份包从不同人手里打出来一半能装一半不能。
+local function unpack_to(archive, where)
+  local made = host.fs.mkdirp(where)
+  if not made then return nil, ("建不了临时目录 %s"):format(where) end
+  local list, err = host.fs.unzip(archive, where, nil)
+  if not list then return nil, ("解不开 %s：%s"):format(archive, tostring(err)) end
+
+  local function has_manifest(dir)
+    local name = package.loaded["pack.manifest"]
+    local names = { "ngu.index.json", "ds.index.json", "dsh.index.json" }
+    for _, one in ipairs(names) do
+      if host.fs.exists(dir .. "/" .. one) then return true end
+    end
+    return false
+  end
+
+  if has_manifest(where) then return where end
+  local entries = host.fs.list(where)
+  if type(entries) == "table" then
+    for _, entry in ipairs(entries) do
+      if entry.is_dir and has_manifest(where .. "/" .. entry.name) then
+        return where .. "/" .. entry.name
+      end
+    end
+  end
+  return nil, ("%s 里找不到清单（ngu.index.json），它不像一个包"):format(archive)
+end
+
+-- 远程规格：`https://…`、`http://…`、`github:owner/repo[@分支]`。
+--
+-- 这是 v1 的入口形状（`ngu install <path|github:…|https://…>`）：一条命令既装本地
+-- 归档，也装网上的包。区别只在"先把字节拿到本地"这一步。
+local function is_remote(source)
+  return source:match("^https?://") ~= nil or source:match("^github:") ~= nil
+end
+
+local function remote_url(source)
+  local spec = source:match("^github:(.+)$")
+  if not spec then return source end
+  local repo, branch = spec:match("^([^@]+)@?(.*)$")
+  if type(repo) ~= "string" or repo == "" then return nil end
+  if branch == nil or branch == "" then branch = "main" end
+  return ("https://github.com/%s/archive/refs/heads/%s.zip"):format(repo, branch)
+end
+
+-- 下载到 <home>/tmp，返回本地路径。sha256 只记不校验。
+local function fetch_remote(source)
+  local url = remote_url(source)
+  if not url then return nil, ("看不懂这个下载规格：%s"):format(source) end
+  if type(host.net) ~= "table" or type(host.net.download) ~= "function" then
+    return nil, "宿主没有 host.net.download，装不了网络上的包"
+  end
+  local stamp = type(host.uuid) == "function" and host.uuid() or tostring(os.time())
+  local path = (host.home or ".") .. "/tmp/download-" .. tostring(stamp) .. ".zip"
+  local got, err = host.net.download { url = url, path = path, timeout = 900 }
+  if not got then return nil, ("下载 %s 失败：%s"):format(url, tostring(err)) end
+  return path, nil, { url = url, sha256 = got.sha256, bytes = got.bytes }
+end
+
 function M.install(opts)
   if type(opts) == "string" then opts = { dir = opts } end
   if type(opts) ~= "table" then return nil, "pack.install: 参数必须是 { dir, as, scope }" end
@@ -184,10 +261,38 @@ function M.install(opts)
     return nil, "pack.install: 需要 dir（要装的包目录）"
   end
   source = trim(source)
+
+  -- 网络规格：先落成文件，下面按归档处理。
+  local downloaded
+  if is_remote(source) then
+    local local_file, fetch_err, meta = fetch_remote(source)
+    if not local_file then return nil, ("pack.install: %s"):format(tostring(fetch_err)) end
+    downloaded, source = meta, local_file
+  end
+
   if not host.fs.exists(source) then return nil, ("pack.install: %s 不存在"):format(source) end
 
+  -- 归档（.zip / .ngupack / .dshpack）：先解到临时目录再按目录装。
+  --
+  -- 这是 v1 就有的入口（`ngu install <文件>`），也是"从网络装包"的落点：
+  -- 下载下来的一定是归档，而这里以前只接受已解开的目录，于是"能下、装不上"。
+  local staging
+  if is_archive(source) then
+    local stamp = type(host.uuid) == "function" and host.uuid() or tostring(os.time())
+    staging = (host.home or ".") .. "/tmp/install-" .. tostring(stamp)
+    local root, unpack_err = unpack_to(source, staging)
+    if not root then return nil, ("pack.install: %s"):format(tostring(unpack_err)) end
+    source = root
+  end
+
+  -- 下面无论走哪条路，出错时都要把临时目录清掉：留着它下次会因为"已存在"走向别的分支。
+  local function give_up(why)
+    if staging then pcall(host.fs.remove, staging) end
+    return nil, why
+  end
+
   local manifest, manifest_err = read_manifest(source)
-  if not manifest then return nil, ("pack.install: %s"):format(manifest_err) end
+  if not manifest then return give_up(("pack.install: %s"):format(manifest_err)) end
   local name = manifest.name
   if type(opts.as) == "string" and opts.as:match("%S") then
     name = opts.as:match("^%s*(.-)%s*$")
@@ -233,8 +338,10 @@ function M.install(opts)
     name = name, version = version, files = files, dir = dest,
     scope = scope, session = opts.session, source = source,
   }
-  if not recorded then return nil, ("pack.install: %s"):format(record_err) end
-  return { name = name, version = version, files = files, scope = scope }
+  if not recorded then return give_up(("pack.install: %s"):format(record_err)) end
+  if staging then pcall(host.fs.remove, staging) end
+  return { name = name, version = version, files = files, scope = scope,
+    unpacked = staging ~= nil, source = source, download = downloaded }
 end
 
 return M
