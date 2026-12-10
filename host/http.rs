@@ -321,6 +321,29 @@ fn answer(stream: TcpStream, bus: &Bus, prompts: &Queue, dist: Option<&str>) -> 
         );
     }
 
+    // 这一份到底是哪个程序、什么时候编的、home 在哪。
+    //
+    // 存在的理由只有一个：当"列表里有、点进去 404"这种事发生时，第一个要排除的
+    // 就是"你跑的根本不是刚修的那一份"。把答案摆在界面上，就不用靠猜。
+    if path.split('?').next() == Some("/api/version") {
+        let exe = std::env::current_exe().unwrap_or_default();
+        let built = std::fs::metadata(&exe)
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|since| since.as_secs())
+            .unwrap_or(0);
+        let body = serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "pid": std::process::id(),
+            "exe": exe.to_string_lossy(),
+            "exe_built_unix": built,
+            "home": crate::home_dir().to_string_lossy(),
+        });
+        return write_response(stream, 200, "application/json; charset=utf-8",
+            body.to_string().into_bytes());
+    }
+
     // 哪些包带界面。和 /api/sessions 同一个理由：内核已经发布过，这里只是读一份
     // 快照，不走 prompt 队列。
     if path.split('?').next() == Some("/api/packs") {

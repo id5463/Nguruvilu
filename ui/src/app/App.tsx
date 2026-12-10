@@ -23,7 +23,7 @@ type Action =
 
 const COLUMN: CSSProperties = { width: '100%', maxWidth: 820, boxSizing: 'border-box', margin: '0 auto' };
 
-const S: Record<'banner' | 'error' | 'composer', CSSProperties> = {
+const S: Record<'banner' | 'error' | 'composer' | 'build', CSSProperties> = {
   banner: {
     flex: 'none', padding: '6px 16px', fontSize: 12.5, textAlign: 'center', color: 'var(--muted,#6b7280)',
     borderBottom: '1px solid var(--border,#e3e6ea)', background: 'var(--code-bg,#f5f6f8)',
@@ -33,9 +33,37 @@ const S: Record<'banner' | 'error' | 'composer', CSSProperties> = {
     whiteSpace: 'pre-wrap', borderRadius: 8, color: 'var(--danger,#d33a3a)', border: '1px solid var(--danger,#d33a3a)',
   },
   composer: { ...COLUMN, flex: 'none', padding: '0 16px 16px' },
+  // 侧栏最底下那一行小字：这一份是谁、什么时候编的、home 在哪。
+  build: {
+    flex: 'none', marginTop: 'auto', padding: '8px 12px', fontSize: 10.5, lineHeight: 1.5,
+    color: 'var(--muted,#6b7280)', borderTop: '1px solid var(--border,#e3e6ea)',
+    wordBreak: 'break-all',
+  },
 };
 
 const reasonOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+
+/**
+ * 这一份是哪个程序、什么时候编的、home 在哪。
+ *
+ * 界面自己报身份，是为了不再出现"你跑的不是我修的那一份"这种对外面看不见的错位。
+ * 它失败也只是少一行字，不该挡住任何东西。
+ */
+function Build() {
+  const [info, setInfo] = useState<string>('读取中…');
+  useEffect(() => {
+    fetch('/api/version', { cache: 'no-store' })
+      .then((response) => response.json())
+      .then((body: { version?: string; exe_built_unix?: number; home?: string; pid?: number }) => {
+        const when = body.exe_built_unix
+          ? new Date(body.exe_built_unix * 1000).toLocaleString('zh-CN', { hour12: false })
+          : '未知';
+        setInfo(`v${body.version ?? '?'} · 编译 ${when} · pid ${body.pid ?? '?'} · home ${body.home ?? '?'}`);
+      })
+      .catch(() => setInfo('/api/version 读不到 —— 后端可能是旧的一份'));
+  }, []);
+  return <div style={S.build} title={info}>{info}</div>;
+}
 
 // 本地消息也要有稳定 id：分支服务和 React 的 key 都靠它
 let seq = 0;
@@ -197,6 +225,7 @@ export function App() {
             onNew={fresh}
           />
           <Slot name="sidebar.footer" />
+          <Build />
         </>
       }
       details={<Slot name="panel" style={{ height: '100%' }} />}

@@ -38,6 +38,25 @@ const reasonOf = (status: number, body: string): string => {
   return text === '' ? `HTTP ${status}` : text.slice(0, 300)
 }
 
+/**
+ * 服务端的 404 有时候带诊断字段（exists / home / file / note）。把它们也带上：
+ * 只显示一句"没有这个会话"会让"文件不在"和"文件在但读不出来"看起来是同一件事，
+ * 而那两种原因的修法完全不同。
+ */
+const detailOf = (body: string): string => {
+  try {
+    const parsed = JSON.parse(body) as Record<string, unknown>
+    const parts: string[] = []
+    if (typeof parsed.note === 'string') parts.push(parsed.note)
+    if (typeof parsed.home === 'string') parts.push(`home=${parsed.home}`)
+    if (typeof parsed.file === 'string') parts.push(`glass=${parsed.file}`)
+    if (Array.isArray(parsed.near) && parsed.near.length > 0) parts.push(`附近=${parsed.near.join(', ')}`)
+    return parts.length === 0 ? '' : `\n${parts.join('\n')}`
+  } catch {
+    return ''
+  }
+}
+
 const send = async (path: string, init: RequestInit): Promise<unknown> => {
   let response: Response
   try {
@@ -49,7 +68,7 @@ const send = async (path: string, init: RequestInit): Promise<unknown> => {
   }
   const text = await response.text().catch(() => '')
   if (!response.ok) {
-    throw new Error(`${path} 失败（HTTP ${response.status}）：${reasonOf(response.status, text)}`)
+    throw new Error(`${path} 失败（HTTP ${response.status}）：${reasonOf(response.status, text)}${detailOf(text)}`)
   }
   if (text.trim() === '') {
     return undefined
