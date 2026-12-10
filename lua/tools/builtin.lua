@@ -120,6 +120,33 @@ function M.all()
     })
   if pack then out[#out + 1] = pack end
 
+  -- 派子任务：算好命令、起进程、立刻返回，用日志收结果。
+  local delegate = from("delegate", "delegate",
+    "把一个能独立说清的任务派给一个干净的子进程，立刻返回。它看不到这段对话，任务必须自带全部背景（路径、期望结果）。用 delegate_check 读进度。",
+    {
+      type = "object",
+      properties = {
+        task = { type = "string", description = "完整任务，自成一体" },
+        cwd = { type = "string", description = "它在哪里跑" },
+        packs = { type = "string", description = "它看得见哪些包：none / all / 逗号分隔（默认 none）" },
+        session = { type = "string", description = "续在已有会话上" },
+      },
+      required = { "task" },
+    })
+  if delegate then out[#out + 1] = delegate end
+
+  local check = from("delegate", "delegate_check",
+    "读一个子任务的进度：是否结束、调了几次工具、它最后说了什么。",
+    {
+      type = "object",
+      properties = {
+        log = { type = "string", description = "delegate 返回的日志路径" },
+        session = { type = "string", description = "或者给会话 id（会找对应日志）" },
+        tail = { type = "integer", description = "只显示末尾多少字，默认 1200" },
+      },
+    })
+  if check then out[#out + 1] = check end
+
   return out
 end
 
