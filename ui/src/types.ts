@@ -64,7 +64,54 @@ export type CompactionEv = EvBase & {
   kept: number
 }
 
+/**
+ * 压缩。字段都可缺：内核只带这次真的有的那几个。
+ *
+ * 这条必须显示出来 —— 压缩不可逆（历史被改写成一条摘要），它发生时对话会突然
+ * 变短、模型突然忘了前面的事。界面上一个字都不说的话，那看起来像模型抽风。
+ */
+export type CompactEv = EvBase & {
+  ev: 'compact'
+  version?: number
+  summarized?: number
+  pinned?: number
+  tokens_before?: number
+  tokens_after?: number
+}
+
+/** 没压成。reason 是给人看的一句话（"占了 3/128000"这种）。 */
+export type CompactSkippedEv = EvBase & {
+  ev: 'compact.skipped'
+  reason?: string
+  tokens?: number
+  window?: number
+  window_from?: string
+}
+
+/** 压缩生效了，但记录没写进会话文件 —— 下次启动会按未压缩的全量历史重放。 */
+export type CompactRecordFailedEv = EvBase & {
+  ev: 'compact.record_failed'
+  reason?: string
+}
+
+/** 剪枝：过大的工具回显被截短（可逆，原文还在会话文件里）。 */
+export type PruneEv = EvBase & {
+  ev: 'prune'
+  pruned?: number
+  saved_chars?: number
+  tokens?: number
+  window?: number
+}
+
+/** 包集合变了（对话中途换包），下一步请求会带新的工具表。 */
+export type PacksEv = EvBase & {
+  ev: 'packs'
+  generation?: number
+  tools?: number
+}
+
 export type TurnEndEv = EvBase & {
+
   ev: 'turn.end'
   steps: number
   tool_calls: number
@@ -89,6 +136,11 @@ export type Ev =
   | UsageEv
   | InjectionEv
   | CompactionEv
+  | CompactEv
+  | CompactSkippedEv
+  | CompactRecordFailedEv
+  | PruneEv
+  | PacksEv
   | TurnEndEv
   | ErrorEv
   | SessionEndEv

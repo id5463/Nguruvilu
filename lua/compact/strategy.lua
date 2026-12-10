@@ -59,8 +59,20 @@ function M.compact(opts)
   end
 
   -- 第二步：切在哪。
+  -- 保留预算：显式设置优先；没给就按窗口的 35% 算。
+  --
+  -- 以前这里直接把 nil 透传给 plan，而 plan 的默认是写死的 12000 token —— 和窗口
+  -- 无关。于是在小窗口上（6000）实测：总量 5292、远超门槛，plan 却说"要压的只有
+  -- 0 条"，因为保留预算比总量还大。35% 正是梯子第一层的门槛（以下不动手），
+  -- 所以"留下 35%"和"压力不大就什么都不做"本来就该是同一个数。
+  local keep = tonumber(opts.keep_tokens)
+  if not keep or keep < 1 then
+    local window = tonumber(opts.window)
+    keep = (window and window > 0) and math.max(1024, math.floor(window * 0.35)) or nil
+  end
+
   local cut, cut_why = plan.plan(messages, {
-    keep_tokens = opts.keep_tokens,
+    keep_tokens = keep,
     count = estimate and estimate.each(messages) or nil,
   })
   if not cut then return nil, cut_why or "没有可压的段" end

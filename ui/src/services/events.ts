@@ -75,6 +75,17 @@ const endTool = (
   }));
 };
 
+// 落一条 system 消息。系统提示要留在记录里，而不是一闪而过的浮层。
+let said = 0;
+const say = (state: ChatState, role: ChatMessage['role'], text: string): ChatState => {
+  if (text.trim() === '') return state;
+  said += 1;
+  return {
+    ...state,
+    messages: [...state.messages, { id: `sys-${Date.now().toString(36)}-${said}`, role, text }],
+  };
+};
+
 export function reduce(state: ChatState, ev: Ev): ChatState {
   switch (ev.ev) {
     case 'session.start':
@@ -146,7 +157,43 @@ export function reduce(state: ChatState, ev: Ev): ChatState {
     case 'session.end':
       return { ...state, running: false };
 
-    // injection / compaction 目前界面上没有位置，等有组件要显示再在这里落字段。
+    // 压缩 / 剪枝 / 包变更 —— 界面上必须说出来。
+    //
+    // 这三件事有几个共同点：**不可逆**（历史被改写、输出被截断）、**花时间**
+    // （一次摘要调用）、**用户看不见**（它们不是消息，是过程）。一条都不显示的
+    // 后果很具体：对话突然变短、模型突然忘了前面的事、突然多了几个工具，而界面上
+    // 一个字都没有 —— 那看起来像模型自己抽风了。
+    //
+    // 落成一条 system 消息而不是浮层：它要和上下文一样留在记录里，事后能对着看。
+    case 'compact': {
+      const parts = ['上下文已压缩']
+      if (typeof ev.summarized === 'number') parts.push(`合并了 ${ev.summarized} 条消息`)
+      if (typeof ev.tokens_before === 'number' && typeof ev.tokens_after === 'number') {
+        parts.push(`${ev.tokens_before} → ${ev.tokens_after} token`)
+      }
+      if (typeof ev.version === 'number') parts.push(`第 ${ev.version} 版摘要`)
+      if (typeof ev.pinned === 'number') parts.push(`原样保留 ${ev.pinned} 条`)
+      return say(state, 'system', parts.join('，'))
+    }
+
+    case 'compact.skipped':
+      // 只在它说明了理由时落一条：没有理由的「跳过」是噪音，有理由的是线索。
+      return str(ev.reason) !== '' ? say(state, 'system', `这次没压缩：${str(ev.reason)}`) : state
+
+    case 'compact.record_failed':
+      return say(state, 'system', `压缩已经生效，但没记进会话文件：${str(ev.reason)}`)
+
+    case 'prune': {
+      const bits: string[] = []
+      if (typeof ev.pruned === 'number') bits.push(`剪短了 ${ev.pruned} 条过大的工具回显`)
+      if (typeof ev.saved_chars === 'number') bits.push(`省下 ${ev.saved_chars} 字符`)
+      return say(state, 'system', bits.length > 0 ? bits.join('，') : '剪掉了一些过大的工具回显')
+    }
+
+    case 'packs':
+      return say(state, 'system',
+        typeof ev.tools === 'number' ? `包集合变了，现在有 ${ev.tools} 个工具` : '包集合变了')
+
     default:
       return state;
   }
