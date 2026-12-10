@@ -58,15 +58,18 @@ $dirty = (& git status --porcelain 2>$null)
 $built = (Get-Item $exe).LastWriteTime
 $sha = (Get-FileHash (Join-Path $Out 'ngu.exe') -Algorithm SHA256).Hash
 
+# VERSION.txt 故意是纯 ASCII：它会被 启动.cmd 里的 `type` 直接打到控制台，而
+# 控制台的代码页是 936（中文 Windows），UTF-8 中文进去就是一朵乱码 —— 而那行
+# 字存在的意义恰恰是"让人一眼看清这是哪一份"，看不懂等于没有。
 @"
-nguruvilu v2 便携包
-生成时间 : $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
-exe 构建 : $built
-git 提交 : $commit$(if ($dirty) { '（工作区有未提交改动）' } else { '（干净）' })
+nguruvilu v2 portable
+packaged : $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
+exe built: $built
+git      : $commit$(if ($dirty) { ' (dirty working tree)' } else { ' (clean)' })
 exe sha  : $sha
-内容     : ngu.exe / lua\ / ui\dist\ / 启动.cmd
-数据目录 : %USERPROFILE%\.nguruvilu（可用 NGU_HOME 改）
-"@ | Set-Content (Join-Path $Out 'VERSION.txt') -Encoding UTF8
+contents : ngu.exe / lua\ / ui\dist\ / 启动.cmd
+data dir : %USERPROFILE%\.nguruvilu  (override with NGU_HOME)
+"@ | Set-Content (Join-Path $Out 'VERSION.txt') -Encoding ASCII
 
 $files = Get-ChildItem $Out -Recurse -File
 $size = ($files | Measure-Object Length -Sum).Sum

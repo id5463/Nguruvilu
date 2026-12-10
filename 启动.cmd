@@ -1,43 +1,49 @@
 @echo off
-REM Nguruvilu 启动器。双击这个文件就能用。
+REM Nguruvilu v2 launcher. Double-click this file.
 REM
-REM 它做的事：找到 ngu.exe、确认界面文件在、然后把它叫起来。
-REM 路径全部从 %~dp0 推出来，所以整个目录搬到哪都能跑。
+REM Every path is derived from %~dp0, so the whole folder can be moved anywhere.
+REM
+REM This file is deliberately ASCII-only. A .cmd written in UTF-8 is parsed by
+REM cmd.exe with the *console* code page (936 on a Chinese Windows), so the bytes
+REM of a Chinese comment get read as garbage -- and when a trailing byte swallows
+REM the CR, the next fragment is executed as a command instead of being a comment.
+REM That is exactly how this launcher died once with
+REM "not recognized as an internal or external command". Keep it ASCII.
 
 setlocal
 cd /d "%~dp0"
 
 set "NGU=%~dp0ngu.exe"
 if not exist "%NGU%" (
-  echo 找不到 ngu.exe：%~dp0ngu.exe
-  echo 先编译：cargo build --release
+  echo ngu.exe not found: %~dp0ngu.exe
+  echo Build it first: cargo build --release --offline
   pause
   exit /b 1
 )
 
 if not exist "%~dp0ui\dist\index.html" (
-  echo 找不到界面文件：%~dp0ui\dist\index.html
-  echo 先构建：cd ui ^&^& npm install ^&^& npm run build
+  echo ui\dist\index.html not found: %~dp0ui\dist\index.html
+  echo Build it first: cd ui ^&^& npm run build
   pause
   exit /b 1
 )
 
-REM 把这一份是哪个构建打出来。窗口一开就能看见，省得"我到底跑的是哪份"要靠猜
-REM —— 上一次正是因为给了一个旧目录，修完还是同样的报错。
+REM Print which build this is. UTF-8 for that one file only; the batch itself
+REM stays ASCII so this cannot break parsing.
 if exist "%~dp0VERSION.txt" (
+  chcp 65001 >nul 2>nul
   echo.
   type "%~dp0VERSION.txt"
   echo.
 )
 
-REM 不带参数就是开窗口。窗口关掉进程就退，所以这里不需要开浏览器，
-REM 也不需要等端口 —— 顺序在程序内部定死了。
+REM No arguments means "open the window". Closing the window ends the process,
+REM so nothing here needs to wait for a port.
 "%NGU%"
 
-REM 非正常退出时窗口别立刻关，好让人看到错误信息。
 if errorlevel 1 (
   echo.
-  echo 出了点问题，上面是错误信息。
+  echo Something went wrong. The error message is above.
   pause
 )
 
