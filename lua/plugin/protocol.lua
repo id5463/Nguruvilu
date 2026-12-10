@@ -21,7 +21,27 @@ local function request(entry, frame, timeout)
     return nil, ("写不进插件 %q 的 stdin"):format(entry.id)
   end
   local deadline = host.now() + (timeout or 5) * 1000
+  local stderr_seen = {}
   while host.now() < deadline do
+    -- 主动把宿主缓冲里的新行取回来。
+    --
+    -- 以前这里只等 `on_stdout` 回调填 inbox，而宿主写明了回调在 Lua 阻塞期间
+    -- 不会触发 —— 于是插件永远"不应答"，看起来像它死了。改成轮询之后，这条路
+    -- 才真的通。
+    if type(host.proc.take_output) == "function" then
+      local got = host.proc.take_output(entry.pid)
+      if type(got) == "table" then
+        for _, line in ipairs(got.stdout or {}) do
+          local ok, decoded = pcall(host.json_decode, line)
+          if ok and type(decoded) == "table" then
+            inbox[#inbox + 1] = decoded
+          end
+        end
+        for _, line in ipairs(got.stderr or {}) do
+          if #stderr_seen < 8 then stderr_seen[#stderr_seen + 1] = line end
+        end
+      end
+    end
     for index, message in ipairs(entry.inbox) do
       if message.op == frame.op and message.id == frame.id then
         table.remove(entry.inbox, index)
@@ -29,12 +49,14 @@ local function request(entry, frame, timeout)
       end
     end
     if not host.proc.alive(entry.pid) then
-      return nil, ("插件 %q 已退出"):format(entry.id)
+      local tail = #stderr_seen > 0 and ("；它说：" .. table.concat(stderr_seen, " / ")) or ""
+      return nil, ("插件 %q 已退出%s"):format(entry.id, tail)
     end
     host.sleep(5)
   end
-  return nil, ("插件 %q 在 %d 秒内没有回答 %s")
-    :format(entry.id, timeout or 5, frame.op)
+  local tail = #stderr_seen > 0 and ("；它的 stderr：" .. table.concat(stderr_seen, " / ")) or ""
+  return nil, ("插件 %q 在 %d 秒内没有回答 %s%s")
+    :format(entry.id, timeout or 5, frame.op, tail)
 end
 
 --- 起一个插件并问它有什么。
@@ -52,12 +74,8 @@ function M.start(spec)
     args = spec.args or {},
     cwd = spec.cwd,
     env = spec.env,
-    on_stdout = function(line)
-      local ok, decoded = pcall(host.json_decode, line)
-      if ok and type(decoded) == "table" then
-        inbox[#inbox + 1] = decoded
-      end
-    end,
+    -- 不装 on_stdout：唯一的消费者是下面的轮询，装了反而会在"Lua 恰好没阻塞"
+    -- 的时刻重复投递同一行。
   }
   if not handle then
     return nil, ("起插件 %q 失败：%s"):format(id, tostring(spec.exe))
@@ -81,13 +99,11 @@ function M.start(spec)
   -- （host/proc/mod.rs:112）："A callback cannot fire while Lua is blocked in a
   -- host call"。也就是说这个形态在当前的宿主上是做不到的 —— 与其让用户等满
   -- 60 秒再看到一句超时，不如 5 秒后直接说清楚。
-  local described, err = request(entry, { op = "describe", id = 0 }, spec.timeout or 5)
+  local described, err = request(entry, { op = "describe", id = 0 }, spec.timeout or 30)
   if not described then
     running[id] = nil
     pcall(host.proc.kill, pid, true)
-    return nil, ("插件 %q 没能在 5 秒内应答 describe：%s。进程插件这条路在当前的宿主上"
-      .. "还不通 —— 宿主的 stdout 回调在 Lua 阻塞期间不会触发；改用 MCP 形态"
-      .. "（stdio:）可以跑通。"):format(id, tostring(err))
+    return nil, ("插件 %q 没能应答 describe：%s"):format(id, tostring(err))
   end
   entry.tools = described.tools or {}
   entry.panels = described.panels or {}

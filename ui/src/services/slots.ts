@@ -11,7 +11,18 @@
 // 包的 JS 是异步加载的，而插槽容器早就渲染好了。所以注册时如果已经有容器在等，
 // 就立刻挂上去；反之容器出现时把已注册的都挂一遍。两条路都走通，顺序就不重要。
 
-export type Mount = (host: HTMLElement) => void | (() => void)
+/**
+ * 挂进插槽的东西。第二个参数是**上下文**：消息级插槽要告诉包"你挂在哪条消息上"，
+ * 否则它只能去猜 DOM。壳只传普通值，不传 React 对象 —— 包的代码不该依赖壳的框架。
+ */
+export type SlotContext = {
+  /** 消息级插槽：这条消息长什么样（role / text / id 都是普通字段）。 */
+  message?: { id: string; role: string; text?: string; name?: string }
+  /** 当前会话 id，消息级插槽里通常也要它。 */
+  session?: string
+}
+
+export type Mount = (host: HTMLElement, ctx?: SlotContext) => void | (() => void)
 
 interface Entry {
   mount: Mount
@@ -26,9 +37,9 @@ const hosts = new Map<string, Set<HTMLElement>>()
 const mounted = new WeakMap<HTMLElement, Array<() => void>>()
 
 /** 这个容器里立刻挂上一条，并把清理函数记下来。 */
-function attach(host: HTMLElement, entry: Entry): void {
+function attach(host: HTMLElement, entry: Entry, ctx?: SlotContext): void {
   try {
-    const cleanup = entry.mount(host)
+    const cleanup = entry.mount(host, ctx)
     const list = mounted.get(host) ?? []
     if (typeof cleanup === 'function') list.push(cleanup)
     mounted.set(host, list)
@@ -43,11 +54,11 @@ function attach(host: HTMLElement, entry: Entry): void {
 }
 
 /** 把一个插槽实现挂到某个容器上。返回卸载函数。 */
-export function mountInto(name: string, host: HTMLElement): () => void {
+export function mountInto(name: string, host: HTMLElement, ctx?: SlotContext): () => void {
   const set = hosts.get(name) ?? new Set<HTMLElement>()
   set.add(host)
   hosts.set(name, set)
-  for (const entry of registry.get(name) ?? []) attach(host, entry)
+  for (const entry of registry.get(name) ?? []) attach(host, entry, ctx)
   return () => {
     set.delete(host)
     for (const cleanup of mounted.get(host) ?? []) {
@@ -105,6 +116,7 @@ export const NAMES = [
   'composer.above',
   'composer.below',
   'main.above',
+  'message.actions',
   'header.actions',
   'panel',
 ] as const

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import type { CSSProperties } from 'react';
 import type { ChatMessage as Message } from '../types';
 import ChatMessage from './ChatMessage';
+import { Slot } from './Slot';
 
 export type ChatStreamProps = {
   messages: Message[];
@@ -142,7 +143,33 @@ export default function ChatStream({ messages, running, onBranch }: ChatStreamPr
             <EmptyNote running={running} />
           ) : (
             messages.map((message) => (
-              <ChatMessage key={message.id} message={message} onBranch={onBranch ?? NOOP} />
+              // 一条消息 + 它自己的插槽。包可以在这里加按钮（复制、重写、导出…），
+              // 而壳不需要知道它们是什么。
+              //
+              // `contentVisibility` 是"长会话不卡"的答案，而且比虚拟滚动便宜得多：
+              // 屏外消息不再排版和绘制，但 DOM 还在 —— 页面搜索、Ctrl+F、锚点跳转、
+              // 以及"往回滚还想看见原文"全都不受影响。真正的虚拟滚动要自己管高度
+              // 和滚动位置，换来的只是省一点内存，而代价是所有这些能力都得重做。
+              <div
+                key={message.id}
+                style={{
+                  contentVisibility: 'auto',
+                  containIntrinsicSize: '120px',
+                }}
+              >
+                <ChatMessage message={message} onBranch={onBranch ?? NOOP} />
+                <Slot
+                  name="message.actions"
+                  ctx={{
+                    message: {
+                      id: message.id,
+                      role: message.role,
+                      text: message.text,
+                      name: message.name,
+                    },
+                  }}
+                />
+              </div>
             ))
           )}
           {running && last?.role !== 'assistant' && (

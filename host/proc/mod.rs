@@ -43,6 +43,29 @@ pub fn install(lua: &Lua, host: &Table) -> Result<()> {
         })?,
     )?;
     table.set("alive", lua.create_function(|_, pid: u32| Ok(alive(pid)))?)?;
+    // 取走这个进程到目前为止的输出（stdout 与 stderr 分开，取走即清空）。
+    //
+    // 泵线程一直在往这张表里写（`pump` → `push_output`），但一直只有 `run`
+    // 用过它。进程插件需要的正是这个：它必须**自己来拿**，因为回调在 Lua 阻塞
+    // 期间不会触发（本文件下面那段注释讲的就是这件事）。
+    table.set(
+        "take_output",
+        lua.create_function(|lua, pid: u32| {
+            let (out, err) = take_output(pid);
+            let table = lua.create_table()?;
+            let stdout = lua.create_table()?;
+            for (index, line) in out.iter().enumerate() {
+                stdout.set(index + 1, line.as_str())?;
+            }
+            let stderr = lua.create_table()?;
+            for (index, line) in err.iter().enumerate() {
+                stderr.set(index + 1, line.as_str())?;
+            }
+            table.set("stdout", stdout)?;
+            table.set("stderr", stderr)?;
+            Ok(table)
+        })?,
+    )?;
     table.set("pid", lua.create_function(|_, ()| Ok(own_pid()))?)?;
     table.set("parent", lua.create_function(|_, ()| Ok(parent_pid()))?)?;
     table.set(
