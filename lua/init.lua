@@ -45,12 +45,9 @@ local ORDER = {
   "compact.strategy",
   -- 压缩记录：把"这段被压成了这条摘要"写进会话文件，加载时重放折叠。
   "compact.record",
-  "context.build",
-  "context.budget",
-  "context.sources",
+  -- （已删除：0 个调用方。改系统提示词走 dispatch 的 system.prompt 钩子）
   "agent",
   "agent.loop",
-  "agent.step",
   "agent.renew",
   "agent.spawn",
   "mcp.client",
@@ -78,7 +75,6 @@ local ORDER = {
   "pack.load",
   "skills.scan",
   "skills.prompt",
-  "compat.claude",
   "cli.args",
   "cli.render",
   "cli.doctor",

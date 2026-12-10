@@ -62,6 +62,145 @@ local function probe(get)
   return true, "配置齐了（没真发请求）"
 end
 
+-- 包：装了哪些、停用了哪些、每个包的装配清单**解析**得通不通。
+--
+-- 只解析不启动：doctor 不该在这里起一堆 MCP 服务器和插件进程（那要几秒，还可能
+-- 弹窗）。而"清单解析不了"恰恰是最该在 doctor 里就说出来的那类问题 —— 它会让包
+-- 在装载时静默地一个工具都不贡献。
+local function check_packs()
+  print("")
+  print("包")
+
+  local ledger = package.loaded["pack.ledger"]
+  if type(ledger) ~= "table" or type(ledger.entries) ~= "function" then
+    note("账本", "没加载（--script 模式下正常）")
+    return
+  end
+
+  local ok_read, entries = pcall(ledger.entries, {})
+  if not ok_read or type(entries) ~= "table" then
+    bad("账本读不出来", tostring(entries))
+    return
+  end
+
+  local names = {}
+  for name in pairs(entries) do names[#names + 1] = name end
+  table.sort(names)
+  if #names == 0 then
+    note("装了几个包", "0 个（ngu pack install <目录|URL>）")
+    return
+  end
+
+  local scope_mod = package.loaded["pack.scope"]
+  local enabled, disabled = 0, {}
+  for _, name in ipairs(names) do
+    local entry = entries[name]
+    local off
+    if type(scope_mod) == "table" and type(ledger.disabled) == "function" then
+      local called, flag = pcall(ledger.disabled, name, {})
+      if called then off = flag end
+    end
+    if off then
+      disabled[#disabled + 1] = name
+    else
+      enabled = enabled + 1
+      -- 只给启用的包验清单：停用的包解析失败不值得报，用户已经决定不要它了。
+      local dir = type(entry) == "table" and entry.dir or nil
+      if type(dir) ~= "string" or dir == "" then
+        bad(name, "账本里没有目录")
+      elseif not host.fs.exists(dir) then
+        bad(name, ("目录不存在：%s"):format(dir))
+      else
+        local assembly = package.loaded["assembly.read"]
+        local plan = package.loaded["assembly.plan"]
+        if type(assembly) == "table" and type(plan) == "table" then
+          local read_ok, doc = pcall(assembly.read, dir)
+          if not read_ok then
+            bad(name, ("装配清单读不了：%s"):format(tostring(doc)))
+          elseif doc == nil then
+            ok(name, "没有装配清单（只有内容文件）")
+          else
+            local plan_ok, steps = pcall(plan.plan, doc)
+            if not plan_ok then
+              bad(name, ("装配清单解析不了：%s"):format(tostring(steps)))
+            else
+              ok(name, ("%d 步"):format(#(type(steps) == "table" and steps or {})))
+            end
+          end
+        else
+          note(name, "没有 assembly 模块，跳过解析")
+        end
+      end
+    end
+  end
+
+  note("合计", ("%d 个包：%d 个启用，%d 个停用"):format(#names, enabled, #disabled))
+  if #disabled > 0 and #disabled <= 8 then
+    note("停用", table.concat(disabled, ", "))
+  end
+end
+
+-- 压缩漂移：会话文件里的压缩记录还认不认得出它压缩的那段历史。
+--
+-- 只查最近的几个会话：drift 是"文件被手工改过"的证据，扫全部会话只是慢，
+-- 而最近这几个正是最可能被动过的。
+local function check_drift(limit)
+  print("")
+  print("压缩记录")
+
+  local sessions = package.loaded["session"] or package.loaded["session.load"]
+  local record = package.loaded["compact.record"]
+  if type(record) ~= "table" or type(record.replay) ~= "function" then
+    note("跳过", "没有 compact.record")
+    return
+  end
+
+  local dir = (host.home or ".") .. "/sessions"
+  local files = host.fs.list(dir)
+  if type(files) ~= "table" then
+    note("跳过", "没有会话目录")
+    return
+  end
+
+  local picked = {}
+  for _, entry in ipairs(files) do
+    if not entry.is_dir and entry.name:match("%.jsonl$") then picked[#picked + 1] = entry end
+  end
+  table.sort(picked, function(a, b) return (a.mtime or 0) > (b.mtime or 0) end)
+
+  local checked, with_compaction, drifted = 0, 0, 0
+  for index = 1, math.min(limit or 5, #picked) do
+    local file = picked[index]
+    local id = file.name:gsub("%.jsonl$", "")
+    local loader = sessions and (sessions.load or sessions.read) or nil
+    if type(loader) == "function" then
+      local called, loaded = pcall(loader, id)
+      if called and type(loaded) == "table" then
+        checked = checked + 1
+        local history = loaded.messages or {}
+        local summary = loaded.header and loaded.header.drift or nil
+        if loaded.header and loaded.header.drift then
+          drifted = drifted + 1
+          bad(id, ("压缩记录对不上（drift=%s）"):format(tostring(loaded.header.drift)))
+        else
+          with_compaction = with_compaction + 1
+        end
+        local _ = history
+      end
+    end
+  end
+
+  if checked == 0 then
+    note("跳过", "会话读不出来")
+    return
+  end
+  if drifted == 0 then
+    ok("最近会话", ("看了 %d 个，没有漂移"):format(checked))
+  else
+    bad("漂移", ("%d 个会话的压缩记录对不上"):format(drifted))
+  end
+end
+
 function M.run(flags)
   local settings = require("settings")
   settings.load(host.home)
@@ -120,6 +259,9 @@ function M.run(flags)
   note("compact_percent", tostring(get("compact_percent")))
   note("max_steps", tostring(get("max_steps")))
   note("tool_timeout_secs", tostring(get("tool_timeout_secs")))
+
+  check_packs()
+  check_drift(5)
 
   print("")
   print("连通性")
