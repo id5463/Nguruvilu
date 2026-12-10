@@ -96,6 +96,38 @@ local function attach(registry, tools_module, id)
   return count
 end
 
+-- 进程插件声明的工具。
+--
+-- MCP 那条链路有 `mcp.tools` 负责"列出来 + 转调"，进程插件没有对应的模块 —— 它
+-- 的 `describe` 已经在起插件时拿到了（`plugin.protocol` 的 entry.tools），只是
+-- **从来没有人把它注册进工具表**。实测后果：包显示"起得来"，工具却是 0 个，模型
+-- 手上根本没有它，而且不报错。
+--
+-- 这里补上这一段：从正在跑的 entry 里取 tools，逐个注册，owner 记 `plugin:<id>`，
+-- 这样卸载时 `loader.revoke` 能整批撤掉。
+local function attach_plugin(registry, protocol, id)
+  local entry = type(protocol.entry) == "function" and protocol.entry(id) or nil
+  if type(entry) ~= "table" then return nil, ("插件 %q 没在跑"):format(tostring(id)) end
+
+  local count = 0
+  for _, tool in ipairs(type(entry.tools) == "table" and entry.tools or {}) do
+    local name = type(tool) == "table" and tool.name or nil
+    if type(name) == "string" and name ~= "" then
+      registry.register({
+        name = name,
+        description = type(tool.description) == "string" and tool.description or "",
+        schema = type(tool.schema) == "table" and tool.schema or nil,
+        -- 插件工具的名字就是它自己声明的名字（MCP 那边才加 mcp__ 前缀）：
+        -- 插件作者写 fake_hello，模型看到的就该是 fake_hello。
+        owner = "plugin:" .. tostring(id),
+        handler = function(args) return protocol.call(id, name, args) end,
+      })
+      count = count + 1
+    end
+  end
+  return count
+end
+
 -- 清单里的 `command` / `args` → `mcp.client.start` 要的形状。
 --
 -- args 必须是**表**：客户端内部用 `ipairs` 遍历它，传字符串会当场抛错。cwd 必须
@@ -144,6 +176,9 @@ local function one(registry, deps, name, dir, session, report)
   loader = dep("loader.apply", deps)
 
   local started = {}
+  -- 和 started 平行的第二条清单：装上的**进程插件** id。它们不走 mcp.tools，
+  -- 工具直接从 plugin.protocol 的 entry 里取，所以得单独报回去。
+  local plugins = {}
   if type(assembly) == "table" and type(plan) == "table" and type(loader) == "table" then
     local ok_read, manifest = pcall(assembly.read, dir)
     if ok_read and type(manifest) == "table" then
@@ -167,8 +202,10 @@ local function one(registry, deps, name, dir, session, report)
         -- 哪几步是 mcp：只有它们才该去列工具。技能步骤的 id 不是服务器 id，
         -- 拿它去问 tools/list 只会得到一句"没有这个服务器"。
         local mcp_steps = {}
+        local plugin_steps = {}
         for _, step in ipairs(steps) do
           if step.kind == "mcp" then mcp_steps[step.id] = true end
+          if step.kind == "plugin" then plugin_steps[step.id] = true end
         end
 
         local ok_apply, rows = pcall(loader.apply, {
@@ -182,6 +219,11 @@ local function one(registry, deps, name, dir, session, report)
         else
           for _, row in ipairs(type(rows) == "table" and rows or {}) do
             if row.ok and mcp_steps[row.id] then started[#started + 1] = row.id end
+            -- 插件工具的注册和 MCP 不一样：它们不经过 mcp.tools，所以在这里
+            -- 一次挂完（row.ok 说明 describe 已经应答过，entry.tools 是现成的）。
+            if row.ok and plugin_steps[row.id] then
+              plugins[#plugins + 1] = row.id
+            end
             if not row.ok and not row.skipped then
               report.failed[#report.failed + 1] = { id = row.id or name, why = tostring(row.error) }
             end
@@ -197,19 +239,19 @@ local function one(registry, deps, name, dir, session, report)
   end
 
   if #started > 0 then
-    return started
+    return started, plugins
   end
 
   -- 没有装配清单：退回清单自己点名的 mcp 文件。
   local content = dep("pack.content", deps)
   local client = dep("mcp.client", deps)
   if type(content) ~= "table" or type(client) ~= "table" then
-    return started
+    return started, plugins
   end
   local ok, loaded = pcall(content.apply, { pack = dir, dir = dir, session = { id = session } })
   if not ok then
     report.failed[#report.failed + 1] = { id = name, why = "读不了包内容：" .. why(loaded) }
-    return started
+    return started, plugins
   end
   for _, server in ipairs(type(loaded) == "table" and type(loaded.mcp) == "table"
     and type(loaded.mcp.servers) == "table" and loaded.mcp.servers or {}) do
@@ -227,7 +269,7 @@ local function one(registry, deps, name, dir, session, report)
       end
     end
   end
-  return started
+  return started, plugins
 end
 
 --- 把这段对话看得见的、没停用的包装起来。返回 `{packs, mcp, tools, failed}`。
@@ -286,7 +328,7 @@ function M.load(opts)
           report.failed[#report.failed + 1] = { id = name, why = bad, skipped = true }
         end
       else
-        local started = one(registry, deps, name, dir, opts.session, report)
+        local started, plugins = one(registry, deps, name, dir, opts.session, report)
         report.packs[#report.packs + 1] = name
         for _, id in ipairs(started) do
           report.mcp[#report.mcp + 1] = id
@@ -295,6 +337,20 @@ function M.load(opts)
             report.failed[#report.failed + 1] = { id = id, why = tostring(err) }
           else
             report.tools = report.tools + count
+          end
+        end
+        -- 进程插件的工具：不走 mcp.tools，直接问 plugin.protocol 要。
+        local protocol = package.loaded["plugin.protocol"]
+        for _, id in ipairs(plugins or {}) do
+          if type(protocol) ~= "table" then
+            report.failed[#report.failed + 1] = { id = id, why = "没有 plugin.protocol" }
+          else
+            local count, err = attach_plugin(registry, protocol, id)
+            if not count then
+              report.failed[#report.failed + 1] = { id = id, why = tostring(err) }
+            else
+              report.tools = report.tools + count
+            end
           end
         end
       end

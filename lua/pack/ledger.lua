@@ -297,13 +297,23 @@ function M.record(spec)
 
   local existing = doc.packs[name]
   local entry = type(existing) == "table" and copy_of(existing) or {}
-  local root = type(spec.dir) == "string" and tidy(spec.dir) ~= ""
-    and tidy(spec.dir) or (tidy(host.home or "") .. ("/packs/%s-%s"):format(name, version))
+  -- 只有调用方**确实知道**目录时才写它。
+  --
+  -- 两个调用方的知识不一样：`pack.install` 知道自己把它放在哪（`spec.dir`），
+  -- 而 `loader.apply` 记账只记"哪几步装上了"，它压根不知道目录 —— 传进来是空的。
+  -- 以前这里把"空"当成"按约定重算"，于是装载一轮就把 install 写好的目录覆盖成
+  -- `<home>/packs/<名字>-<版本>`，而它手里没有版本 → `<名字>-`。磁盘上明明好着，
+  -- 下一次装载却报"目录不存在 …/packs/fake-plugin-"，看起来像包坏了。
+  local known = type(spec.dir) == "string" and tidy(spec.dir) ~= "" and tidy(spec.dir) or nil
+  local existing_version = type(existing) == "table" and type(existing.version) == "string"
+    and existing.version or ""
+  local fallback_version = version ~= "" and version or existing_version
+  local root = known or (tidy(host.home or "") .. ("/packs/%s-%s"):format(name, fallback_version))
 
   entry.name = name
   if version ~= "" or entry.version == nil then entry.version = version end
   entry.scope = layer.scope
-  entry.dir = root
+  entry.dir = known or entry.dir or root
   entry.installed_at = entry.installed_at or stamped()
 
   if spec.files ~= nil then

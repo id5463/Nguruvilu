@@ -1605,6 +1605,7 @@ dependencies = [
  "sha2",
  "tao",
  "tokio",
+ "windows-sys 0.61.2",
  "wry",
  "zip",
 ]

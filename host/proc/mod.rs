@@ -6,6 +6,7 @@ pub mod spawn;
 
 pub use kill::kill;
 pub use query::{alive, exit_now, own_pid, parent_pid, wait};
+pub mod decode;
 pub use spawn::{drain, reap, spawn, take_output, write_line, SpawnSpec};
 
 use anyhow::Result;

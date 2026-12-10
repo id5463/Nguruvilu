@@ -195,6 +195,15 @@ pub fn spawn(spec: SpawnSpec) -> Result<u32> {
     let mut command = Command::new(&exe);
     command.args(&args);
     command.envs(env.iter().map(|(key, value)| (key.as_str(), value.as_str())));
+    // 能让子进程说 UTF-8 的运行时，就在这里对齐 —— 调用方显式给了的不覆盖。
+    //
+    // 只解输出不够：python 读我们写进 stdin 的 JSON 时，默认也按控制台代码页解，
+    // 一个中文参数进去就已经歪了。两个方向都对齐，才叫"能传中文"。
+    for (key, value) in super::decode::utf8_env() {
+        if !env.iter().any(|(have, _)| *have == key) {
+            command.env(key, value);
+        }
+    }
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     if let Some(dir) = &cwd {
         command.current_dir(dir);
@@ -268,12 +277,13 @@ fn pump<R: Read>(pipe: R, sink: Sink, owner: u32, is_err: bool) {
         while line.last().is_some_and(|byte| *byte == b'\n' || *byte == b'\r') {
             line.pop();
         }
-        push_output(owner, &String::from_utf8_lossy(&line), is_err);
+        // 按"UTF-8 → 系统 ANSI 代码页 → lossy"解码，见 proc/decode.rs：
+        // 一个 Windows 上的 Python 插件写的是 cp936 字节，以前一次 lossy 就把
+        // 中文变成了代替符，模型再也还原不回来。
+        let text = super::decode::decode(&line);
+        push_output(owner, &text, is_err);
         if let Some(sink) = &sink {
-            // Lossy, and byte-wise rather than `lines()`: children on Windows
-            // print in the console code page, and one bad byte would otherwise
-            // end the whole stream.
-            sink(&String::from_utf8_lossy(&line));
+            sink(&text);
         }
     }
 }

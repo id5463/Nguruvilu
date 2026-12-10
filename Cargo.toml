@@ -29,6 +29,9 @@ zip = { version = "2.4", default-features = false, features = ["deflate"] }
 # 窗口与内嵌浏览器。只在 host/window.rs 里用，并且只有 Windows/macOS/Linux 桌面
 # 目标会编它 —— 一个只跑 `-p` 的服务器构建不需要这些。
 [target.'cfg(not(target_os = "android"))'.dependencies]
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Globalization", "Win32_Foundation"] }
+
 tao = "0.30"
 wry = "0.47"
 
