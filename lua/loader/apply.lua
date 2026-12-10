@@ -131,7 +131,13 @@ local function start_plugin(step, module, base)
   if raw == "" and type(config.exe) == "string" then raw = config.exe end
   if raw == "" then return nil, "source 里没有可执行文件，也没有 config.exe" end
 
-  local exe = resolve(raw, base)
+  -- `plugin:` 也可以是一整行命令（`plugin:C:/.../python.exe plugin.py`），
+  -- 和 `stdio:` 一个读法。有了它，用脚本语言写插件就不必先编译成 exe ——
+  -- 而"能写一个假的来验证协议"正是这条路能不能修好的前提。
+  local inline = words(raw)
+  local exe = resolve(inline[1] or raw, base)
+  local from_source = {}
+  for index = 2, #inline do from_source[#from_source + 1] = inline[index] end
   -- Windows 上清单里经常写的是不带扩展名的名字（`bin/ngu-delegate`），而磁盘上
   -- 是 `ngu-delegate.exe` —— 老版本的内核会自己补 .exe，v2 没有，于是**所有进程
   -- 插件包在 Windows 上都起不来**，报"可执行文件不存在"，看起来像包缺文件。
@@ -145,7 +151,10 @@ local function start_plugin(step, module, base)
     return nil, ("可执行文件 %s 不存在%s"):format(exe, hint)
   end
   return module.start {
-    id = step.id, exe = exe, args = args_of(config), env = config.env, cwd = base,
+    id = step.id, exe = exe,
+    -- 显式 config.args 优先；没有就用 source 里那几个词。
+    args = (#args_of(config) > 0) and args_of(config) or from_source,
+    env = config.env, cwd = base,
   }
 end
 

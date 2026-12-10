@@ -62,6 +62,17 @@ local function source_of(kind, entry, where)
     end
     return "stdio:" .. table.concat(parts, " ")
   end
+  -- 插件可以不写 source，改成在 config 里给 exe（+ args）。
+  --
+  -- 这条路径重要在"用脚本语言写插件"：`exe` 可以是解释器的绝对路径，`args`
+  -- 是脚本。没有它，插件只能是编译好的可执行文件 —— 而写一个假的来验证协议
+  -- 都得先编译一遍。
+  if kind == "plugin" then
+    local config = type(entry.config) == "table" and entry.config or {}
+    if type(config.exe) == "string" and config.exe:match("%S") then
+      return "plugin:" .. config.exe
+    end
+  end
   fail(where, " 没有 source")
 end
 

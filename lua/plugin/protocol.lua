@@ -34,7 +34,7 @@ local function request(entry, frame, timeout)
         for _, line in ipairs(got.stdout or {}) do
           local ok, decoded = pcall(host.json_decode, line)
           if ok and type(decoded) == "table" then
-            inbox[#inbox + 1] = decoded
+            entry.inbox[#entry.inbox + 1] = decoded
           end
         end
         for _, line in ipairs(got.stderr or {}) do
