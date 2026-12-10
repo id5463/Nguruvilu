@@ -385,12 +385,47 @@ fn answer(stream: TcpStream, bus: &Bus, prompts: &Queue, dist: Option<&str>) -> 
                 "application/json; charset=utf-8",
                 crate::session_read::to_json(&read),
             ),
-            None => write_response(
-                stream,
-                404,
-                "application/json; charset=utf-8",
-                format!(r#"{{"error":"没有这个会话：{id}"}}"#).into_bytes(),
-            ),
+            None => {
+                // 404 必须自己说清是"文件不在"还是"文件在但读不出来" —— 这两种
+                // 原因完全不同，而一句"没有这个会话"把它们混成了一件看起来像
+                // 用户点错了的事。顺手把 home 和它找的路径一起给出来：路径类故障
+                // 唯一可靠的诊断线索就是"它到底去哪儿找了"。
+                let file = std::path::Path::new(&home)
+                    .join("sessions")
+                    .join(format!("{id}.jsonl"));
+                let exists = file.is_file();
+                let mut near: Vec<String> = Vec::new();
+                if let Ok(entries) = std::fs::read_dir(std::path::Path::new(&home).join("sessions")) {
+                    let head: String = id.chars().take(15).collect();
+                    for entry in entries.flatten().take(8000) {
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        if name.starts_with(&head) {
+                            near.push(name);
+                            if near.len() >= 5 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let body = serde_json::json!({
+                    "error": format!("没有这个会话：{id}"),
+                    "exists": exists,
+                    "home": home,
+                    "file": file.to_string_lossy(),
+                    "near": near,
+                    "note": if exists {
+                        "文件在，但读不出来（格式或权限问题）"
+                    } else {
+                        "这个 home 下没有这个文件"
+                    },
+                });
+                write_response(
+                    stream,
+                    404,
+                    "application/json; charset=utf-8",
+                    body.to_string().into_bytes(),
+                )
+            }
         };
     }
 

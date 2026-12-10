@@ -22,6 +22,14 @@ if not exist "%~dp0ui\dist\index.html" (
   exit /b 1
 )
 
+REM 把这一份是哪个构建打出来。窗口一开就能看见，省得"我到底跑的是哪份"要靠猜
+REM —— 上一次正是因为给了一个旧目录，修完还是同样的报错。
+if exist "%~dp0VERSION.txt" (
+  echo.
+  type "%~dp0VERSION.txt"
+  echo.
+)
+
 REM 不带参数就是开窗口。窗口关掉进程就退，所以这里不需要开浏览器，
 REM 也不需要等端口 —— 顺序在程序内部定死了。
 "%NGU%"
