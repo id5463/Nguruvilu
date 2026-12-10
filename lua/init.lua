@@ -70,6 +70,8 @@ local ORDER = {
   "pack.uninstall",
   "pack.ledger",
   "pack.content",
+  -- 整合包：一份清单声明"这套要哪些包"，一条命令全装。
+  "pack.bundle",
   -- `pack.load` 排在账本和装配之后：它要做的就是"账本 → 装配 → 装载"，三个依赖
   -- 都在它前面。放这里而不是在 `cli.main` 里 require，是因为对话中途换包要能按
   -- 名字取到它（包集合的代际号也住在它里面）。

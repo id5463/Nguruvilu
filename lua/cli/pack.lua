@@ -116,7 +116,33 @@ function M.run(args, flags)
   for index = 2, #args do rest[#rest + 1] = args[index] end
 
   local handler
-  if what == nil or what == "list" or what == "ls" then
+  if what == "bundle" or what == "b" then
+    -- 装一份整合包：清单里声明的包逐个装（幂等），系统依赖按声明提供。
+    handler = function()
+      local source = rest[1]
+      if type(source) ~= "string" or trim(source) == "" then
+        return nil, "用法：ngu pack bundle <清单文件|URL>"
+      end
+      local okb, report = pcall(need("pack.bundle").install,
+        { source = trim(source), scope = scope_of(flags) })
+      if not okb then return nil, tostring(report) end
+      if not report then return nil, tostring(report) end
+      for _, line in ipairs(need("pack.bundle").summary(report)) do out(line) end
+      if (report.failed or 0) > 0 then return nil, ("有 %d 条没装上"):format(report.failed) end
+      return true
+    end
+  elseif what == "bundles" then
+    handler = function()
+      local listb = need("pack.bundle").list()
+      if #listb == 0 then out("(还没装过整合包)"); return true end
+      for _, one in ipairs(listb) do
+        out(("%-24s %-8s %s  %d 个包"):format(
+          tostring(one.name), tostring(one.version or ""), tostring(one.installed_at or ""),
+          #(one.packs or {})))
+      end
+      return true
+    end
+  elseif what == nil or what == "list" or what == "ls" then
     handler = function() return list(flags) end
   elseif what == "install" or what == "add" then
     handler = function() return install(flags, rest) end
@@ -125,7 +151,7 @@ function M.run(args, flags)
   elseif what == "enable" then
     handler = function() return set_state(flags, rest, true) end
   else
-    io.stderr:write(("cli.pack: 认不出子命令 %q（可用：list / install / disable / enable）")
+    io.stderr:write(("cli.pack: 认不出子命令 %q（可用：list / install / disable / enable / bundle / bundles）")
       :format(tostring(what)), "\n")
     return 2
   end
