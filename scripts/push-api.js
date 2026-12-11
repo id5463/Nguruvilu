@@ -157,13 +157,16 @@ async function pool(items, size, worker) {
   console.log(`  根树 ${rootTree.slice(0, 8)}（${dirs.size} 个目录）`);
 
   // ---- 提交 ----
+  // 目标分支：仓库默认分支优先（这个仓库是 main，之前写死 master，结果凭空
+  // 建了个孤儿分支并把内容推到那上面）。
+  const branch = process.env.PUSH_BRANCH || 'main';
   let parents = [];
   try {
-    const ref = await call('GET', `${base}/git/ref/heads/master`);
+    const ref = await call('GET', `${base}/git/ref/heads/${branch}`);
     parents = [ref.object.sha];
     console.log(`  父提交 ${ref.object.sha.slice(0, 8)}`);
   } catch (error) {
-    console.log('  master 还没有，这一提交是根提交');
+    console.log('  ' + branch + ' 还没有，这一提交是根提交');
   }
   const commit = await call('POST', `${base}/git/commits`, {
     message: `同步自 I:\\guruvilu-v2（本地 ${head.slice(0, 8)} 的快照；完整历史在本地仓库，网络通了 git push -f 补上）\n\n${subject}`,
@@ -173,11 +176,11 @@ async function pool(items, size, worker) {
   console.log(`  提交 ${commit.sha.slice(0, 8)}`);
 
   try {
-    await call('PATCH', `${base}/git/refs/heads/master`, { sha: commit.sha, force: true });
-    console.log('  master 已更新');
+    await call('PATCH', `${base}/git/refs/heads/${branch}`, { sha: commit.sha, force: true });
+    console.log('  ' + branch + ' 已更新');
   } catch (error) {
-    await call('POST', `${base}/git/refs`, { ref: 'refs/heads/master', sha: commit.sha });
-    console.log('  master 已创建');
+    await call('POST', `${base}/git/refs`, { ref: 'refs/heads/' + branch, sha: commit.sha });
+    console.log('  ' + branch + ' 已创建');
   }
 
   const verify = await call('GET', `${base}/git/trees/${rootTree}?recursive=1`);
