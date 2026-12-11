@@ -1,0 +1,13 @@
+version: 1
+name: override-pack
+defaults:
+  scope: global
+stages:
+- name: overrides
+  lua:
+  - id: my-strategy
+    source: overrides/strategy.lua
+    replaces: compact.strategy
+  - id: my-window
+    source: overrides/window.lua
+    replaces: window

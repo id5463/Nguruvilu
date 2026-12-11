@@ -1,0 +1,9 @@
+version: 1
+name: fake-plugin
+defaults:
+  scope: global
+stages:
+- name: pack
+  plugins:
+  - id: fake
+    source: plugin:python plugin.py

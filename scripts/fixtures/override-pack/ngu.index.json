@@ -1,0 +1,6 @@
+{
+  "formatVersion": 1, "game": "nguruvilu",
+  "name": "override-pack", "versionId": "1.0.0", "license": "MIT",
+  "kernelVersion": "0.1.0", "dependencies": { "nguruvilu": ">=0.1.0" },
+  "description": "测试用：用自己的 Lua 顶掉内核模块（compact.strategy / window）"
+}

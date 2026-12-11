@@ -1,0 +1,6 @@
+{
+  "formatVersion": 1, "game": "nguruvilu",
+  "name": "demo-ui", "versionId": "1.0.0", "license": "MIT",
+  "kernelVersion": "0.1.0", "dependencies": { "nguruvilu": ">=0.1.0" },
+  "description": "测试用：改外观（theme.css）+ 插槽（slot.js）+ 面板（panel.html）"
+}
