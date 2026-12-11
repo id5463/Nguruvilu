@@ -14,3 +14,6 @@ tmp/
 
 # 手工打的可搬目录（从 exe + lua + ui/dist 复制出来的，不是源码）
 portable/
+
+# 运行时数据目录（早期有次运行把 home 指到了仓库里，别让它进版本库）
+.nguruvilu/
