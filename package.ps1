@@ -48,12 +48,12 @@ if (Test-Path $Out) {
 }
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
 
+# 只有 exe：内核（lua/）和界面（ui/dist/）都编进二进制了，运行时按需展开到
+# <home>\kernel\<指纹>\ 和 <home>\ui\<指纹>\dist\。
+#
+# 想改内核的人把 lua\ 放到 exe 旁边（或设 NGU_LUA），那份会盖过二进制里的 ——
+# 所以"单文件拿走"和"改内核不用编译"两件事同时成立，打包时不必二选一。
 Copy-Item $exe (Join-Path $Out 'ngu.exe') -Force
-# robocopy 的 0-7 都是成功，8 以上才是错
-$null = robocopy (Join-Path $repo 'lua') (Join-Path $Out 'lua') /E /R:1 /W:1 /NFL /NDL /NJH /NJS
-if ($LASTEXITCODE -ge 8) { throw "复制 lua 失败（$LASTEXITCODE）" }
-$null = robocopy (Join-Path $repo 'ui\dist') (Join-Path $Out 'ui\dist') /E /R:1 /W:1 /NFL /NDL /NJH /NJS
-if ($LASTEXITCODE -ge 8) { throw "复制 ui/dist 失败（$LASTEXITCODE）" }
 Copy-Item (Join-Path $repo '启动.cmd') $Out -Force
 
 # 版本戳：这个包是哪次构建、哪个提交、exe 的 sha256
@@ -71,7 +71,7 @@ packaged : $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
 exe built: $built
 git      : $commit$(if ($dirty) { ' (dirty working tree)' } else { ' (clean)' })
 exe sha  : $sha
-contents : ngu.exe + lua\ + ui\dist\ + launcher .cmd
+contents : ngu.exe (kernel + ui embedded) + launcher .cmd
 data dir : %USERPROFILE%\.nguruvilu  (override with NGU_HOME)
 "@ | Set-Content (Join-Path $Out 'VERSION.txt') -Encoding ASCII
 

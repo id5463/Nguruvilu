@@ -27,7 +27,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     let home = home_dir();
-    let kernel = kernel_dir();
+    let kernel = kernel_dir(&home);
 
     ngu_host::lua::run(&kernel, &home, &args)
 }
@@ -64,17 +64,29 @@ use ngu_host::home_dir;
 
 /// Where the Lua sources live.
 ///
-/// Beside the executable when installed, beside the Cargo manifest when run out
-/// of the source tree: both are one directory up from `target/<profile>`, and
-/// neither needs an environment variable to work.
-fn kernel_dir() -> PathBuf {
+/// 优先级：`NGU_LUA` 环境变量 → exe 旁边的 `lua\` → **编进二进制的这份** →
+/// 源码树（只在开发时用得到）。
+///
+/// 这个顺序是"单个 exe 拷走就能跑"和"改内核不用编译"同时成立的原因：想改内核的人
+/// 把 `lua\` 放在 exe 旁边（或者用 NGU_LUA 指过去），那份会盖过二进制里的；只想用
+/// 的人只拿一个 exe，什么目录都不需要。
+fn kernel_dir(home: &std::path::Path) -> PathBuf {
     if let Some(dir) = std::env::var_os("NGU_LUA") {
         return PathBuf::from(dir);
     }
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
-    let beside = exe.parent().map(|p| p.join("lua")).unwrap_or_default();
-    if beside.join("init.lua").is_file() {
-        return beside;
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let beside = dir.join("lua");
+            if beside.join("init.lua").is_file() {
+                return beside;
+            }
+        }
     }
+    // exe 旁边没有：说明这是一个"只有一个文件"的安装，把内核从二进制里展开。
+    match ngu_host::assets::materialize_kernel(home) {
+        Ok(dir) => return dir,
+        Err(error) => eprintln!("[kernel] 展开内嵌内核失败：{error:#}"),
+    }
+    // 最后才退回源码树：只对"在仓库里直接跑 target/release/ngu.exe"有意义。
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("lua")
 }

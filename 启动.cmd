@@ -21,12 +21,6 @@ if not exist "%NGU%" (
   exit /b 1
 )
 
-if not exist "%~dp0ui\dist\index.html" (
-  echo ui\dist\index.html not found: %~dp0ui\dist\index.html
-  echo Build it first: cd ui ^&^& npm run build
-  pause
-  exit /b 1
-)
 
 REM Print which build this is. UTF-8 for that one file only; the batch itself
 REM stays ASCII so this cannot break parsing.

@@ -236,6 +236,39 @@ fn install_serve(lua: &Lua, host: &mlua::Table) -> anyhow::Result<()> {
                 _ => None,
             };
 
+            // 界面目录也走三级回退：显式给的（相对 exe 解析）→ exe 旁边的 ui/dist
+            // → 编进二进制的那份。
+            //
+            // 最后一步是"单个 exe 拷走就能跑"的另一半：内核能从二进制里展开，界面
+            // 不能的话首页就是 404 —— 而 404 不会告诉你缺的是界面。
+            // 界面目录三级回退。
+            //
+            // 判据必须是"这个路径里真的有 index.html"，而不是"调用方给没给值"：
+            // 内核永远传 `ui/dist`（非空），所以后者永远为真，回退一辈子走不到 ——
+            // 表现为单文件 exe 的首页 404，而 404 不会告诉你缺的是界面。
+            let dist = {
+                let usable = |path: &str| {
+                    !path.is_empty() && std::path::Path::new(path).join("index.html").is_file()
+                };
+                let beside = std::env::current_exe()
+                    .ok()
+                    .and_then(|exe| exe.parent().map(|dir| dir.join("ui").join("dist")))
+                    .map(|dir| dir.to_string_lossy().to_string());
+
+                let given_ok = dist.as_deref().filter(|path| usable(path)).map(str::to_string);
+                let beside_ok = beside.filter(|path| usable(path));
+                match given_ok.or(beside_ok) {
+                    Some(path) => Some(path),
+                    None => match crate::assets::materialize_ui(&crate::home_dir()) {
+                        Ok(dir) => Some(dir.to_string_lossy().to_string()),
+                        Err(error) => {
+                            eprintln!("[ui] 展开内嵌界面失败：{error:#}");
+                            None
+                        }
+                    },
+                }
+            };
+
             let server = crate::http::Server::bind(&addr)
                 .map_err(|e| mlua::Error::RuntimeError(format!("{e:#}")))?;
 

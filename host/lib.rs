@@ -4,6 +4,7 @@
 //! crate knows what an agent is, what a tool is, or what a session is — those
 //! are Lua's. If a function here mentions any of them, it belongs in `lua/`.
 
+pub mod assets;
 pub mod cancel;
 pub mod fs;
 pub mod http;
