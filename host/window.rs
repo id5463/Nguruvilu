@@ -22,11 +22,45 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// 窗口还开着吗。host.window_alive() 用它：内核那边的循环靠它决定何时收摊。
+static ALIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn alive() -> bool {
+    ALIVE.load(Ordering::Relaxed)
+}
+
+/// 在后台线程起一个窗口，立刻返回。
+///
+/// 为什么不在主线程跑窗口：窗口的事件循环必须占住它所在的那个线程。以前它占的是
+/// 主线程 —— 也就是 Lua 的线程 —— 于是"把排队的对话往前推"只能靠事件循环里的一个
+/// 回调（tick）。实测那个回调一次都没有被调到：tao 的 Windows 后端在这个窗口上不
+/// 派发 MainEventsCleared，而错误又被吞了。表现就是"窗口能看见、发消息永远没反应"。
+///
+/// 换过来：窗口在自己的线程里跑，主线程回到它本来就会做的事 —— 一个取消息、跑一轮
+/// 的循环（和 --serve 一模一样，那条路是验过的）。
+pub fn spawn(url: &str, title: &str, home: std::path::PathBuf) -> Result<()> {
+    let url = url.to_string();
+    let title = title.to_string();
+    ALIVE.store(true, Ordering::Relaxed);
+    std::thread::Builder::new()
+        .name("ngu-window".to_string())
+        .spawn(move || {
+            if let Err(error) = run(&url, &title, &home) {
+                eprintln!("[win] 窗口起不来：{error:#}");
+            }
+            ALIVE.store(false, Ordering::Relaxed);
+        })
+        .context("spawning the window thread")?;
+    Ok(())
+}
+
 /// Open a window pointing at `url` and run until it closes.
 ///
 /// Blocks: the event loop owns the main thread for as long as the window lives.
 /// Everything else (HTTP, the kernel) runs on threads started before this call.
-pub fn run(url: &str, title: &str, home: &std::path::Path, mut tick: impl FnMut() + 'static) -> Result<()> {
+pub fn run(url: &str, title: &str, home: &std::path::Path) -> Result<()> {
     use tao::dpi::LogicalSize;
     use tao::event::{Event, WindowEvent};
     use tao::event_loop::{ControlFlow, EventLoop};
@@ -38,7 +72,19 @@ pub fn run(url: &str, title: &str, home: &std::path::Path, mut tick: impl FnMut(
     // program happened to be launched from, which may be read-only.
     std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", profile_dir(home));
 
-    let event_loop = EventLoop::new();
+    // 窗口跑在自己的线程上，而 tao 默认拒绝在非主线程建事件循环（它在 Windows
+    // 上是硬断言，会直接 panic）。`any_thread` 就是为此开的口子：Windows 和
+    // 大多数 X11 都能这么用，代价是跨平台兼容性得自己注意（macOS 不行）。
+    let event_loop = {
+        use tao::event_loop::EventLoopBuilder;
+        let mut builder = EventLoopBuilder::new();
+        #[cfg(windows)]
+        {
+            use tao::platform::windows::EventLoopBuilderExtWindows;
+            builder.with_any_thread(true);
+        }
+        builder.build()
+    };
     let window = WindowBuilder::new()
         .with_title(title)
         .with_inner_size(LogicalSize::new(1280.0, 820.0))
@@ -68,8 +114,8 @@ pub fn run(url: &str, title: &str, home: &std::path::Path, mut tick: impl FnMut(
                 ..
             } => *control_flow = ControlFlow::Exit,
             Event::MainEventsCleared => {
+                // 窗口这边不需要做别的事：对话循环在主线程里跑，窗口只负责画。
                 let _ = &webview;
-                tick();
             }
             _ => {}
         }

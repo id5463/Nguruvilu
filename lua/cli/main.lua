@@ -185,19 +185,21 @@ function M.window(flags)
   M.publish()
   M.publish_packs()
 
-  local busy = false
-  local tick = function()
-    if busy then return end
-    busy = true
-    local ok, err = pcall(M.handle_prompt, flags)
-    busy = false
+  -- 窗口在自己的线程里起，主线程立刻回来推对话循环。
+  --
+  -- 以前这里把整段循环交给窗口事件循环里的一个回调（tick），而那个回调实测从没被
+  -- 调到过 —— 表现是窗口能打开、界面能点，但发出去的消息永远停在队列里。现在
+  -- 主线程自己取消息、跑一轮，和 --serve 那条验过的路一模一样；窗口关掉时
+  -- host.window_alive() 变假，循环收摊。
+  host.window(("http://127.0.0.1:%d/"):format(port), "Nguruvilu v2")
+
+  while host.window_alive and host.window_alive() do
+    local ok, err = pcall(M.handle_prompt, flags, 500)
     if not ok then
-      io.stderr:write("cli.main: 这一轮出错: " .. tostring(err))
-      io.stderr:write("\n")
+      io.stderr:write("cli.main: 这一轮出错: " .. tostring(err) .. "\n")
     end
   end
 
-  host.window(("http://127.0.0.1:%d/"):format(port), "Nguruvilu v2", tick)
   return 0
 end
 
@@ -302,7 +304,7 @@ function M.handle_prompt(flags, wait_ms)
       ["session.append"] = need("session.append"),
     },
     -- 函数而不是字符串：`agent.loop` 在包集合变化时会再问一次（对话中途换包）。
-    system = function() return system_for(get, parsed.flags) end,
+    system = function() return system_for(get, flags) end,
     model = get("model"),
     -- 代际号变了就重建工具表：`tools_for` 会 reset 再重新装一遍包的工具。
     refresh = function() tools_for(flags) end,

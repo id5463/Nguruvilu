@@ -287,6 +287,12 @@ fn install_serve(lua: &Lua, host: &mlua::Table) -> anyhow::Result<()> {
         })?,
     )?;
 
+    // 窗口还开着吗。内核的窗口模式靠它决定什么时候退出。
+    host.set(
+        "window_alive",
+        lua.create_function(|_, ()| Ok(crate::window::alive()))?,
+    )?;
+
     // 一个原生窗口，里面是 loopback 地址上的界面。
     //
     // 阻塞到用户关窗为止：窗口的事件循环必须占着主线程，而内核这边唯一能碰
@@ -302,19 +308,11 @@ fn install_serve(lua: &Lua, host: &mlua::Table) -> anyhow::Result<()> {
                     None => None,
                 };
                 let state = lua.clone();
-                crate::window::run(
-                    &url,
-                    title.as_deref().unwrap_or("Nguruvilu"),
-                    &home,
-                    move || {
-                        if let Some(key) = &tick_key {
-                            if let Ok(f) = state.registry_value::<mlua::Function>(key) {
-                                let _ = f.call::<mlua::Value>(());
-                            }
-                        }
-                    },
-                )
-                .map_err(|e| mlua::Error::RuntimeError(format!("{e:#}")))?;
+                // 非阻塞：窗口在自己的线程里跑，主线程回去推对话循环。
+                crate::window::spawn(&url, title.as_deref().unwrap_or("Nguruvilu"), home.clone())
+                    .map_err(|e| mlua::Error::RuntimeError(format!("{e:#}")))?;
+                let _ = &tick_key;
+                let _ = &state;
                 Ok(())
             },
         )?,
