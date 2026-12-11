@@ -135,6 +135,8 @@ export const NAMES = [
   'message.actions',
   'header.actions',
   'panel',
+  // 设置页内容区末尾。包自己的配置项挂这里，不必等壳给它开分区。
+  'settings.extra',
 ] as const
 
 export function has(name: string): boolean {

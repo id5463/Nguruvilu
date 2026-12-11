@@ -1,2 +1,4 @@
 /* 主题：加载即生效。壳只用 CSS 变量，一个包就能整块换掉外观。 */
-:root { --accent: #2f7d4f; --accent-soft: #eaf6ee; --border: #cfe3d6; --code-bg: #f2f8f4; }
+:root { --accent: #2f7d4f; --accent-soft: #eaf6ee; --border: #cfe3d6; --code-bg: #f2f8f4;  }
+/* 结构尺寸也能换：设置面板窄一点、导航栏窄一点。 */
+:root { --shell-panel-w: 700px; --shell-nav-w: 164px; }

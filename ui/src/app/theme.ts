@@ -13,6 +13,12 @@ export const NAMES = [
   '--panel',
   '--hover',
   '--active',
+  // 结构尺寸。颜色之外，包最可能想改的就是这几个：面板多宽、导轨多宽、圆角多大。
+  '--shell-panel-w',
+  '--shell-nav-w',
+  '--radius-sm',
+  '--radius-md',
+  '--radius-lg',
 ] as const;
 
 export type TokenName = (typeof NAMES)[number];
@@ -33,6 +39,11 @@ const BASE: Theme = {
     '--panel': '#f7f8fa',
     '--hover': 'rgba(0,0,0,.045)',
     '--active': 'rgba(47,111,235,.12)',
+    '--shell-panel-w': '820px',
+    '--shell-nav-w': '196px',
+    '--radius-sm': '8px',
+    '--radius-md': '12px',
+    '--radius-lg': '20px',
   },
   dark: {
     '--bg': '#16181c',
@@ -46,6 +57,11 @@ const BASE: Theme = {
     '--panel': '#1a1d22',
     '--hover': 'rgba(255,255,255,.06)',
     '--active': 'rgba(107,155,255,.16)',
+    '--shell-panel-w': '820px',
+    '--shell-nav-w': '196px',
+    '--radius-sm': '8px',
+    '--radius-md': '12px',
+    '--radius-lg': '20px',
   },
 };
 

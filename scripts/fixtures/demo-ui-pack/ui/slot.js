@@ -22,3 +22,19 @@ window.ngu.register('message.actions', (host, ctx) => {
   btn.style.cssText = 'margin:2px 0 6px;padding:2px 8px;font-size:11px;border-radius:6px;border:1px solid var(--border)'
   host.appendChild(btn)
 }, 'pack:demo-ui')
+
+// 顶栏插槽：这个插槽名以前只在清单里写着、没人渲染 —— 包注册进去什么都不会出现。
+window.ngu.register('header.actions', (host) => {
+  const chip = document.createElement('span')
+  chip.textContent = 'demo-ui'
+  chip.style.cssText = 'font-size:11px;padding:2px 8px;border-radius:999px;background:var(--active);color:var(--accent)'
+  host.appendChild(chip)
+}, 'pack:demo-ui')
+
+// 设置页那块：包里能配的东西挂在这里，不用等壳给它开分区。
+window.ngu.register('settings.extra', (host) => {
+  const box = document.createElement('div')
+  box.textContent = '这一段是 demo-ui 包塞进设置页的'
+  box.style.cssText = 'margin-top:12px;padding:10px;border-radius:10px;font-size:12px;background:var(--panel);color:var(--muted)'
+  host.appendChild(box)
+}, 'pack:demo-ui')

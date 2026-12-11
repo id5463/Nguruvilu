@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, ReactNode } from 'react';
 import { apply as applyTheme, current as currentTheme } from '../app/theme';
+import { Slot } from './Slot';
 import type { Choice } from '../app/theme';
 
 // 设置：两栏模态（左边分区导航 + 右边内容列）。
@@ -483,7 +484,9 @@ export function Settings({ open, onClose }: { open: boolean; onClose: () => void
 
           <div style={S.options}>
             {body()}
+            {section.id === 'about' && <Slot name="settings.extra" />}
             {note && <div style={note.ok ? S.ok : S.bad}>{note.text}</div>}
+            {/* 包往设置页里加自己的分区：没有包注册时什么都不画 */}
             {section.id === 'packs' && packNote && <div style={S.ok}>{packNote}</div>}
           </div>
 
@@ -511,10 +514,10 @@ const S: Record<string, CSSProperties> = {
   panel: {
     position: 'relative',
     display: 'flex',
-    width: 820,
+    width: 'var(--shell-panel-w, 820px)',
     height: 'min(720px, calc(100vh - 64px))',
     maxWidth: 'calc(100vw - 48px)',
-    borderRadius: 20,
+    borderRadius: 'var(--radius-lg, 20px)',
     overflow: 'hidden',
     background: 'var(--bg, #fff)',
     color: 'var(--fg, #1a1c1f)',
@@ -523,7 +526,7 @@ const S: Record<string, CSSProperties> = {
   },
   nav: {
     flex: 'none',
-    width: 196,
+    width: 'var(--shell-nav-w, 196px)',
     display: 'flex',
     flexDirection: 'column',
     gap: 14,
@@ -541,7 +544,7 @@ const S: Record<string, CSSProperties> = {
     height: 36,
     padding: '0 10px',
     border: 0,
-    borderRadius: 10,
+    borderRadius: 'var(--radius-md, 12px)',
     background: 'transparent',
     color: 'var(--fg, #1a1c1f)',
     font: 'inherit',

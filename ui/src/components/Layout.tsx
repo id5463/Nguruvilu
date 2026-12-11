@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useId, useState, type ReactNode } from 'react';
+import { Slot } from './Slot';
 
 export type Drawer = 'sidebar' | 'details';
 
@@ -154,7 +155,12 @@ export function Layout({ sidebar, main, details, title, drawer, onDrawerChange, 
         ) : (
           <span className="nv-icon" aria-hidden="true" />
         )}
-        {actions != null && <div className="nv-actions">{actions}</div>}
+        <div className="nv-actions">
+          {/* 包往顶栏里放东西的地方。这个插槽名以前只在清单里写着、没人渲染 ——
+              包注册进去什么都不会出现。 */}
+          <Slot name="header.actions" />
+          {actions}
+        </div>
       </header>
       <aside className="nv-sidebar" id={`${ids}-sidebar`} aria-label="会话列表">
         {sidebar}
