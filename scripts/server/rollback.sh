@@ -1,17 +1,17 @@
 #!/bin/bash
-# 回滚：把服务退回 v1（原样参数：cwd=/home/ubuntu, --serve 0.0.0.0:8088 --token x --ui ui）。
-# 出事就跑这个：bash /home/ubuntu/guruvilu2/rollback.sh
+# 回滚到 v1。
+#
+# 关键认知：v1 是 **systemd 托管的**（ngu-serve.service），所以"杀进程"从来没意义 ——
+# 杀了会被拉起来，这也是第一次切换"看起来成功、实际还是 v1"的原因。
+# 真正的回滚 = 把 unit 恢复成备份 + restart。
 set -u
-echo "=== 停掉 v2 ==="
-pkill -f 'guruvilu2/ngu --serve' 2>/dev/null
-sleep 2
-pgrep -f 'guruvilu2/ngu --serve' >/dev/null && echo "v2 还在！" || echo "v2 已停"
-
-echo "=== 起回 v1 ==="
-cd /home/ubuntu || exit 1
-setsid nohup /home/ubuntu/Nguruvilu/desktop/target/release/ngu-desktop \
-  --serve 0.0.0.0:8088 --token x --ui ui >> /home/ubuntu/v1-restart.log 2>&1 < /dev/null &
-sleep 7
-
-ss -ltn | grep ':8088' || echo "8088 没监听"
+UNIT=/etc/systemd/system/ngu-serve.service
+BAK=$(ls -t /etc/systemd/system/ngu-serve.service.bak-pre-v2-* 2>/dev/null | head -1)
+if [ -z "${BAK:-}" ]; then echo "找不到 unit 备份"; exit 1; fi
+echo "用备份：$BAK"
+sudo cp -a "$BAK" "$UNIT"
+sudo systemctl daemon-reload
+sudo systemctl restart ngu-serve.service
+sleep 8
+systemctl is-active ngu-serve.service
 curl -s --max-time 8 -o /dev/null -w 'index http=%{http_code}\n' http://127.0.0.1:8088/
