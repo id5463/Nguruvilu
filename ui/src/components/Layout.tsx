@@ -22,10 +22,16 @@ const CSS = `
   box-sizing: border-box;
 }
 .nv-layout {
-  display: grid; height: 100vh; height: 100dvh; overflow: hidden;
+  display: grid;
+  /* 100% 而不是 100vh：老 Safari 不认 dvh，也不认"地址栏收起后重算 vh"，
+     那样布局会比屏幕高，而 overflow:hidden 又滑不动 —— 输入框就永久看不见。
+     现代浏览器下面这行 dvh 覆盖上去，拿到的是动态视口。 */
+  height: 100%;
+  overflow: hidden;
   grid-template-columns: 288px minmax(0, 1fr) 320px;
   grid-template-rows: 48px minmax(0, 1fr);
   grid-template-areas: "bar bar bar" "sidebar main details";
+  min-height: 0;
   background: var(--bg, #fff); color: var(--fg, #111);
 }
 .nv-layout[data-details="false"] {
@@ -48,9 +54,15 @@ const CSS = `
   grid-area: sidebar; z-index: 2; min-width: 0; overflow: auto;
   border-right: 1px solid var(--border, #ddd); background: var(--bg, #fff);
 }
-.nv-main { grid-area: main; z-index: 0; min-width: 0; min-height: 0; overflow: auto; }
-/* 外层只管滚动；内层撑满高度再纵向排列，子元素才不会被压成一条 */
-.nv-main-inner { display: flex; flex-direction: column; min-height: 100%; }
+.nv-main {
+  grid-area: main; z-index: 0; min-width: 0; min-height: 0;
+  display: flex; flex-direction: column;
+  /* 不在这一层滚：滚的是消息列。这层只负责把输入框钉在底部。 */
+  overflow: hidden;
+}
+/* 内层撑满**视口**而不是"内容有多高就多高"：min-height:100% 会让内容一多就
+   把输入框推到页面末尾（实测 27 条消息时输入框在 3760px 处，看不见也滑不到）。 */
+.nv-main-inner { display: flex; flex-direction: column; flex: 1; min-height: 0; }
 .nv-details {
   grid-area: details; z-index: 2; min-width: 0; overflow: auto;
   border-left: 1px solid var(--border, #ddd); background: var(--bg, #fff);

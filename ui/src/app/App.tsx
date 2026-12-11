@@ -34,7 +34,7 @@ const S: Record<'banner' | 'error' | 'composer' | 'build' | 'tools' | 'gear' | '
     ...COLUMN, flex: 'none', margin: '0 auto 8px', padding: '8px 12px', fontSize: 13, lineHeight: 1.6,
     whiteSpace: 'pre-wrap', borderRadius: 8, color: 'var(--danger,#d33a3a)', border: '1px solid var(--danger,#d33a3a)',
   },
-  composer: { ...COLUMN, flex: 'none', padding: '0 16px 16px' },
+  composer: { flexShrink: 0, ...COLUMN, flex: 'none', padding: '0 16px 16px' },
   // 侧栏最底下那一行小字：这一份是谁、什么时候编的、home 在哪。
   tools: { flex: 'none', padding: '10px 12px 4px', display: 'flex', gap: 6 },
   action: {
