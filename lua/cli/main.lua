@@ -228,90 +228,123 @@ local EDITABLE = {
 --- 把它写进任何一个打开的开发者工具里。
 function M.publish_settings()
   local store = package.loaded["settings"]
-  if type(store) ~= "table" or type(store.effective) ~= "function" then return end
-  -- 读的是**文件那一层**，不是合并后的值。
-  --
-  -- 合并结果里混着包层和命令行层的覆盖：实测同一个设置，页面上显示 120、文件里是
-  -- 180，用户改了保存之后发现"改了没用"——因为真正生效的是另一层。设置页要编辑的
-  -- 就是 settings.json，那就照着它显示。
-  local ok, effective = pcall(function()
-    local text = host.fs.read(store.path())
-    if type(text) ~= "string" then return {} end
-    local decoded, err = host.json_decode(text:gsub("^\239\187\191", ""))
-    if type(decoded) ~= "table" then error(err or "设置文件不是 JSON 对象") end
-    return decoded
-  end)
-  if not ok or type(effective) ~= "table" then return end
+  if type(store) ~= "table" or type(store.path) ~= "function" then return end
 
-  local out = {}
-  for _, key in ipairs(EDITABLE) do
-    local value = effective[key]
-    if key == "api_key" then
-      out.has_api_key = type(value) == "string" and value ~= ""
-      out.api_key_hint = type(value) == "string" and #value > 8
-        and (value:sub(1, 3) .. "…" .. value:sub(-4)) or ""
-    elseif value ~= nil then
-      out[key] = value
-    end
+  -- 发**文件那一层**（含嵌套），不是合并后的值：设置页编辑的就是这个文件，
+  -- 合并结果里混着包层和命令行层的覆盖，照着它显示会让人"改完发现没生效"。
+  local layer = {}
+  local text = host.fs.read(store.path())
+  if type(text) == "string" then
+    local ok, decoded = pcall(host.json_decode, text:gsub("^\239\187\191", ""))
+    if ok and type(decoded) == "table" then layer = decoded end
   end
-  out.file = store.path and store.path() or nil
-  out.model_options = {
-    "deepseek/deepseek-v4.1-flash", "deepseek/deepseek-v4.1",
-    "anthropic/claude-sonnet-4-5", "openai/gpt-5.1",
-  }
 
+  -- 密钥只报"有没有"和提示：真值进浏览器就等于躺在任何一个开发者工具里。
+  local key = layer.api_key
+  local has_key = type(key) == "string" and key ~= ""
+  local hint = has_key and #key > 8 and (key:sub(1, 3) .. "…" .. key:sub(-4)) or ""
+  layer.api_key = host.json_null
+
+  local options = {}
+  if type(store.defaults) == "function" then
+    local ok, defaults = pcall(store.defaults)
+    if ok and type(defaults) == "table" then options = defaults end
+  end
+
+  local out = {
+    layer = layer,
+    defaults = options,
+    file = store.path(),
+    has_api_key = has_key,
+    api_key_hint = hint,
+    last_apply = M.last_apply,
+  }
   if type(host.publish_settings) == "function" then
     host.publish_settings(host.json_encode(out))
   end
 end
-
 --- 把界面提交的改动写进去。返回改了几个键。
 ---
 --- 只写白名单里的键；写完重新加载一次，让内存里的合并结果立刻跟上 —— 否则
 --- 界面显示"已保存"，下一轮请求用的还是旧值。
+--- 允许界面改的顶层键。
+---
+--- 白名单而不是"来什么写什么"：一次保存就能顺手写进一个不认识的键，
+--- 而 settings 读的时候就多一层没人预期的覆盖。
+local EDITABLE = {
+  model = true, base_url = true, api_key = true, proxy = true,
+  reasoning_effort = true, delivery = true,
+  context_window = true, max_output_tokens = true, fallback_context_window = true,
+  compact_percent = true, compact_keep_recent = true, compact_keep_tokens = true,
+  compact_chunk_tokens = true, compact_min_summarize = true, compact_max_facts = true,
+  estimate_ascii_per_token = true, estimate_per_message = true,
+  max_steps = true, tool_timeout_secs = true, tool_output = true,
+  subagent_max_steps = true, subagent_wall_secs = true, subagent_max_depth = true,
+  delegate_cli = true,
+  mcp_timeout_secs = true, plugin_timeout_secs = true, job_wait_secs = true,
+  download_timeout_secs = true, pack_copy_timeout_secs = true,
+  stream_idle_secs = true, network = true, search = true,
+  session_list_count = true, session_open_radius = true,
+}
+
 function M.apply_settings(text)
   local store = package.loaded["settings"]
   if type(store) ~= "table" or type(store.write) ~= "function" then return 0, "没有 settings 模块" end
   local ok, patch = pcall(host.json_decode, text)
   if not ok or type(patch) ~= "table" then return 0, "设置不是 JSON 对象" end
 
-  local allowed = {}
-  for _, key in ipairs(EDITABLE) do allowed[key] = true end
+  -- 先读盘。没有这一步，`settings.write` 拿到的是空表，一次保存就能把整份
+  -- 设置压成一条（实测真的发生了）。
+  local loaded, load_err = store.load(host.home)
+  if not loaded then
+    return 0, ("读不了现有设置，为了不覆盖它，这次一个字都没写：%s"):format(tostring(load_err))
+  end
 
   local wrote, failed = 0, {}
   for key, value in pairs(patch) do
-    if allowed[key] then
-      -- 空字符串表示"清掉这一项"，而不是"设成空字符串"：界面把 api_key 留空
-      -- 提交上来，意思是不改它；要清掉得显式给 null。
-      -- 空字符串的意思是"这一项不改"：界面把没动过的输入框按原样提交，那不是清空。
-      -- 数值键转成数字：界面提交的是 JSON，输入框里的 "75" 到这边是字符串，
-      -- 原样写进文件会让压缩那一侧读到 string 而不是 number —— 那种错只在
-      -- 真正压缩的时候才炸，而那时用户早忘了自己改过设置。
-      if NUMERIC[key] then
+    local top = tostring(key):match("^([%w_]+)")
+    if not EDITABLE[top] then
+      failed[#failed + 1] = ("%s: 不在可改范围内"):format(tostring(key))
+    elseif type(key) ~= "string" or key:find("[^%w_%.]") then
+      failed[#failed + 1] = ("%s: 键名不合法"):format(tostring(key))
+    else
+      -- 数值 vs 字符串看**默认值**的类型：界面把 "75" 传上来，原样写进文件会让
+      -- 压缩那一侧读到 string，而那种错只在真正压缩时才炸。
+      local expected
+      if type(store.defaults) == "function" then
+        local okd, defaults = pcall(store.defaults)
+        if okd and type(defaults) == "table" then
+          local node = defaults
+          for part in tostring(key):gmatch("[^%.]+") do
+            node = type(node) == "table" and node[part] or nil
+          end
+          expected = type(node)
+        end
+      end
+      if expected == "number" and value ~= false then
         local number = tonumber(value)
         if not number then
           failed[#failed + 1] = ("%s: 需要数字，收到 %s"):format(key, tostring(value))
-          goto continue
+          value = nil
+        else
+          value = number
         end
-        value = number
-      elseif type(value) ~= "string" then
-        value = tostring(value)
       end
-      if value == "" then value = nil end
-      if value == nil then goto continue end
-      do
+      if value ~= nil then
         local written, why = store.write(key, value)
         if written then wrote = wrote + 1
         else failed[#failed + 1] = ("%s: %s"):format(key, tostring(why)) end
       end
-      ::continue::
     end
   end
   pcall(store.load, host.home)
-  if #failed > 0 then return wrote, table.concat(failed, "; ") end
+  local why = #failed > 0 and table.concat(failed, "; ") or nil
+  -- 记一笔给界面看：一次保存里哪些键被拒，页面上要说得出来，否则"点了保存什么
+  -- 都没变"这种事只能靠猜。
+  M.last_apply = { wrote = wrote, error = why, at = os.time() }
+  if why then return wrote, why end
   return wrote
 end
-
 --- 取一次界面提交的改动并应用（没给超时就非阻塞）。
 function M.drain_settings(wait_ms)
   if type(host.next_settings) ~= "function" then return false end

@@ -9,6 +9,18 @@
 local M = {}
 
 -- 猜低不猜高：猜高了是一整轮对话在厂商那边报错，猜低了只是提早压缩一次。
+-- 读一个设置；没有 settings 模块或读不到就用调用方给的默认值。
+---
+--- 这些阈值以前是模块里的常量。做成设置是因为它们全都"因机器而异"：
+--- 模型换了 tokenizer 就变了、窗口大小不一样保留预算也不该一样。
+local function setting(key, fallback)
+  local store = package.loaded["settings"]
+  if type(store) == "table" and type(store.read) == "function" then
+    local ok, value = pcall(store.read, key)
+    if ok and value ~= nil then return value end
+  end
+  return fallback
+end
 local ASSUMED = 32768
 
 -- provider 报的数落在外面就不收。比这小的多半是请求里的 token 数、状态码或者
@@ -65,8 +77,9 @@ end
 --- 永远返回一个数：调用方是压缩判定，一问一答的路上不该出现"查不到"。
 function M.of(model)
   local id = type(model) == "string" and trim(model:lower()) or ""
-  if id == "" then return ASSUMED end
-  return reported[id] or from_table(id) or ASSUMED
+  local assumed = tonumber(setting("fallback_context_window", ASSUMED)) or ASSUMED
+  if id == "" then return assumed end
+  return reported[id] or from_table(id) or assumed
 end
 
 --- 记住 provider 实测出来的窗口。

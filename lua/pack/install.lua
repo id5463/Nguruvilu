@@ -8,6 +8,16 @@
 
 local M = {}
 
+-- 读一个设置；没有 settings 模块或读不到就用调用方给的默认值。
+local function setting(key, fallback)
+  local store = package.loaded["settings"]
+  if type(store) == "table" and type(store.read) == "function" then
+    local ok, value = pcall(store.read, key)
+    if ok and value ~= nil then return value end
+  end
+  return fallback
+end
+
 local DEFAULT_VERSION = "0.0.0"
 local COPY_TIMEOUT = 120
 local NAMES = { "ngu.index.json", "ds.index.json", "dsh.index.json" }
@@ -75,7 +85,8 @@ local function raw_copy(from, to)
     or { "-p", from, to }
   local pid, spawn_err = host.proc.spawn { exe = exe, args = args }
   if not pid then return ("起不了 %s：%s"):format(exe, tostring(spawn_err)) end
-  local code, wait_err = host.proc.wait(pid, COPY_TIMEOUT)
+  local copy_wait = tonumber(setting("pack_copy_timeout_secs", COPY_TIMEOUT)) or COPY_TIMEOUT
+  local code, wait_err = host.proc.wait(pid, copy_wait)
   if not code then
     host.proc.kill(pid, true)
     return ("复制 %s 没等到退出：%s"):format(from, tostring(wait_err))
@@ -248,7 +259,8 @@ local function fetch_remote(source)
   end
   local stamp = type(host.uuid) == "function" and host.uuid() or tostring(os.time())
   local path = (host.home or ".") .. "/tmp/download-" .. tostring(stamp) .. ".zip"
-  local got, err = host.net.download { url = url, path = path, timeout = 900 }
+  local wait = tonumber(setting("download_timeout_secs", 900)) or 900
+  local got, err = host.net.download { url = url, path = path, timeout = wait }
   if not got then return nil, ("下载 %s 失败：%s"):format(url, tostring(err)) end
   return path, nil, { url = url, sha256 = got.sha256, bytes = got.bytes }
 end

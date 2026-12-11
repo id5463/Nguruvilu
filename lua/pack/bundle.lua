@@ -38,6 +38,16 @@
 
 local M = {}
 
+-- 读一个设置；没有 settings 模块或读不到就用调用方给的默认值。
+local function setting(key, fallback)
+  local store = package.loaded["settings"]
+  if type(store) == "table" and type(store.read) == "function" then
+    local ok, value = pcall(store.read, key)
+    if ok and value ~= nil then return value end
+  end
+  return fallback
+end
+
 local function trim(text) return (tostring(text or ""):gsub("^%s+", ""):gsub("%s+$", "")) end
 
 local function need(name)
@@ -88,7 +98,8 @@ local function fetch_text(url)
   end
   local stamp_id = type(host.uuid) == "function" and host.uuid() or tostring(os.time())
   local path = (host.home or ".") .. "/tmp/fetch-" .. tostring(stamp_id) .. ".json"
-  local got, err = host.net.download { url = url, path = path, timeout = 300 }
+  local wait = tonumber(setting("download_timeout_secs", 300)) or 300
+  local got, err = host.net.download { url = url, path = path, timeout = wait }
   if not got then return nil, tostring(err) end
   local body = host.fs.read(path)
   pcall(host.fs.remove, path)

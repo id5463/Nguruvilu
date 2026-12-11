@@ -43,6 +43,26 @@ local DEFAULTS = {
   reasoning_effort = "",
   compact_percent = 75,
   compact_keep_recent = 8,
+  -- 保留预算：0 = 按窗口的 35% 算（和"压力不大就不动手"同一个数）。
+  compact_keep_tokens = 0,
+  -- 一段摘要最多吃多少 token，超过分段做 map-reduce。
+  compact_chunk_tokens = 30000,
+  -- 少于几条不值得压：压完反而更长的情况真实存在。
+  compact_min_summarize = 3,
+  -- 摘要附录里保留多少条逐字事实。
+  compact_max_facts = 40,
+  -- token 估算系数：几个 ASCII 字符算一个 token、每条消息固定开销几个。
+  -- 不同模型的 tokenizer 不一样，所以这是设置不是常量。
+  estimate_ascii_per_token = 4,
+  estimate_per_message = 4,
+  -- 查不到模型时假设的窗口。
+  fallback_context_window = 32768,
+  -- 会话列表取多少条 / 打开会话时前后各取几条。
+  session_list_count = 20,
+  session_open_radius = 3,
+  -- 下载与装包的超时（秒）。
+  download_timeout_secs = 600,
+  pack_copy_timeout_secs = 120,
   max_steps = 50,
   tool_timeout_secs = 120,
   -- 流多久没数据算断线。旧默认 45 秒把所有"读完了没人告诉调用方"
@@ -224,6 +244,11 @@ end
 ---
 --- 给的是副本：调用方拿到的是"这一刻的配置"，不是内核状态的把手。让它改回来
 --- 会影响下一次请求而写盘完全不知情，那种改动没人查得到。
+--- 默认值的一份拷贝。界面拿它显示"默认是几"，也拿它决定一个键是数字还是字符串。
+function M.defaults()
+  return copy(DEFAULTS)
+end
+
 function M.effective()
   return copy(merge())
 end
@@ -293,6 +318,18 @@ function M.write(key, value)
     if not parse(text) then
       return nil, ("settings.write: %s 不是合法设置，拒绝覆盖（文件一个字没改）")
         :format(path)
+    end
+  end
+
+  -- 没 load 过就写 = 用一个空表覆盖整份文件。
+  --
+  -- 这不是假想：设置页那条路先写过一次，进程里 settings 模块还没 load，
+  -- 于是 26 个键的文件被压成了 2 个键。文件还在、JSON 也合法，只是内容没了 ——
+  -- 而那种损失当场看不出来（doctor 会说"文件存在、能解析"）。
+  if host.fs.exists(path) and next(file) == nil then
+    local body = host.fs.read(path)
+    if type(body) == "string" and body:find("%S") then
+      return nil, ("settings.write: 内存里没有设置（没 load 过），拒绝用它覆盖 %s"):format(path)
     end
   end
 

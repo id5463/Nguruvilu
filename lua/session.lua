@@ -25,6 +25,16 @@
 
 local M = {}
 
+-- 读一个设置；没有 settings 模块或读不到就用调用方给的默认值。
+local function setting(key, fallback)
+  local store = package.loaded["settings"]
+  if type(store) == "table" and type(store.read) == "function" then
+    local ok, value = pcall(store.read, key)
+    if ok and value ~= nil then return value end
+  end
+  return fallback
+end
+
 local new_ = require "session.new"
 local append_ = require "session.append"
 local read_ = require "session.read"
@@ -257,7 +267,9 @@ end
 
 local function ordinal_window(opts, map, path)
   if opts.around ~= nil then
-    local radius = opts.radius == nil and DEFAULT_RADIUS or tonumber(opts.radius)
+    local radius = opts.radius == nil
+    and (tonumber(setting("session_open_radius", DEFAULT_RADIUS)) or DEFAULT_RADIUS)
+    or tonumber(opts.radius)
     if not radius or radius < 0 then
       error("session.read: radius 必须是非负数", 2)
     end
@@ -279,7 +291,9 @@ local function ordinal_window(opts, map, path)
   if not from or from < 1 then
     error("session.read: from 是 1-based", 2)
   end
-  local take = opts.count == nil and DEFAULT_COUNT or tonumber(opts.count)
+  local take = opts.count == nil
+    and (tonumber(setting("session_list_count", DEFAULT_COUNT)) or DEFAULT_COUNT)
+    or tonumber(opts.count)
   if not take or take < 0 then
     error("session.read: count 必须是非负数", 2)
   end

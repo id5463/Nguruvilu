@@ -19,6 +19,18 @@ local M = {}
 local DEFAULT_PERCENT = 75
 
 -- 保留段的目标大小（token）。这是"短文原样留着"的预算，不是条数。
+-- 读一个设置；没有 settings 模块或读不到就用调用方给的默认值。
+---
+--- 这些阈值以前是模块里的常量。做成设置是因为它们全都"因机器而异"：
+--- 模型换了 tokenizer 就变了、窗口大小不一样保留预算也不该一样。
+local function setting(key, fallback)
+  local store = package.loaded["settings"]
+  if type(store) == "table" and type(store.read) == "function" then
+    local ok, value = pcall(store.read, key)
+    if ok and value ~= nil then return value end
+  end
+  return fallback
+end
 local DEFAULT_KEEP_TOKENS = 12000
 
 -- 一段少于这么多条的消息不值得压：一次摘要调用的钱，换回来的是比这几条更少的字。
@@ -92,7 +104,8 @@ function M.plan(messages, opts)
     count = estimate.each(messages)
   end
 
-  local keep_tokens = tonumber(opts.keep_tokens) or DEFAULT_KEEP_TOKENS
+  local keep_tokens = tonumber(opts.keep_tokens) or tonumber(setting("compact_keep_tokens", 0))
+  if keep_tokens == 0 then keep_tokens = DEFAULT_KEEP_TOKENS end
   if keep_tokens < 1 then keep_tokens = 1 end
 
   -- 保留段从尾部往前收，收到预算为止。至少收最后一条：用户刚说的那句必须原样

@@ -22,6 +22,18 @@ local M = {}
 
 -- ASCII 4 字符 1 token，非 ASCII 1 字符 1 token。这两个数只影响"什么时候压"，
 -- 不影响正确性；改它们之前先想清楚是不是在掩盖别的问题。
+-- 读一个设置；没有 settings 模块或读不到就用调用方给的默认值。
+---
+--- 这些阈值以前是模块里的常量。做成设置是因为它们全都"因机器而异"：
+--- 模型换了 tokenizer 就变了、窗口大小不一样保留预算也不该一样。
+local function setting(key, fallback)
+  local store = package.loaded["settings"]
+  if type(store) == "table" and type(store.read) == "function" then
+    local ok, value = pcall(store.read, key)
+    if ok and value ~= nil then return value end
+  end
+  return fallback
+end
 local ASCII_PER_TOKEN = 4
 
 -- 每条消息的固定开销：role、分隔符、id 这些都会进请求。
@@ -49,7 +61,7 @@ function M.text(text)
     ascii = ascii + 1
   end
   local wide = #text - ascii
-  return math.ceil(ascii / ASCII_PER_TOKEN) + wide
+  return math.ceil(ascii / (tonumber(setting("estimate_ascii_per_token", ASCII_PER_TOKEN)) or ASCII_PER_TOKEN)) + wide
 end
 
 --- 一条消息大概几个 token。
@@ -58,7 +70,7 @@ end
 --- old/new 就可能上千 token），漏掉它会让"这条消息很贵"完全看不出来。
 function M.message(msg)
   if type(msg) ~= "table" then return 0 end
-  local tokens = PER_MESSAGE
+  local tokens = tonumber(setting("estimate_per_message", PER_MESSAGE)) or PER_MESSAGE
   tokens = tokens + M.text(text_of(msg.content))
   if type(msg.tool_calls) == "table" then
     for _, call in ipairs(msg.tool_calls) do

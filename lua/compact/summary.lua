@@ -93,6 +93,18 @@ local MERGE = "You are UPDATING an existing handoff summary with what has happen
 
 -- 单条工具回显的字节上限。这是 pruner 的替身：真实实现里它是"模型无关的预处理，
 -- 剪完重测、够用就不叫模型"，这里至少保证一条 5 MB 的回显不会把摘要请求撑爆。
+-- 读一个设置；没有 settings 模块或读不到就用调用方给的默认值。
+---
+--- 这些阈值以前是模块里的常量。做成设置是因为它们全都"因机器而异"：
+--- 模型换了 tokenizer 就变了、窗口大小不一样保留预算也不该一样。
+local function setting(key, fallback)
+  local store = package.loaded["settings"]
+  if type(store) == "table" and type(store.read) == "function" then
+    local ok, value = pcall(store.read, key)
+    if ok and value ~= nil then return value end
+  end
+  return fallback
+end
 local DEFAULT_MESSAGE_CHARS = 4000
 
 -- 一次请求最多装多少 token 的被压段。超过就分块重放。
