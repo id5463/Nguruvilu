@@ -139,7 +139,10 @@ local function start_plugin(step, module, base)
   -- 和 `stdio:` 一个读法。有了它，用脚本语言写插件就不必先编译成 exe ——
   -- 而"能写一个假的来验证协议"正是这条路能不能修好的前提。
   local inline = words(raw)
-  local exe = resolve(inline[1] or raw, base)
+  local head = inline[1] or raw
+  -- 清单里写的是裸命令名吗？（"命令名"和"路径"的差别只看清单，不看解析结果）
+  local bare = head:find("[/\\]") == nil
+  local exe = resolve(head, base)
   local from_source = {}
   for index = 2, #inline do from_source[#from_source + 1] = inline[index] end
   -- Windows 上清单里经常写的是不带扩展名的名字（`bin/ngu-delegate`），而磁盘上
@@ -148,6 +151,30 @@ local function start_plugin(step, module, base)
   if not host.fs.exists(exe) and not exe:match("%.exe$") and host.os == "windows" then
     local spelled = exe .. ".exe"
     if host.fs.exists(spelled) then exe = spelled end
+  end
+  -- 裸命令名去 PATH 里找。
+  --
+  -- 包作者写 `plugin:python plugin.py` 是理所当然的，而以前这里只按"相对包目录"
+  -- 解析，于是它会去找 `<包>/python`，报"可执行文件不存在" —— 那句报错看起来像
+  -- 包缺文件，实际是它根本没去 PATH 里看一眼。
+  --
+  -- 让系统自己找（where / command -v）比自己遍历 PATH 稳，也快得多。
+  if bare and not host.fs.exists(exe) then
+    local found
+    if host.os == "windows" then
+      local r = host.proc.run { exe = "where", args = { head }, timeout = 5 }
+      if type(r) == "table" and r.code == 0 and type(r.stdout) == "table" then
+        found = tostring(r.stdout[1] or ""):match("^%s*(.-)%s*$")
+      end
+    else
+      local r = host.proc.run { exe = "sh", args = { "-c", "command -v " .. head }, timeout = 5 }
+      if type(r) == "table" and r.code == 0 and type(r.stdout) == "table" then
+        found = tostring(r.stdout[1] or ""):match("^%s*(.-)%s*$")
+      end
+    end
+    if type(found) == "string" and found ~= "" and host.fs.exists(found) then
+      exe = slash(found)
+    end
   end
   if not host.fs.exists(exe) then
     local hint = (config.build or step.build)

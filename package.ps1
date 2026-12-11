@@ -41,7 +41,11 @@ if (-not (Test-Path (Join-Path $repo 'ui\dist\index.html'))) { throw 'ui/dist/in
 if (-not (Test-Path (Join-Path $repo 'lua\init.lua'))) { throw 'lua/init.lua 不存在' }
 
 Step "生成 $Out"
-if (Test-Path $Out) { Remove-Item $Out -Recurse -Force }
+if (Test-Path $Out) {
+  # 递归删除前先确认它是我们自己的产物：变量算错一次就能删掉别人一整目录。
+  if ($Out -notmatch 'portable|dist|package') { throw "拒绝删除 $Out：名字不像打包产物" }
+  Remove-Item $Out -Recurse -Force
+}
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
 
 Copy-Item $exe (Join-Path $Out 'ngu.exe') -Force
