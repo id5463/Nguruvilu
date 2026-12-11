@@ -11,7 +11,24 @@ export type ComposerProps = {
 
 const MAX_LINES = 6;
 
-const wrap: CSSProperties = { display: "flex", alignItems: "flex-end", gap: 8 };
+// 卡片式：整块是一个圆角容器，输入框本身不带边框，聚焦时由容器给光圈。
+const wrap: CSSProperties = {
+  display: "flex",
+  alignItems: "flex-end",
+  gap: 8,
+  padding: 8,
+  borderRadius: 14,
+  border: "1px solid var(--border, #e3e6ea)",
+  background: "var(--bg, #fff)",
+  boxShadow: "0 1px 2px rgba(0,0,0,.04)",
+  transition: "border-color .12s, box-shadow .12s",
+};
+
+const wrapBusy: CSSProperties = {
+  ...wrap,
+  borderColor: "var(--accent, #2f6feb)",
+  boxShadow: "0 0 0 3px color-mix(in srgb, var(--accent, #2f6feb) 16%, transparent)",
+};
 
 const area: CSSProperties = {
   flex: 1,
@@ -23,17 +40,10 @@ const area: CSSProperties = {
   font: "inherit",
   lineHeight: 1.5,
   color: "var(--fg)",
-  background: "var(--bg)",
-  border: "1px solid var(--border)",
+  background: "transparent",
+  border: 0,
   borderRadius: 8,
   outline: "none",
-  transition: "border-color .12s, box-shadow .12s",
-};
-
-// 整条 border 一起写，只改 borderColor 会在重渲染时和上面的简写打架
-const ring: CSSProperties = {
-  border: "1px solid var(--accent)",
-  boxShadow: "0 0 0 1px var(--accent)",
 };
 
 const num = (v: string) => {
@@ -90,7 +100,7 @@ export function Composer({
   }
 
   return (
-    <div style={wrap} data-running={running || undefined}>
+    <div style={focused || running ? wrapBusy : wrap} data-running={running || undefined}>
       <textarea
         ref={ref}
         rows={1}
@@ -100,7 +110,7 @@ export function Composer({
         spellCheck
         disabled={disabled}
         placeholder={running ? "正在回应…可以继续输入" : "给 Nguruvilu 发消息，Enter 发送"}
-        style={focused && !disabled ? { ...area, ...ring } : area}
+        style={area}
         onChange={(e) => setText(e.target.value)}
         onKeyDown={onKeyDown}
         onFocus={() => setFocused(true)}

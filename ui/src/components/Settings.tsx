@@ -233,6 +233,10 @@ export function Settings({ open, onClose }: { open: boolean; onClose: () => void
   const [theme, setTheme] = useState<Choice>(currentTheme());
   const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  // 装了哪些包、哪些停着。单独一条接口（/api/installed），因为它是账本状态，
+  // 和"设置文件里那几个键"不是一类东西。
+  const [packs, setPacks] = useState<{ name: string; version?: string; enabled?: boolean }[]>([]);
+  const [packNote, setPackNote] = useState<string>('');
 
   const fields = useMemo(() => {
     const flat: Field[] = [];
@@ -264,9 +268,43 @@ export function Settings({ open, onClose }: { open: boolean; onClose: () => void
     }
   }, [fields]);
 
+  const loadPacks = useCallback(async () => {
+    try {
+      const response = await fetch('/api/installed', { cache: 'no-store' });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const body = (await response.json()) as { name: string; version?: string; enabled?: boolean }[];
+      setPacks(Array.isArray(body) ? body : []);
+      setPackNote('');
+    } catch (e) {
+      setPackNote(`读不到包列表：${e instanceof Error ? e.message : String(e)}`);
+    }
+  }, []);
+
+  const togglePack = async (name: string, enabled: boolean) => {
+    // 先乐观地翻上去：这一步只是写一个标记文件，失败的概率很低，而等一轮
+    // 快照再回来会让开关看起来卡住。
+    setPacks((list) => list.map((one) => (one.name === name ? { ...one, enabled } : one)));
+    try {
+      const response = await fetch('/api/packs/toggle', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, enabled }),
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      setPackNote(enabled ? `已启用 ${name}` : `已停用 ${name}`);
+      window.setTimeout(() => { void loadPacks(); }, 700);
+    } catch (e) {
+      setPackNote(`切换失败：${e instanceof Error ? e.message : String(e)}`);
+      void loadPacks();
+    }
+  };
+
   useEffect(() => {
-    if (open) void load();
-  }, [open, load]);
+    if (open) {
+      void load();
+      void loadPacks();
+    }
+  }, [open, load, loadPacks]);
 
   const changed = useMemo(() => {
     const list: string[] = [];
@@ -423,6 +461,24 @@ export function Settings({ open, onClose }: { open: boolean; onClose: () => void
             </span>
           </Fold>
 
+          <Fold title="包" hint={`${packs.filter((p) => p.enabled).length} / ${packs.length} 启用`}>
+            <div style={S.packList}>
+              {packs.length === 0 && <div style={S.file}>{packNote || '（没有装的包）'}</div>}
+              {packs.map((one) => (
+                <label key={one.name} style={S.packRow}>
+                  <input
+                    type="checkbox"
+                    checked={one.enabled === true}
+                    onChange={(e) => { void togglePack(one.name, e.target.checked); }}
+                  />
+                  <span style={S.packName}>{one.name}</span>
+                  {one.version && <span style={S.packVer}>{one.version}</span>}
+                </label>
+              ))}
+            </div>
+            {packNote && <div style={S.file}>{packNote}</div>}
+          </Fold>
+
           <Fold title="诊断" hint="只读">
             <div style={S.file}>设置文件：{payload?.file ?? '（未知）'}</div>
             <div style={S.file}>
@@ -468,7 +524,10 @@ const S: Record<string, CSSProperties> = {
   headNote: { flex: 1, fontSize: 11, color: 'var(--muted,#6b7280)' },
   close: { border: 0, background: 'transparent', color: 'var(--muted,#6b7280)', cursor: 'pointer', fontSize: 12 },
   body: { padding: '8px 14px 14px', overflow: 'auto', display: 'flex', flexDirection: 'column', gap: 8 },
-  group: { border: '1px solid var(--border,#e3e6ea)', borderRadius: 10, overflow: 'hidden' },
+  group: {
+    border: '1px solid var(--border,#e3e6ea)', borderRadius: 12, overflow: 'hidden',
+    background: 'var(--panel,#f7f8fa)',
+  },
   subgroup: { marginTop: 6, borderTop: '1px dashed var(--border,#e3e6ea)' },
   groupHead: {
     width: '100%', display: 'flex', alignItems: 'center', gap: 8, padding: '10px 12px',
@@ -479,7 +538,10 @@ const S: Record<string, CSSProperties> = {
   subTitle: { fontSize: 12, fontWeight: 600, color: 'var(--fg,#1a1c1f)' },
   groupHint: { flex: 1, fontSize: 11, color: 'var(--muted,#6b7280)' },
   badge: { fontSize: 10, padding: '1px 6px', borderRadius: 999, background: 'var(--accent-soft,#eef2ff)', color: 'var(--accent,#2f6feb)' },
-  groupBody: { padding: '0 12px 10px', display: 'flex', flexDirection: 'column', gap: 10 },
+  groupBody: {
+    padding: '2px 12px 12px', display: 'flex', flexDirection: 'column', gap: 12,
+    background: 'var(--bg,#fff)', borderTop: '1px solid var(--border,#e3e6ea)',
+  },
   subBody: { padding: '6px 10px 8px', display: 'flex', flexDirection: 'column', gap: 10 },
   row: { display: 'flex', flexDirection: 'column', gap: 3 },
   labelRow: { display: 'flex', alignItems: 'baseline', gap: 8 },
@@ -489,11 +551,16 @@ const S: Record<string, CSSProperties> = {
   input: {
     padding: '6px 9px', fontSize: 13, borderRadius: 8,
     border: '1px solid var(--border,#e3e6ea)', background: 'var(--bg,#fff)', color: 'inherit',
+    outline: 'none', transition: 'border-color .12s, box-shadow .12s',
   },
   chips: { display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 2 },
   chip: { padding: '3px 8px', fontSize: 11, borderRadius: 999, cursor: 'pointer', border: '1px solid var(--border,#e3e6ea)', background: 'transparent', color: 'var(--muted,#6b7280)' },
   chipOn: { background: 'var(--accent-soft,#eef2ff)', color: 'var(--accent,#2f6feb)', borderColor: 'var(--accent,#2f6feb)' },
   file: { fontSize: 11, color: 'var(--muted,#6b7280)', wordBreak: 'break-all', paddingTop: 4 },
+  packList: { display: 'flex', flexDirection: 'column', gap: 2, maxHeight: 260, overflow: 'auto' },
+  packRow: { display: 'flex', alignItems: 'center', gap: 8, padding: '4px 6px', borderRadius: 8, fontSize: 12.5, cursor: 'pointer' },
+  packName: { flex: '1 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+  packVer: { flex: 'none', fontSize: 11, color: 'var(--muted,#6b7280)', fontVariantNumeric: 'tabular-nums' },
   ok: { fontSize: 12, color: 'var(--accent,#2f6feb)' },
   bad: { fontSize: 12, color: '#d33a3a' },
   foot: { display: 'flex', justifyContent: 'flex-end', gap: 8, padding: '12px 16px', borderTop: '1px solid var(--border,#e3e6ea)' },

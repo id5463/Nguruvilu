@@ -185,6 +185,7 @@ function M.window(flags)
   M.publish()
   M.publish_packs()
   M.publish_settings()
+  M.publish_installed()
 
   -- 窗口在自己的线程里起，主线程立刻回来推对话循环。
   --
@@ -196,6 +197,7 @@ function M.window(flags)
 
   while host.window_alive and host.window_alive() do
     M.drain_settings(0)
+    M.drain_packs(0)
     local ok, err = pcall(M.handle_prompt, flags, 500)
     if not ok then
       io.stderr:write("cli.main: 这一轮出错: " .. tostring(err) .. "\n")
@@ -263,6 +265,93 @@ function M.publish_settings()
     host.publish_settings(host.json_encode(out))
   end
 end
+--- 把"装了哪些包、哪些停着"推给界面（设置页那一栏读它）。
+function M.publish_installed()
+  local ledger = package.loaded["pack.ledger"]
+  local scope = package.loaded["pack.scope"]
+  if type(ledger) ~= "table" or type(scope) ~= "table" then return end
+
+  local ok, entries = pcall(ledger.entries, {})
+  if not ok or type(entries) ~= "table" then return end
+
+  local out = {}
+  for name, entry in pairs(entries) do
+    local dir = type(entry) == "table" and entry.dir or nil
+    local off = false
+    if type(dir) == "string" and type(scope.disabled) == "function" then
+      local called, flag = pcall(scope.disabled, name, dir, nil)
+      off = called and flag == true
+    end
+    out[#out + 1] = {
+      name = name,
+      version = type(entry) == "table" and entry.version or nil,
+      scope = type(entry) == "table" and entry.scope or nil,
+      enabled = not off,
+    }
+  end
+  table.sort(out, function(a, b) return tostring(a.name) < tostring(b.name) end)
+
+  if type(host.publish_installed) == "function" then
+    -- 空表会被编码成 {} 而不是 []（和 /api/packs 同一个坑）。
+    host.publish_installed(#out == 0 and "[]" or host.json_encode(out))
+  end
+end
+
+--- 把一个包开起来或停掉。返回是否成功、以及失败原因。
+function M.apply_pack_toggle(text)
+  local ledger = package.loaded["pack.ledger"]
+  local scope = package.loaded["pack.scope"]
+  if type(ledger) ~= "table" or type(scope) ~= "table" then
+    return false, "没有 pack.ledger / pack.scope"
+  end
+  local ok, patch = pcall(host.json_decode, text)
+  if not ok or type(patch) ~= "table" then return false, "不是 JSON 对象" end
+  local name = patch.name
+  if type(name) ~= "string" or name == "" then return false, "缺 name" end
+
+  local called, entries = pcall(ledger.entries, {})
+  local entry = called and type(entries) == "table" and entries[name] or nil
+  local dir = type(entry) == "table" and entry.dir or nil
+  if type(dir) ~= "string" or dir == "" then
+    return false, ("账本里没有 %q 的目录"):format(name)
+  end
+
+  -- 全局层的停用标记是**包目录里的 .ngu-disabled**；`scope.mark` 是会话层那套
+  -- （写 <disabled 目录>/<包名>），用错了会"报成功但文件没变"。
+  local done, why
+  if patch.enabled == true then
+    local marker = dir .. "/" .. (scope.MARKER or ".ngu-disabled")
+    if host.fs.exists(marker) then
+      done, why = host.fs.remove(marker)
+      if not done then why = ("删不掉 %s：%s"):format(marker, tostring(why)) end
+    else
+      done = true
+    end
+  else
+    local marker = dir .. "/" .. (scope.MARKER or ".ngu-disabled")
+    done, why = host.fs.write(marker, "")
+    if not done then why = ("写不进 %s：%s"):format(marker, tostring(why)) end
+  end
+  if not done then return false, tostring(why) end
+
+  -- 启停会改变"哪些包的界面该上"，两份快照都要重推。
+  M.publish_installed()
+  M.publish_packs()
+  return true
+end
+
+--- 取一次界面提交的启停改动。
+function M.drain_packs(wait_ms)
+  if type(host.next_pack_toggle) ~= "function" then return false end
+  local text = host.next_pack_toggle(wait_ms or 0)
+  if type(text) ~= "string" then return false end
+  local ok, why = M.apply_pack_toggle(text)
+  if not ok and type(host.log) == "function" then
+    host.log { level = "warn", text = "切包失败：" .. tostring(why) }
+  end
+  return true
+end
+
 --- 把界面提交的改动写进去。返回改了几个键。
 ---
 --- 只写白名单里的键；写完重新加载一次，让内存里的合并结果立刻跟上 —— 否则
@@ -476,6 +565,7 @@ function M.handle_prompt(flags, wait_ms)
   -- 每轮之后刷新：新会话要出现在列表里，包集合也可能变了（对话中途换包）。
   M.publish()
   M.publish_packs()
+  M.publish_installed()
   return true
 end
 
@@ -502,14 +592,16 @@ function M.serve(flags)
   M.publish()
   M.publish_packs()
   M.publish_settings()
+  M.publish_installed()
 
   -- 等活的时候把等待交给宿主的条件变量（`Queue::take` 里是 `wait_timeout`），
   -- 而不是自己 while 空转：宿主的实现里，等 0 毫秒就是立刻返回，于是这个循环
   -- 会以 CPU 能做到的最快速度重复问"有活吗"——实测空闲时占满一个核。
   -- 500 毫秒只是"没有活时最长睡多久"，有活立刻醒，所以它不影响响应速度。
   while true do
-    -- 每轮先把界面提交的设置写完：设置改了，这一轮就该用新值。
+    -- 每轮先把界面提交的设置/启停写完：改了，这一轮就该用新值。
     M.drain_settings(0)
+    M.drain_packs(0)
     M.handle_prompt(flags, 500)
   end
 end

@@ -27,17 +27,18 @@ if (typeof document !== 'undefined' && !document.getElementById('ngu-msg-css')) 
 }
 
 const S: Record<string, CSSProperties> = {
-  wrap: { position: 'relative', padding: '10px 0 2px', minWidth: 0 },
-  wrapUser: { position: 'relative', display: 'flex', flexDirection: 'column', alignItems: 'flex-end', padding: '10px 0 2px', minWidth: 0 },
-  bubble: { maxWidth: 'calc(100% - 48px)', boxSizing: 'border-box', padding: '9px 14px', borderRadius: 16, background: 'var(--code-bg, #f4f4f5)', color: 'var(--fg, #18181b)', fontSize: 15, lineHeight: 1.6, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' },
-  body: { fontSize: 15, lineHeight: 1.65, minWidth: 0 },
-  think: { margin: '0 0 8px', border: '1px solid var(--border, #e4e4e7)', borderRadius: 8, background: 'var(--code-bg, #f4f4f5)' },
+  wrap: { position: 'relative', padding: '20px 0 0', minWidth: 0 },
+  wrapUser: { position: 'relative', display: 'flex', flexDirection: 'column', alignItems: 'flex-end', padding: '20px 0 0', minWidth: 0 },
+  // 用户气泡用强调色的淡底：灰底在浅色主题里和"代码/工具"那类块撞脸，读的时候要停下来分辨
+  bubble: { maxWidth: 'min(78%, 620px)', boxSizing: 'border-box', padding: '10px 15px', borderRadius: 14, background: 'var(--active, rgba(47,111,235,.12))', border: '1px solid color-mix(in srgb, var(--accent, #2f6feb) 22%, transparent)', color: 'var(--fg, #18181b)', fontSize: 15, lineHeight: 1.7, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' },
+  body: { fontSize: 15, lineHeight: 1.75, minWidth: 0, color: 'var(--fg, #18181b)' },
+  think: { margin: '0 0 10px', border: '1px solid var(--border, #e4e4e7)', borderRadius: 10, background: 'var(--panel, #f7f8fa)' },
   thinkHead: { display: 'flex', alignItems: 'center', gap: 6, width: '100%', boxSizing: 'border-box', padding: '5px 10px', border: 0, background: 'transparent', color: 'var(--muted, #71717a)', font: 'inherit', fontSize: 12.5, textAlign: 'left', cursor: 'pointer' },
   thinkBody: { padding: '0 12px 10px', maxHeight: 340, overflowY: 'auto', color: 'var(--muted, #71717a)', fontSize: 13, lineHeight: 1.6, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' },
   chev: { flex: 'none', display: 'inline-block', fontSize: 10, transition: 'transform .12s ease' },
   hint: { marginLeft: 'auto', fontSize: 12 },
   actions: { display: 'flex', alignItems: 'center', gap: 8, marginTop: 6 },
-  usage: { marginTop: 6, color: 'var(--muted, #71717a)', fontSize: 12, fontVariantNumeric: 'tabular-nums' },
+  usage: { marginTop: 8, color: 'var(--muted, #71717a)', fontSize: 11.5, fontVariantNumeric: 'tabular-nums', opacity: .85 },
   error: { marginTop: 6, color: 'var(--danger, #dc2626)', fontSize: 13, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' },
 };
 

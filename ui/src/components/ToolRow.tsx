@@ -29,17 +29,18 @@ if (typeof document !== 'undefined' && !document.getElementById('ngu-tool-spin-c
 type Status = 'running' | 'ok' | 'error';
 
 const S: Record<string, CSSProperties> = {
-  row: { margin: '4px 0', border: '1px solid var(--border, #e4e4e7)', borderRadius: 8, overflow: 'hidden', background: 'var(--code-bg, #f4f4f5)', maxWidth: '100%' },
-  head: { display: 'flex', alignItems: 'center', gap: 7, width: '100%', boxSizing: 'border-box', padding: '5px 9px', border: 0, background: 'transparent', color: 'var(--fg, #18181b)', font: 'inherit', fontSize: 13, lineHeight: 1.5, textAlign: 'left', cursor: 'pointer' },
+  row: { margin: '10px 0', border: '1px solid var(--border, #e4e4e7)', borderRadius: 10, overflow: 'hidden', background: 'var(--panel, #f7f8fa)', maxWidth: '100%' },
+  head: { display: 'flex', alignItems: 'center', gap: 8, width: '100%', boxSizing: 'border-box', padding: '7px 11px', border: 0, background: 'transparent', color: 'var(--fg, #18181b)', font: 'inherit', fontSize: 12.5, lineHeight: 1.5, textAlign: 'left', cursor: 'pointer' },
   glyph: { flex: 'none', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: 13, fontSize: 13, fontWeight: 700, lineHeight: 1 },
   name: { flex: 'none', fontFamily: MONO, fontSize: 12.5, fontWeight: 600 },
   ms: { flex: 'none', color: 'var(--muted, #71717a)', fontSize: 12, fontVariantNumeric: 'tabular-nums' },
   note: { flex: 'none', fontSize: 12, fontWeight: 600 },
   arg: { flex: '1 1 auto', minWidth: 0, overflow: 'hidden', whiteSpace: 'nowrap', textOverflow: 'ellipsis', color: 'var(--muted, #71717a)', fontFamily: MONO, fontSize: 12 },
   chev: { flex: 'none', marginLeft: 'auto', paddingLeft: 4, color: 'var(--muted, #71717a)', fontSize: 10, transition: 'transform .12s ease' },
-  panel: { padding: '2px 9px 9px', borderTop: '1px solid var(--border, #e4e4e7)' },
-  label: { margin: '8px 0 4px', color: 'var(--muted, #71717a)', fontSize: 11.5, fontWeight: 600, letterSpacing: '.02em' },
-  pre: { margin: 0, padding: '8px 10px', maxHeight: 320, overflow: 'auto', borderRadius: 6, border: '1px solid var(--border, #e4e4e7)', background: 'var(--bg, #fff)', color: 'var(--fg, #18181b)', fontFamily: MONO, fontSize: 12, lineHeight: 1.55, whiteSpace: 'pre-wrap', wordBreak: 'break-word', tabSize: 4 },
+  panel: { padding: '2px 11px 11px', borderTop: '1px dashed var(--border, #e4e4e7)' },
+  // 大写微标签：一眼区分"输入"和"输出"，比中文标签占的横向空间小
+  label: { margin: '10px 0 5px', color: 'var(--muted, #71717a)', fontSize: 10, fontWeight: 700, letterSpacing: '.09em', textTransform: 'uppercase' },
+  pre: { margin: 0, padding: '9px 11px', maxHeight: 320, overflow: 'auto', borderRadius: 8, border: '1px solid var(--border, #e4e4e7)', background: 'var(--bg, #fff)', color: 'var(--fg, #18181b)', fontFamily: MONO, fontSize: 12, lineHeight: 1.6, whiteSpace: 'pre-wrap', wordBreak: 'break-word', tabSize: 4 },
   empty: { color: 'var(--muted, #71717a)', fontSize: 12.5, fontStyle: 'italic' },
 };
 

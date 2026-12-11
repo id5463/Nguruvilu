@@ -80,6 +80,15 @@ static ACTIVE_SETTINGS: std::sync::OnceLock<
     std::sync::Mutex<Option<std::sync::Arc<crate::http::Queue>>>,
 > = std::sync::OnceLock::new();
 
+/// 包启停队列。和 active_settings 一样的用法。
+static ACTIVE_PACK_TOGGLES: std::sync::OnceLock<
+    std::sync::Mutex<Option<std::sync::Arc<crate::http::Queue>>>,
+> = std::sync::OnceLock::new();
+
+fn active_pack_toggles() -> &'static std::sync::Mutex<Option<std::sync::Arc<crate::http::Queue>>> {
+    ACTIVE_PACK_TOGGLES.get_or_init(|| std::sync::Mutex::new(None))
+}
+
 fn active_settings() -> &'static std::sync::Mutex<Option<std::sync::Arc<crate::http::Queue>>> {
     ACTIVE_SETTINGS.get_or_init(|| std::sync::Mutex::new(None))
 }
@@ -284,6 +293,8 @@ fn install_serve(lua: &Lua, host: &mlua::Table) -> anyhow::Result<()> {
             let bus = std::sync::Arc::clone(&server.bus);
             *active_settings().lock().unwrap_or_else(|p| p.into_inner()) =
                 Some(std::sync::Arc::clone(&server.settings));
+            *active_pack_toggles().lock().unwrap_or_else(|p| p.into_inner()) =
+                Some(std::sync::Arc::clone(&server.packs));
             *active_bus().lock().unwrap_or_else(|p| p.into_inner()) = Some(bus);
 
             let queue = std::sync::Arc::clone(&server.prompts);
@@ -327,6 +338,26 @@ fn install_serve(lua: &Lua, host: &mlua::Table) -> anyhow::Result<()> {
                 Ok(())
             },
         )?,
+    )?;
+
+    // 装了哪些包（含启停）推给界面；界面提交的启停改动从队列里取。
+    host.set(
+        "publish_installed",
+        lua.create_function(|_, json: String| {
+            if let Some(bus) = active_bus().lock().unwrap_or_else(|p| p.into_inner()).clone() {
+                bus.publish_installed(json.into_bytes());
+            }
+            Ok(())
+        })?,
+    )?;
+    host.set(
+        "next_pack_toggle",
+        lua.create_function(|_, wait_ms: Option<u64>| {
+            let queue = active_pack_toggles().lock().unwrap_or_else(|p| p.into_inner()).clone();
+            let Some(queue) = queue else { return Ok(None) };
+            let wait = std::time::Duration::from_millis(wait_ms.unwrap_or(0));
+            Ok(queue.take(wait))
+        })?,
     )?;
 
     // 设置：推给 HTTP 线程（给界面读），以及从队列里取界面提交的改动（交给内核写盘）。

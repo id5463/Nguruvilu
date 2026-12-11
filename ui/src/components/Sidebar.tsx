@@ -25,7 +25,7 @@ const CSS = `
   min-width:0;padding:12px 10px;overflow-y:auto;
   background:var(--panel,#141414);border-right:1px solid var(--border,#3a3a3a);color:var(--fg,#e8e8e8)}
 .ngu-sidebar-new{flex:none;width:100%;padding:9px 12px;border:1px solid var(--border,#3a3a3a);
-  border-radius:9px;background:var(--accent,#4c8dff);color:#fff;font:inherit;font-weight:600;
+  border-radius:9px;background:var(--accent,#4c8dff);color:var(--bg,#fff);font:inherit;font-weight:600;
   cursor:pointer;transition:filter .12s ease}
 .ngu-sidebar-new:hover{filter:brightness(1.1)}
 .ngu-sidebar-new:focus-visible{outline:2px solid var(--accent,#4c8dff);outline-offset:2px}

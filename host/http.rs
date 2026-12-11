@@ -108,6 +108,8 @@ pub struct Bus {
     /// The last "which packs ship UI" list the kernel published, as JSON.
     /// Same shape as the session list, same reason: the HTTP thread may not call Lua.
     packs: Mutex<Vec<u8>>,
+    /// 账本里装着的包（含启停状态）。设置页那一栏读它。
+    installed: Mutex<Vec<u8>>,
     /// 内核推上来的"生效中的设置"。界面读它，写走另一条队列。
     settings: Mutex<Vec<u8>>,
 }
@@ -188,6 +190,16 @@ impl Bus {
     }
 
     /// 设置由内核推上来：`/api/settings` 由 HTTP 线程回答，而它读不到 Lua。
+    pub fn publish_installed(&self, json: Vec<u8>) {
+        let mut slot = self.installed.lock().unwrap_or_else(|p| p.into_inner());
+        *slot = json;
+    }
+
+    pub fn installed(&self) -> Vec<u8> {
+        let slot = self.installed.lock().unwrap_or_else(|p| p.into_inner());
+        if slot.is_empty() { b"[]".to_vec() } else { slot.clone() }
+        }
+
     pub fn publish_settings(&self, json: Vec<u8>) {
         let mut slot = self.settings.lock().unwrap_or_else(|p| p.into_inner());
         *slot = json;
@@ -219,6 +231,8 @@ impl Bus {
 pub struct Server {
     pub bus: Arc<Bus>,
     pub prompts: Arc<Queue>,
+    /// 界面提交的包启停。改磁盘标记只能由内核做，所以这里只排队。
+    pub packs: Arc<Queue>,
     /// 界面提交的设置改动。写盘只能由内核做（它有 settings 模块），
     /// 所以 HTTP 线程只管排队，内核每轮取一次。
     pub settings: Arc<Queue>,
@@ -232,6 +246,7 @@ impl Server {
             bus: Arc::new(Bus::default()),
             prompts: Arc::new(Queue::default()),
             settings: Arc::new(Queue::default()),
+            packs: Arc::new(Queue::default()),
             listener,
         })
     }
@@ -249,17 +264,19 @@ impl Server {
         let bus = Arc::clone(&self.bus);
         let prompts = Arc::clone(&self.prompts);
         let settings = Arc::clone(&self.settings);
+        let pack_toggles = Arc::clone(&self.packs);
         std::thread::spawn(move || {
             for stream in self.listener.incoming() {
                 let Ok(stream) = stream else { continue };
                 let bus = Arc::clone(&bus);
                 let prompts = Arc::clone(&prompts);
                 let settings = Arc::clone(&settings);
+                let pack_toggles = Arc::clone(&pack_toggles);
                 let dist = dist.clone();
                 // One thread per connection is what lets `/api/poll` answer
                 // while a prompt is queued.
                 std::thread::spawn(move || {
-                    let _ = answer(stream, &bus, &prompts, &settings, dist.as_deref());
+                    let _ = answer(stream, &bus, &prompts, &settings, &pack_toggles, dist.as_deref());
                 });
             }
         });
@@ -272,6 +289,7 @@ fn answer(
     bus: &Bus,
     prompts: &Queue,
     writes: &Queue,
+    toggles: &Queue,
     dist: Option<&str>,
 ) -> Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -367,6 +385,25 @@ fn answer(
         });
         return write_response(stream, 200, "application/json; charset=utf-8",
             body.to_string().into_bytes());
+    }
+
+    // 装了哪些包（含启停）。设置页那一栏读它；POST 只排队，改磁盘标记由内核做。
+    if path.split('?').next() == Some("/api/installed") {
+        return write_response(stream, 200, "application/json; charset=utf-8", bus.installed());
+    }
+    if path.split('?').next() == Some("/api/packs/toggle") {
+        let text = String::from_utf8_lossy(&body).to_string();
+        match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(value) if value.get("name").and_then(|v| v.as_str()).is_some() => {
+                toggles.push(text);
+                return write_response(stream, 200, "application/json; charset=utf-8",
+                    br#"{"ok":true,"queued":true}"#.to_vec());
+            }
+            _ => {
+                return write_response(stream, 400, "application/json; charset=utf-8",
+                    "{\"error\":\"need { name, enabled }\"}".as_bytes().to_vec());
+            }
+        }
     }
 
     // 生效中的设置：内核推上来的快照。GET 直接给，POST 排进队列让内核去写。
