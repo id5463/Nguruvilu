@@ -224,7 +224,11 @@ export type KernelMessage = {
 
 export type SessionRead = {
   id: string
+  /** 这个会话一共多少条（不是返回了几条）。 */
   total: number
+  /** 返回的这一段从第几条开始（1 起）。 */
   from: number
+  /** 还有更早的没发。 */
+  has_more?: boolean
   messages: KernelMessage[]
 }

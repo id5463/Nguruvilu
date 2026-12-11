@@ -1,31 +1,40 @@
-//! Reading one session off disk, for the HTTP thread.
+//! 读一个会话文件，只返回"界面要显示的那一段"。
 //!
-//! # Why this is in Rust and not Lua
+//! # 为什么要截断
 //!
-//! The HTTP thread may not touch Lua — a session file is plain JSONL, so the
-//! read needs nothing from the kernel. Doing it here means opening a session
-//! costs one file read instead of a round trip through the prompt queue, where
-//! it would queue behind a conversation that may run for a minute.
+//! 服务器上的一条老会话有 225 条消息、20 MB —— 其中绝大部分是 base64 内联的截图。
+//! 实测把它整份发给浏览器：**13.5 MB / 286 秒**（约 47 KB/s），而且传不完就被中断，
+//! 前端拿到半截 JSON 自然白屏。表现就是"网站卡得要死"。
 //!
-//! # The shape on disk
-//!
-//! One record per line. The first line is a header; the rest are either
-//! messages (`"type": "message"`) or bookkeeping the kernel writes (injection,
-//! compaction, stats). Only messages are returned, and the `type` field is
-//! dropped from them — a caller asking for messages expects messages, not
-//! records.
+//! 所以这里做两件事：
+//!   1. 默认只回最近 `DEFAULT_TAIL` 条，并告诉调用方 `total` / `from` / `hasMore`；
+//!   2. 把内联图片的 `url` 换成一个短的占位标记 —— 图还在磁盘上，只是不再随
+//!      每次打开会话重传一遍。
 
 use std::path::Path;
+
+/// 默认返回最近多少条。够看清上下文，又不至于把手机拖死。
+pub const DEFAULT_TAIL: usize = 40;
+
+/// 内联图片换成占位符后留下的标记。
+const OMITTED: &str = "data:;omitted";
 
 /// What `/api/sessions/:id` answers with.
 pub struct SessionRead {
     pub id: String,
+    /// 这个会话一共有多少条消息（不是返回了几条）。
     pub total: usize,
+    /// 返回的这一段从第几条开始（1 起；空会话是 0）。
+    pub from: usize,
     pub messages: Vec<serde_json::Value>,
+    /// 还有更早的没发。
+    pub has_more: bool,
 }
 
 /// Read one session. `None` when the file does not exist.
-pub fn read(home: &str, id: &str) -> Option<SessionRead> {
+///
+/// `tail` 是要返回的最近条数：`None` 用 `DEFAULT_TAIL`，`0` 表示全要（给命令行/导出用）。
+pub fn read(home: &str, id: &str, tail: Option<usize>) -> Option<SessionRead> {
     // An id is pasted into a path, so anything with a separator or a parent
     // reference is refused rather than normalised: `..%2f` decoded by the URL
     // layer would otherwise turn this into "read any file".
@@ -59,15 +68,47 @@ pub fn read(home: &str, id: &str) -> Option<SessionRead> {
         if let Some(object) = record.as_object_mut() {
             object.remove("type");
         }
+        drop_inline_images(&mut record);
         messages.push(record);
     }
 
     let total = messages.len();
+    let want = match tail {
+        None => DEFAULT_TAIL,
+        Some(0) => total, // 0 = 全要
+        Some(n) => n,
+    };
+    let start = total.saturating_sub(want);
+    let has_more = start > 0;
+    let messages: Vec<serde_json::Value> = messages.into_iter().skip(start).collect();
+    let from = if messages.is_empty() { 0 } else { start + 1 };
+
     Some(SessionRead {
         id: id.to_string(),
         total,
+        from,
         messages,
+        has_more,
     })
+}
+
+/// 把 base64 内联图片换成占位标记。
+///
+/// 只动看起来像内联数据的 `url`（`data:` 开头且很长）：真正的 http 链接留着，
+/// 那是几字节的指针，不是负担。
+fn drop_inline_images(record: &mut serde_json::Value) {
+    let Some(images) = record.get_mut("images").and_then(|v| v.as_array_mut()) else {
+        return;
+    };
+    for image in images {
+        let Some(object) = image.as_object_mut() else { continue };
+        if let Some(url) = object.get("url").and_then(|v| v.as_str()) {
+            if url.starts_with("data:") && url.len() > 512 {
+                object.insert("url".to_string(), serde_json::Value::String(OMITTED.to_string()));
+                object.insert("omitted".to_string(), serde_json::Value::Bool(true));
+            }
+        }
+    }
 }
 
 /// Serialise a read result. Hand-rolled rather than derived so the field order
@@ -76,7 +117,8 @@ pub fn to_json(read: &SessionRead) -> Vec<u8> {
     let body = serde_json::json!({
         "id": read.id,
         "total": read.total,
-        "from": if read.messages.is_empty() { 0 } else { 1 },
+        "from": read.from,
+        "has_more": read.has_more,
         "messages": read.messages,
     });
     serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec())

@@ -99,7 +99,7 @@ const hydrate = (read: SessionRead): ChatMessage[] => {
     const tools = (one.tool_calls ?? []).map((call) => ({ id: call.id, name: call.name,
       args: argsOf(call.arguments), ok: true, body: body.get(call.id) ?? '' }));
     const role = one.role === 'assistant' ? 'assistant' as const : one.role === 'user' ? 'user' as const : 'system' as const;
-    return [{ id: one.id || `hist-${read.from + index}`, role, text: one.content ?? '', tools }];
+    return [{ id: one.id || `hist-${(read.from ?? 1) + index}`, role, text: one.content ?? '', tools }];
   });
 };
 
@@ -132,6 +132,8 @@ export function App() {
   const active = useRef('');
   // 只有我们自己发过消息时才认领 session.start：子代理也在同一路事件流上跑
   const waiting = useRef(false);
+  // 当前会话的"窗口"：服务端默认只回最近 40 条，更早的按需再要。
+  const [window_, setWindow] = useState<{ total: number; loaded: number }>({ total: 0, loaded: 0 });
   // 设置页：一个开关就够，不需要路由。
   const [settingsOpen, setSettingsOpen] = useState(false);
   // 右栏只在真的有包往里放东西时才出现：一个空的 300px 列会一直挤着正文。
@@ -140,7 +142,7 @@ export function App() {
     if (name === 'panel') setPanelFilled(hasSlot('panel'));
   }), []);
   // 事件回调建在 `open` 之前（它要 stare 一份稳定的），所以通过 ref 拿到最新的那个。
-  const openRef = useRef<(id: string) => void>(() => undefined);
+  const openRef = useRef<(id: string, tail?: number) => void>(() => undefined);
 
   // 列表拉失败就保留上一次的内容：清空会假报「你没有历史」
   const refresh = useCallback(async () => {
@@ -149,7 +151,19 @@ export function App() {
 
   useEffect(() => {
     applyTheme();
-    void refresh();
+    void refresh().then(() => {
+      // 刷新后回到上次那个会话。
+      //
+      // 不这么做的话：磁盘上 261 个会话一个不少，但界面永远停在"开始一段对话"，
+      // 看起来就是"一刷新对话就丢了"。地址栏优先，其次是 localStorage。
+      const fromHash = location.hash.startsWith('#s=') ? decodeURIComponent(location.hash.slice(3)) : '';
+      let remembered = '';
+      try {
+        remembered = localStorage.getItem('ngu.session') ?? '';
+      } catch { /* 隐私模式 */ }
+      const want = fromHash || remembered;
+      if (want !== '' && !active.current) openRef.current(want);
+    });
     // 包带的界面（主题 / 插槽脚本 / 右栏面板）。失败不影响壳自己跑。
     void loadPackUi();
   }, [refresh]);
@@ -204,11 +218,18 @@ export function App() {
     cancel(active.current).then(() => dispatch({ t: 'idle' })).catch(fail);
   }, [fail]);
 
-  const open = useCallback((id: string) => {
-    openSession(id)
+  const open = useCallback((id: string, tail?: number) => {
+    openSession(id, tail)
       .then((read) => {
         active.current = id;
         dispatch({ t: 'load', session: id, messages: hydrate(read) });
+        setWindow({ total: read.total ?? read.messages.length, loaded: read.messages.length });
+        // 刷新后要能回到这个会话：存 id，也写进地址栏（方便收藏/分享）。
+        try {
+          localStorage.setItem('ngu.session', id);
+        } catch { /* 隐私模式：不影响本次使用 */ }
+        const want = '#s=' + id;
+        if (location.hash !== want) history.replaceState(null, '', want);
       })
       .catch(fail);
   }, [fail]);
@@ -216,13 +237,26 @@ export function App() {
   const fresh = useCallback(() => {
     active.current = '';
     waiting.current = false;
+    setWindow({ total: 0, loaded: 0 });
     dispatch({ t: 'reset' });
+    try {
+      localStorage.removeItem('ngu.session');
+    } catch { /* 同上 */ }
+    if (location.hash !== '') history.replaceState(null, '', location.pathname);
   }, []);
 
   // 每次渲染把它指到最新的 `open`：事件流那边只认这个引用。
   openRef.current = open;
 
   const cut = useCallback((id: string) => dispatch({ t: 'cut', id }), []);
+
+  // 要更早的：每次都按"已加载 + 40"整段重取，而不是拼接 —— 拼接要先对齐
+  // 两条数据的边界，而边界在压缩之后本来就不直观。
+  const loadOlder = useCallback(() => {
+    const id = active.current;
+    if (id === '') return;
+    openRef.current(id, Math.min(window_.loaded + 40, window_.total || window_.loaded + 40));
+  }, [window_]);
 
   const title = state.session
     ? list.find((one) => one.id === state.session)?.title || state.session
@@ -258,7 +292,14 @@ export function App() {
         <>
           <Slot name="main.above" />
           {hint !== '' && <div role="status" style={S.banner}>{hint}</div>}
-          <ChatStream messages={visible(state.messages)} running={state.running} onBranch={cut} />
+          <ChatStream
+            messages={visible(state.messages)}
+            running={state.running}
+            onBranch={cut}
+            total={window_.total}
+            loaded={window_.loaded}
+            onLoadOlder={loadOlder}
+          />
           {state.error !== undefined && <div role="alert" style={S.error}>{state.error}</div>}
           <div style={S.composer}>
             <Slot name="composer.above" />

@@ -117,9 +117,12 @@ export async function sessions(): Promise<Session[]> {
 }
 
 /** 打开一个会话（契约 5.3 的 session.read）。正在跑的会话也能读。 */
-export async function openSession(id: string): Promise<SessionRead> {
+export async function openSession(id: string, tail?: number): Promise<SessionRead> {
   requiredId('openSession', id)
-  const path = `${SESSIONS_PATH}/${encodeURIComponent(id)}`
+  // 不带 tail 时服务端只回最近 40 条：整份会话可能有几十 MB 内联截图，
+  // 实测传一次要 286 秒。要更早的由界面显式要。
+  const query = typeof tail === 'number' ? `?tail=${tail}` : ''
+  const path = `${SESSIONS_PATH}/${encodeURIComponent(id)}${query}`
   const body = await send(path, { method: 'GET' })
   const messages = (body as SessionRead | undefined)?.messages
   if (!Array.isArray(messages)) {

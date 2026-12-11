@@ -483,11 +483,22 @@ fn answer(
     // One session, read straight off disk. The prefix match has to come after the
     // exact match above, or `/api/sessions` would be treated as an id.
     if let Some(id) = path.strip_prefix("/api/sessions/") {
+        // 先切掉查询串再取 id：不然 `?tail=0` 会被当成文件名的一部分。
+        let (id, query) = match id.split_once('?') {
+            Some((head, rest)) => (head, rest),
+            None => (id, ""),
+        };
         let id = decode_path_segment(id);
         // 和内核用同一个函数取 home。自己写 `NGU_HOME` 兜底 `"."` 的话，
         // 双击启动的实例会去当前目录里找会话文件 —— 列表看得见、点进去 404。
         let home = crate::home_dir().to_string_lossy().to_string();
-        return match crate::session_read::read(&home, &id) {
+        // `?tail=N`：界面默认只拿最近 40 条；N=0 表示全要（导出/命令行用）。
+        // 整份会话可能有 20 MB 内联截图，实测整份传一次要 286 秒 —— 默认必须收窄。
+        let tail = query
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("tail="))
+            .and_then(|value| value.parse::<usize>().ok());
+        return match crate::session_read::read(&home, &id, tail) {
             Some(read) => write_response(
                 stream,
                 200,

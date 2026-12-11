@@ -8,6 +8,10 @@ export type ChatStreamProps = {
   messages: Message[];
   running: boolean;
   onBranch?: (messageId: string) => void;
+  /** 这个会话一共多少条、已加载多少条。两者不等就在顶部提示"还能往上看"。 */
+  total?: number;
+  loaded?: number;
+  onLoadOlder?: () => void;
 };
 
 // 距底不到这么多像素就算"贴着底"。留余量是因为亚像素取整和滚动条抖动会让
@@ -55,6 +59,11 @@ const S: Record<string, CSSProperties> = {
     border: '1px solid var(--border, #e3e6ea)', borderBottomWidth: 2, borderRadius: 5,
     background: 'var(--code-bg, #f5f6f8)',
   },
+  older: {
+    alignSelf: 'center', margin: '4px 0 12px', padding: '6px 14px', fontSize: 12,
+    border: '1px solid var(--border, #e3e6ea)', borderRadius: 999, background: 'transparent',
+    color: 'var(--muted, #6b7280)', cursor: 'pointer',
+  },
   jump: { position: 'absolute', left: '50%', bottom: 14, transform: 'translateX(-50%)', display: 'inline-flex', alignItems: 'center', gap: 6, padding: '6px 14px', border: '1px solid var(--border, #e4e4e7)', borderRadius: 999, background: 'var(--bg, #fff)', color: 'var(--fg, #18181b)', boxShadow: '0 4px 14px rgba(0,0,0,.18)', font: 'inherit', fontSize: 12.5, cursor: 'pointer', transition: 'filter .12s ease' },
 };
 
@@ -76,7 +85,14 @@ function EmptyNote({ running }: { running: boolean }) {
   );
 }
 
-export default function ChatStream({ messages, running, onBranch }: ChatStreamProps) {
+export default function ChatStream({
+  messages,
+  running,
+  onBranch,
+  total = 0,
+  loaded = 0,
+  onLoadOlder,
+}: ChatStreamProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
   // 跟随状态放 ref：滚动事件每帧都来，进 state 会把整棵树重渲染一遍。
@@ -157,8 +173,14 @@ export default function ChatStream({ messages, running, onBranch }: ChatStreamPr
         aria-busy={running || undefined}
       >
         <div ref={contentRef} style={S.column}>
+          {/* 只加载了最近一段：告诉用户上面还有，并给一个明确的动作。 */}
+          {total > loaded && onLoadOlder ? (
+            <button type="button" style={S.older} onClick={onLoadOlder}>
+              更早还有 {total - loaded} 条，点这里加载
+            </button>
+          ) : null}
           {empty ? (
-            <EmptyNote running={running} />
+  <EmptyNote running={running} />
           ) : (
             messages.map((message) => (
               // 一条消息 + 它自己的插槽。包可以在这里加按钮（复制、重写、导出…），

@@ -177,7 +177,7 @@ function Row({ label, hint, extra, children }: {
   children: ReactNode;
 }) {
   return (
-    <div style={S.row}>
+    <div className="ngu-set-row" style={S.row}>
       <div style={S.rowLabel}>
         <div style={S.rowTitle}>
           {label}
@@ -185,7 +185,7 @@ function Row({ label, hint, extra, children }: {
         </div>
         {hint && <div style={S.rowHint}>{hint}</div>}
       </div>
-      <div style={S.rowControl}>{children}</div>
+      <div className="ngu-set-row-control" style={S.rowControl}>{children}</div>
     </div>
   );
 }
@@ -470,10 +470,12 @@ export function Settings({ open, onClose }: { open: boolean; onClose: () => void
   if (!open) return null;
 
   return (
+    <>
+      <style>{MOBILE_CSS}</style>
     <div style={S.overlay} role="presentation">
       <div style={S.mask} aria-hidden="true" onClick={onClose} />
-      <div style={S.panel} role="dialog" aria-modal="true" aria-label="设置">
-        <nav style={S.nav}>
+      <div className="ngu-set-panel" style={S.panel} role="dialog" aria-modal="true" aria-label="设置">
+        <nav className="ngu-set-nav" style={S.nav}>
           <div style={S.navTitle}>设置</div>
           <div style={S.navList}>
             {SECTIONS.map((one) => {
@@ -482,6 +484,7 @@ export function Settings({ open, onClose }: { open: boolean; onClose: () => void
                 <button
                   key={one.id}
                   type="button"
+                  className="ngu-set-cell"
                   style={one.id === section.id && packIndexActive < 0 ? { ...S.navCell, ...S.navCellOn } : S.navCell}
                   aria-current={one.id === section.id && packIndexActive < 0 ? 'true' : undefined}
                   onClick={() => setActive(one.id)}
@@ -539,8 +542,53 @@ export function Settings({ open, onClose }: { open: boolean; onClose: () => void
         </div>
       </div>
     </div>
+    </>
   );
 }
+
+
+
+// 窄屏（手机）下的布局。
+//
+// 行内样式写不了 media query，所以这一份必须是真样式表。三件事：
+//   * 面板铺满可用宽度，不再固定 820 —— 390 宽的手机上 820 就是横向溢出；
+//   * 分区导航从竖排变横排可滑，否则它要吃掉半屏；
+//   * 字段行从"左标签 / 右控件"两列变一列，否则控件只剩几十像素。
+const MOBILE_CSS = `
+@media (max-width: 640px) {
+  .ngu-set-panel {
+    flex-direction: column !important;
+    width: calc(100vw - 16px) !important;
+    height: min(92vh, 100vh - 16px) !important;
+    max-height: calc(100vh - 16px) !important;
+    border-radius: 16px !important;
+  }
+  .ngu-set-nav {
+    width: 100% !important;
+    flex-direction: row !important;
+    overflow-x: auto !important;
+    gap: 6px !important;
+    padding: 10px 10px 8px !important;
+    border-right: 0 !important;
+    border-bottom: 1px solid var(--border, #e3e6ea) !important;
+  }
+  .ngu-set-nav > div:first-child { display: none; }
+  .ngu-set-cell {
+    flex: none !important;
+    width: auto !important;
+    white-space: nowrap !important;
+    padding: 0 12px !important;
+    height: 32px !important;
+  }
+  .ngu-set-row {
+    grid-template-columns: 1fr !important;
+    gap: 6px !important;
+    padding: 10px 0 !important;
+  }
+  .ngu-set-row-control { justify-content: flex-start !important; }
+  .ngu-set-row-control input { width: 100% !important; }
+}
+`;
 
 const S: Record<string, CSSProperties> = {
   overlay: { position: 'fixed', inset: 0, zIndex: 40, display: 'flex', alignItems: 'center', justifyContent: 'center' },
