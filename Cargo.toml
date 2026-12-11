@@ -12,6 +12,12 @@ path = "host/main.rs"
 name = "ngu_host"
 path = "host/lib.rs"
 
+# 桌面窗口默认开。服务器/容器里没有 webkit2gtk，就用 `--no-default-features`：那条路
+# 只编内核和 HTTP 服务，编出来的二进制照样能跑 `--serve`，只是没有窗口模式。
+[features]
+default = ["gui"]
+gui = ["dep:tao", "dep:wry"]
+
 [dependencies]
 mlua = { version = "0.12", features = ["lua55", "vendored", "send", "async", "serialize"] }
 serde = { version = "1", features = ["derive"] }
@@ -26,14 +32,12 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 sha2 = "0.10"
 zip = { version = "2.4", default-features = false, features = ["deflate"] }
 
-# 窗口与内嵌浏览器。只在 host/window.rs 里用，并且只有 Windows/macOS/Linux 桌面
-# 目标会编它 —— 一个只跑 `-p` 的服务器构建不需要这些。
-[target.'cfg(not(target_os = "android"))'.dependencies]
+# 窗口与内嵌浏览器。只在 host/window.rs 里用；`gui` feature 关掉时完全不进依赖图。
+tao = { version = "0.30", optional = true }
+wry = { version = "0.47", optional = true }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Globalization", "Win32_Foundation"] }
-
-tao = "0.30"
-wry = "0.47"
 
 [profile.release]
 opt-level = 3

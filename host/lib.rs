@@ -13,6 +13,7 @@ pub mod net;
 pub mod proc;
 pub mod session_read;
 pub mod sq;
+#[cfg(feature = "gui")]
 pub mod window;
 
 use std::path::PathBuf;

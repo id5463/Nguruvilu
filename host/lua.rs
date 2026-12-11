@@ -309,12 +309,32 @@ fn install_serve(lua: &Lua, host: &mlua::Table) -> anyhow::Result<()> {
         })?,
     )?;
 
+    // 没有 gui feature 的构建（服务器）：窗口模式不可用，但必须给出说得清的错误，
+    // 而不是"尝试调用一个 nil"。
+    #[cfg(not(feature = "gui"))]
+    {
+        host.set(
+            "window",
+            lua.create_function(|_, _: mlua::Table| -> mlua::Result<()> {
+                Err(mlua::Error::RuntimeError(
+                    "这份二进制没有编译窗口模式（--no-default-features）；用 --serve 起服务".to_string(),
+                ))
+            })?,
+        )?;
+        host.set(
+            "window_alive",
+            lua.create_function(|_, ()| Ok(false))?,
+        )?;
+    }
+
     // 窗口还开着吗。内核的窗口模式靠它决定什么时候退出。
+    #[cfg(feature = "gui")]
     host.set(
         "window_alive",
         lua.create_function(|_, ()| Ok(crate::window::alive()))?,
     )?;
 
+#[cfg(feature = "gui")]
     // 一个原生窗口，里面是 loopback 地址上的界面。
     //
     // 阻塞到用户关窗为止：窗口的事件循环必须占着主线程，而内核这边唯一能碰
