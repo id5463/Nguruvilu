@@ -42,7 +42,19 @@ const S: Record<string, CSSProperties> = {
   typing: { display: 'flex', alignItems: 'center', gap: 8, color: 'var(--muted, #71717a)', fontSize: 13 },
   empty: { display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 8, minHeight: 260, textAlign: 'center' },
   emptyTitle: { color: 'var(--fg, #18181b)', fontSize: 15, fontWeight: 600 },
-  emptyText: { margin: 0, maxWidth: 420, color: 'var(--muted, #71717a)', fontSize: 13, lineHeight: 1.7 },
+  emptyText: { margin: 0, maxWidth: 460, color: 'var(--muted, #71717a)', fontSize: 13.5, lineHeight: 1.75, textAlign: 'center' },
+  emptyMark: {
+    fontSize: 22, lineHeight: 1, color: 'var(--accent, #2f6feb)', opacity: 0.75, marginBottom: 2,
+  },
+  emptyKeys: {
+    display: 'flex', flexWrap: 'wrap', justifyContent: 'center', gap: '6px 16px',
+    marginTop: 4, fontSize: 12, color: 'var(--muted, #6b7280)',
+  },
+  kbd: {
+    display: 'inline-block', padding: '1px 5px', margin: '0 1px', fontFamily: 'inherit', fontSize: 11,
+    border: '1px solid var(--border, #e3e6ea)', borderBottomWidth: 2, borderRadius: 5,
+    background: 'var(--code-bg, #f5f6f8)',
+  },
   jump: { position: 'absolute', left: '50%', bottom: 14, transform: 'translateX(-50%)', display: 'inline-flex', alignItems: 'center', gap: 6, padding: '6px 14px', border: '1px solid var(--border, #e4e4e7)', borderRadius: 999, background: 'var(--bg, #fff)', color: 'var(--fg, #18181b)', boxShadow: '0 4px 14px rgba(0,0,0,.18)', font: 'inherit', fontSize: 12.5, cursor: 'pointer', transition: 'filter .12s ease' },
 };
 
@@ -50,10 +62,16 @@ function EmptyNote({ running }: { running: boolean }) {
   // role="note"：空列表上没有消息，读屏不该在这里等新条目
   return (
     <div style={S.empty} role="note">
-      <div style={S.emptyTitle}>{running ? '正在回应…' : '还没有消息'}</div>
+      <div style={S.emptyMark} aria-hidden="true">◆</div>
+      <div style={S.emptyTitle}>{running ? '正在回应…' : '开始一段对话'}</div>
       <p style={S.emptyText}>
-        在下面输入想做的事，Enter 发送，Shift+Enter 换行。回复、思考过程和工具调用会依次出现在这里。
+        直接说你要做什么就行 —— 读文件、跑命令、改代码都在同一条对话里。
       </p>
+      <div style={S.emptyKeys}>
+        <span><kbd style={S.kbd}>Enter</kbd> 发送</span>
+        <span><kbd style={S.kbd}>Shift</kbd>+<kbd style={S.kbd}>Enter</kbd> 换行</span>
+        <span><kbd style={S.kbd}>⚙</kbd> 右上角改模型和密钥</span>
+      </div>
     </div>
   );
 }

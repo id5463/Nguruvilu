@@ -94,6 +94,9 @@ pub fn run(url: &str, title: &str, home: &std::path::Path) -> Result<()> {
 
     let webview = WebViewBuilder::new()
         .with_url(url)
+        // 显式给底色：默认底色在页面还没画出来的那几十毫秒里是可见的，
+        // 而深色底配浅色界面会闪一下黑。
+        .with_background_color((255, 255, 255, 255))
         // The page is edited while being written, so a cached copy is a stale
         // one — and a stale copy of a UI under development looks like a bug in
         // the kernel.

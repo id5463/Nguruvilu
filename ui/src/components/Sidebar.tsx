@@ -10,6 +10,16 @@ export type SidebarProps = {
 
 const DAY = 86400000;
 
+/** 相对时间。列表里"3 分钟前"比"1 条"有用得多：条数几乎永远是 1。 */
+function when(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '';
+  const age = Date.now() - ms;
+  if (age < 60_000) return '刚刚';
+  if (age < 3_600_000) return `${Math.floor(age / 60_000)} 分钟前`;
+  if (age < DAY) return `${Math.floor(age / 3_600_000)} 小时前`;
+  return `${Math.floor(age / DAY)} 天前`;
+}
+
 const CSS = `
 .ngu-sidebar{display:flex;flex-direction:column;gap:14px;height:100%;box-sizing:border-box;
   min-width:0;padding:12px 10px;overflow-y:auto;
@@ -156,7 +166,7 @@ export function Sidebar({ sessions, active, onOpen, onNew }: SidebarProps) {
                 <span className="ngu-sidebar-title">{s.title || '未命名会话'}</span>
                 <span className="ngu-sidebar-meta">
                   {s.running && <span className="ngu-sidebar-dot" role="img" aria-label="运行中" />}
-                  <span>{count(s)} 条</span>
+                  <span title={`${count(s)} 条消息`}>{when(stamp(s)) || `${count(s)} 条`}</span>
                 </span>
               </button>
             ))}

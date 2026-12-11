@@ -13,6 +13,7 @@ import { visible } from '../services/branches';
 import { Slot } from '../components/Slot';
 import { loadPackUi } from '../services/packui';
 import { Settings } from '../components/Settings';
+import { has as hasSlot, subscribe as onSlot } from '../services/slots';
 import { apply as applyTheme } from './theme';
 
 /** 内核事件之外，界面自己要做的事：放一条用户消息、换会话、截断重写。 */
@@ -24,7 +25,7 @@ type Action =
 
 const COLUMN: CSSProperties = { width: '100%', maxWidth: 820, boxSizing: 'border-box', margin: '0 auto' };
 
-const S: Record<'banner' | 'error' | 'composer' | 'build' | 'tools' | 'gear', CSSProperties> = {
+const S: Record<'banner' | 'error' | 'composer' | 'build' | 'tools' | 'gear' | 'action', CSSProperties> = {
   banner: {
     flex: 'none', padding: '6px 16px', fontSize: 12.5, textAlign: 'center', color: 'var(--muted,#6b7280)',
     borderBottom: '1px solid var(--border,#e3e6ea)', background: 'var(--code-bg,#f5f6f8)',
@@ -36,6 +37,11 @@ const S: Record<'banner' | 'error' | 'composer' | 'build' | 'tools' | 'gear', CS
   composer: { ...COLUMN, flex: 'none', padding: '0 16px 16px' },
   // 侧栏最底下那一行小字：这一份是谁、什么时候编的、home 在哪。
   tools: { flex: 'none', padding: '10px 12px 4px', display: 'flex', gap: 6 },
+  action: {
+    display: 'inline-flex', alignItems: 'center', gap: 5, padding: '4px 10px',
+    fontSize: 12, borderRadius: 8, cursor: 'pointer',
+    border: '1px solid var(--border,#e3e6ea)', background: 'transparent', color: 'var(--muted,#6b7280)',
+  },
   gear: {
     padding: '4px 10px', fontSize: 12, borderRadius: 8, cursor: 'pointer',
     border: '1px solid var(--border,#e3e6ea)', background: 'transparent', color: 'var(--muted,#6b7280)',
@@ -128,6 +134,11 @@ export function App() {
   const waiting = useRef(false);
   // 设置页：一个开关就够，不需要路由。
   const [settingsOpen, setSettingsOpen] = useState(false);
+  // 右栏只在真的有包往里放东西时才出现：一个空的 300px 列会一直挤着正文。
+  const [panelFilled, setPanelFilled] = useState<boolean>(() => hasSlot('panel'));
+  useEffect(() => onSlot((name) => {
+    if (name === 'panel') setPanelFilled(hasSlot('panel'));
+  }), []);
   // 事件回调建在 `open` 之前（它要 stare 一份稳定的），所以通过 ref 拿到最新的那个。
   const openRef = useRef<(id: string) => void>(() => undefined);
 
@@ -225,9 +236,6 @@ export function App() {
       title={title}
       sidebar={
         <>
-          <div style={S.tools}>
-            <button type="button" style={S.gear} title="设置" onClick={() => setSettingsOpen(true)}>⚙ 设置</button>
-          </div>
           <Slot name="sidebar.header" />
           <Sidebar
             sessions={list}
@@ -239,7 +247,12 @@ export function App() {
           <Build />
         </>
       }
-      details={<Slot name="panel" style={{ height: '100%' }} />}
+      details={panelFilled ? <Slot name="panel" style={{ height: '100%' }} /> : undefined}
+      actions={
+        <button type="button" style={S.action} title="设置（模型、密钥、压缩、主题）" onClick={() => setSettingsOpen(true)}>
+          <span aria-hidden="true">⚙</span> 设置
+        </button>
+      }
       overlay={<Settings open={settingsOpen} onClose={() => setSettingsOpen(false)} />}
       main={
         <>

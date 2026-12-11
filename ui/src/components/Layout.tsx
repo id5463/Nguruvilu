@@ -10,6 +10,8 @@ export type LayoutProps = {
   /** 受控：不传时抽屉开合由 Layout 自己管 */
   drawer?: Drawer | null;
   onDrawerChange?: (drawer: Drawer | null) => void;
+  /** 顶栏右侧的动作（设置这一类）。窄屏时和抽屉按钮并排。 */
+  actions?: ReactNode;
   /** 盖在整个界面之上的东西（设置页这类模态框）。不受网格布局影响。 */
   overlay?: ReactNode;
 };
@@ -20,16 +22,27 @@ const CSS = `
 }
 .nv-layout {
   display: grid; height: 100vh; height: 100dvh; overflow: hidden;
-  grid-template-columns: 260px minmax(0, 1fr) 300px;
-  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-columns: 288px minmax(0, 1fr) 320px;
+  grid-template-rows: 48px minmax(0, 1fr);
   grid-template-areas: "bar bar bar" "sidebar main details";
   background: var(--bg, #fff); color: var(--fg, #111);
 }
 .nv-layout[data-details="false"] {
-  grid-template-columns: 260px minmax(0, 1fr);
+  grid-template-columns: 288px minmax(0, 1fr);
   grid-template-areas: "bar bar" "sidebar main";
 }
-.nv-bar { display: none; }
+.nv-bar {
+  grid-area: bar; display: flex; align-items: center; gap: 0.5rem;
+  padding: 0 0.75rem; border-bottom: 1px solid var(--border, #e3e6ea);
+  background: var(--bg, #fff);
+}
+/* 桌面：会话列表是常驻的，不需要汉堡键 */
+@media (min-width: 768px) { .nv-bar .nv-toggle { display: none; } }
+.nv-bar .nv-title { text-align: left; font-size: 13px; color: var(--fg, #1a1c1f); display: flex; align-items: center; gap: .4rem; }
+.nv-bar .nv-brand { font-weight: 700; letter-spacing: .01em; }
+.nv-bar .nv-sep { color: var(--muted, #6b7280); opacity: .6; }
+.nv-bar .nv-crumb { color: var(--muted, #6b7280); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nv-bar .nv-actions { display: flex; align-items: center; gap: 0.375rem; }
 .nv-sidebar {
   grid-area: sidebar; z-index: 2; min-width: 0; overflow: auto;
   border-right: 1px solid var(--border, #ddd); background: var(--bg, #fff);
@@ -84,7 +97,7 @@ const CSS = `
 }
 `;
 
-export function Layout({ sidebar, main, details, title, drawer, onDrawerChange, overlay }: LayoutProps) {
+export function Layout({ sidebar, main, details, title, drawer, onDrawerChange, overlay, actions }: LayoutProps) {
   const [ownDrawer, setOwnDrawer] = useState<Drawer | null>(null);
   const openDrawer = drawer === undefined ? ownDrawer : drawer;
   const hasDetails = details != null;
@@ -114,7 +127,7 @@ export function Layout({ sidebar, main, details, title, drawer, onDrawerChange, 
       <header className="nv-bar">
         <button
           type="button"
-          className="nv-icon"
+          className="nv-icon nv-toggle"
           aria-label="会话列表"
           aria-expanded={openDrawer === 'sidebar'}
           aria-controls={`${ids}-sidebar`}
@@ -122,7 +135,11 @@ export function Layout({ sidebar, main, details, title, drawer, onDrawerChange, 
         >
           ☰
         </button>
-        <div className="nv-title">{title}</div>
+        <div className="nv-title">
+          <span className="nv-brand">Nguruvilu</span>
+          {title != null && title !== '' && <span className="nv-sep">/</span>}
+          <span className="nv-crumb">{title}</span>
+        </div>
         {hasDetails ? (
           <button
             type="button"
@@ -137,6 +154,7 @@ export function Layout({ sidebar, main, details, title, drawer, onDrawerChange, 
         ) : (
           <span className="nv-icon" aria-hidden="true" />
         )}
+        {actions != null && <div className="nv-actions">{actions}</div>}
       </header>
       <aside className="nv-sidebar" id={`${ids}-sidebar`} aria-label="会话列表">
         {sidebar}

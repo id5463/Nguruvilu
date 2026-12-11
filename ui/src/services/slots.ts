@@ -31,6 +31,20 @@ interface Entry {
 }
 
 const registry = new Map<string, Entry[]>()
+// 谁想知道"插槽里有没有东西"就订阅一份。右栏那个面板靠它决定要不要占 300px：
+// 一个永远空着的 300px 列，是在最贵的地方浪费最贵的东西 —— 宽度。
+const watchers = new Set<(name: string) => void>()
+
+export function subscribe(watcher: (name: string) => void): () => void {
+  watchers.add(watcher)
+  return () => { watchers.delete(watcher) }
+}
+
+function announce(name: string): void {
+  for (const watcher of watchers) {
+    try { watcher(name) } catch { /* 订阅者自己炸了不该影响别人 */ }
+  }
+}
 const hosts = new Map<string, Set<HTMLElement>>()
 // 每个容器里已经挂了哪些，卸载时按容器清。WeakMap 而不是 Map：容器被丢掉时
 // 这份记录也该一起走。
@@ -86,11 +100,13 @@ export function register(name: string, mount: Mount, owner = 'pack'): () => void
   const list = registry.get(name) ?? []
   list.push(entry)
   registry.set(name, list)
+  announce(name)
   for (const host of hosts.get(name) ?? []) attach(host, entry)
   return () => {
     const current = registry.get(name) ?? []
     const at = current.indexOf(entry)
     if (at >= 0) current.splice(at, 1)
+    announce(name)
   }
 }
 
