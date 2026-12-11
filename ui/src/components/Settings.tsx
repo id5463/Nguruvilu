@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, ReactNode } from 'react';
 import { apply as applyTheme, current as currentTheme } from '../app/theme';
 import { Slot } from './Slot';
+import { labelsOf, subscribe as onSlot } from '../services/slots';
 import type { Choice } from '../app/theme';
 
 // 设置：两栏模态（左边分区导航 + 右边内容列）。
@@ -199,6 +200,9 @@ export function Settings({ open, onClose }: { open: boolean; onClose: () => void
   const [busy, setBusy] = useState(false);
   const [packs, setPacks] = useState<{ name: string; version?: string; enabled?: boolean }[]>([]);
   const [packNote, setPackNote] = useState('');
+  // 包注册的设置分区（settings.section）。壳按注册顺序给每个带 label 的注册
+  // 生成一个导航项 —— 这样"包里能配的东西"不必长在设置页的某一个角落里。
+  const [packSections, setPackSections] = useState<string[]>(() => labelsOf('settings.section'));
   const closeRef = useRef<HTMLButtonElement | null>(null);
 
   const fields = useMemo(() => SECTIONS.flatMap((one) => one.fields ?? []), []);
@@ -231,6 +235,10 @@ export function Settings({ open, onClose }: { open: boolean; onClose: () => void
       setPackNote(`读不到包列表：${e instanceof Error ? e.message : String(e)}`);
     }
   }, []);
+
+  useEffect(() => onSlot((name) => {
+    if (name === 'settings.section') setPackSections(labelsOf('settings.section'));
+  }), []);
 
   useEffect(() => {
     if (!open) return;
@@ -361,9 +369,23 @@ export function Settings({ open, onClose }: { open: boolean; onClose: () => void
     );
   };
 
-  const section = SECTIONS.find((one) => one.id === active) ?? SECTIONS[0];
+  const packIndexActive = active.startsWith('pack:') ? Number(active.slice(5)) : -1;
+  const packLabel = packIndexActive >= 0 ? packSections[packIndexActive] : undefined;
+  const section = packIndexActive >= 0
+    ? { id: active, label: packLabel ?? '包设置', about: '这个分区由包提供。' }
+    : (SECTIONS.find((one) => one.id === active) ?? SECTIONS[0]);
 
   const body = (): ReactNode => {
+    // 包里注册的分区：一个分区一个容器，只挂它自己那一条。
+    const packIndex = active.startsWith('pack:') ? Number(active.slice(5)) : -1;
+    if (packIndex >= 0) {
+      return (
+        <div style={S.packSection}>
+          <Slot name="settings.section" only={packIndex} />
+        </div>
+      );
+    }
+
     if (section.id === 'packs') {
       return (
         <div>
@@ -460,8 +482,8 @@ export function Settings({ open, onClose }: { open: boolean; onClose: () => void
                 <button
                   key={one.id}
                   type="button"
-                  style={one.id === section.id ? { ...S.navCell, ...S.navCellOn } : S.navCell}
-                  aria-current={one.id === section.id ? 'true' : undefined}
+                  style={one.id === section.id && packIndexActive < 0 ? { ...S.navCell, ...S.navCellOn } : S.navCell}
+                  aria-current={one.id === section.id && packIndexActive < 0 ? 'true' : undefined}
                   onClick={() => setActive(one.id)}
                 >
                   <span style={S.navLabel}>{one.label}</span>
@@ -470,6 +492,18 @@ export function Settings({ open, onClose }: { open: boolean; onClose: () => void
                 </button>
               );
             })}
+            {packSections.map((label, index) => (
+              <button
+                key={'pack:' + label}
+                type="button"
+                style={active === 'pack:' + index ? { ...S.navCell, ...S.navCellOn } : S.navCell}
+                aria-current={active === 'pack:' + index ? 'true' : undefined}
+                onClick={() => setActive('pack:' + index)}
+              >
+                <span style={S.navLabel}>{label}</span>
+                <span style={S.navMeta}>包</span>
+              </button>
+            ))}
           </div>
         </nav>
 
@@ -609,6 +643,7 @@ const S: Record<string, CSSProperties> = {
   packVer: { flex: 'none', fontSize: 11.5, color: 'var(--muted, #6b7280)', fontVariantNumeric: 'tabular-nums' },
   empty: { padding: '12px 2px', fontSize: 12.5, color: 'var(--muted, #6b7280)' },
   mono: { fontSize: 12, color: 'var(--muted, #6b7280)', wordBreak: 'break-all', textAlign: 'right' },
+  packSection: { paddingTop: 4 },
   footer: {
     flex: 'none', display: 'flex', alignItems: 'center', gap: 8,
     padding: '12px 18px', borderTop: '1px solid var(--border, #e3e6ea)',

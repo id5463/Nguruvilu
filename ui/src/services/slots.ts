@@ -28,6 +28,17 @@ interface Entry {
   mount: Mount
   /** 是谁挂的。卸载时按它整批撤（一个包 / `kernel`）。 */
   owner: string
+  /**
+   * 显示名。只有"壳要拿它当标题用"的插槽需要（比如设置页给包加的分区）：
+   * 那种地方壳得先知道叫什么，才能把它做成导航项。
+   */
+  label?: string
+}
+
+/** 注册时可选的说明。 */
+export type RegisterOptions = {
+  /** 壳要拿它当标题时用（`settings.section`）。 */
+  label?: string
 }
 
 const registry = new Map<string, Entry[]>()
@@ -68,11 +79,19 @@ function attach(host: HTMLElement, entry: Entry, ctx?: SlotContext): void {
 }
 
 /** 把一个插槽实现挂到某个容器上。返回卸载函数。 */
-export function mountInto(name: string, host: HTMLElement, ctx?: SlotContext): () => void {
+export function mountInto(
+  name: string,
+  host: HTMLElement,
+  ctx?: SlotContext,
+  /** 只挂第几条（从 0 起）。不传就是全挂。 */
+  only?: number,
+): () => void {
   const set = hosts.get(name) ?? new Set<HTMLElement>()
   set.add(host)
   hosts.set(name, set)
-  for (const entry of registry.get(name) ?? []) attach(host, entry, ctx)
+  const all = registry.get(name) ?? []
+  const picked = typeof only === 'number' ? all.slice(only, only + 1) : all
+  for (const entry of picked) attach(host, entry, ctx)
   return () => {
     set.delete(host)
     for (const cleanup of mounted.get(host) ?? []) {
@@ -89,18 +108,25 @@ export function mountInto(name: string, host: HTMLElement, ctx?: SlotContext): (
  * 同一插槽的多个实现**按注册顺序**追加，不是覆盖 —— 覆盖语义会让"后装的包把先装
  * 的挤掉"，而谁后装取决于加载顺序，那是个没人能预测的变量。
  */
-export function register(name: string, mount: Mount, owner = 'pack'): () => void {
+export function register(
+  name: string,
+  mount: Mount,
+  owner = 'pack',
+  options: RegisterOptions = {},
+): () => void {
   if (typeof name !== 'string' || name === '') {
     throw new Error('slots.register: 插槽名必须是非空字符串')
   }
   if (typeof mount !== 'function') {
     throw new Error(`slots.register: ${name} 的挂载函数必须是函数`)
   }
-  const entry: Entry = { mount, owner }
+  const entry: Entry = { mount, owner, label: options.label }
   const list = registry.get(name) ?? []
   list.push(entry)
   registry.set(name, list)
   announce(name)
+  // 已经挂着的容器补挂上这一条。带 only 的容器按序号挑，补挂会按新序号重算，
+  // 所以这里交给调用方（Slot 用 key 重挂）而不是猜。
   for (const host of hosts.get(name) ?? []) attach(host, entry)
   return () => {
     const current = registry.get(name) ?? []
@@ -137,7 +163,18 @@ export const NAMES = [
   'panel',
   // 设置页内容区末尾。包自己的配置项挂这里，不必等壳给它开分区。
   'settings.extra',
+  // 包自己的一整个设置分区：壳按注册顺序给每个带 label 的注册生成一个导航项。
+  'settings.section',
 ] as const
+
+/** 某个插槽里每一条的显示名（没有名字的跳过）。设置页拿它造导航项。 */
+export function labelsOf(name: string): string[] {
+  const out: string[] = []
+  for (const entry of registry.get(name) ?? []) {
+    if (typeof entry.label === 'string' && entry.label !== '') out.push(entry.label)
+  }
+  return out
+}
 
 export function has(name: string): boolean {
   return (registry.get(name)?.length ?? 0) > 0
@@ -156,7 +193,7 @@ declare global {
     ngu?: {
       readonly version: string
       readonly slots: readonly string[]
-      register: (name: string, mount: Mount, owner?: string) => () => void
+      register: (name: string, mount: Mount, owner?: string, options?: RegisterOptions) => () => void
       unregister: (owner: string) => number
       has: (name: string) => boolean
     }

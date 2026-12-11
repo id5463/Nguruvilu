@@ -12,24 +12,26 @@ import type { SlotContext } from '../services/slots';
  *
  * `data-slot` 属性是给包自己的 CSS 用的定位锚，也是排错时唯一需要的线索。
  */
-export function Slot({ name, style, className, ctx }: {
+export function Slot({ name, style, className, ctx, only }: {
   name: string;
   style?: CSSProperties;
   className?: string;
   /** 消息级插槽把"这条消息"交给包；容器换了内容就重挂一次。 */
   ctx?: SlotContext;
+  /** 只放第几条（从 0 起）。设置页给包开分区时用：一个分区一个容器。 */
+  only?: number;
 }) {
   const ref = useRef<HTMLDivElement | null>(null);
 
   // 上下文里参与判断的只有消息 id：文本在流式期间每 20ms 变一次，为它重挂
   // 插件会把用户正在点的东西反复拆掉。
-  const key = ctx?.message?.id ?? '';
+  const key = `${ctx?.message?.id ?? ''}|${typeof only === 'number' ? only : 'all'}`;
 
   useEffect(() => {
     const host = ref.current;
     if (host === null) return undefined;
     // 挂载即注册容器；包里后到的注册会在 `mountInto` 里被补挂上。
-    return mountInto(name, host, ctx);
+    return mountInto(name, host, ctx, only);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [name, key]);
 

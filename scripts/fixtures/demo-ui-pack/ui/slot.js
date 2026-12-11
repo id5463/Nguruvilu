@@ -38,3 +38,21 @@ window.ngu.register('settings.extra', (host) => {
   box.style.cssText = 'margin-top:12px;padding:10px;border-radius:10px;font-size:12px;background:var(--panel);color:var(--muted)'
   host.appendChild(box)
 }, 'pack:demo-ui')
+
+// 包自己的一整个设置分区：壳按注册顺序给每个带 label 的注册生成导航项。
+window.ngu.register('settings.section', (host) => {
+  const title = document.createElement('div')
+  title.textContent = 'Demo 设置'
+  title.style.cssText = 'font-size:13px;font-weight:600;margin-bottom:8px'
+  const note = document.createElement('div')
+  note.textContent = '这一整栏由 demo-ui 包提供：壳没给它开分区，它自己注册的。'
+  note.style.cssText = 'font-size:12px;color:var(--muted);line-height:1.6'
+  const field = document.createElement('label')
+  field.style.cssText = 'display:flex;align-items:center;gap:8px;margin-top:12px;font-size:13px'
+  const box = document.createElement('input')
+  box.type = 'checkbox'
+  box.checked = true
+  field.appendChild(box)
+  field.appendChild(document.createTextNode('包自己管的开关（存在包自己那边）'))
+  host.append(title, note, field)
+}, 'pack:demo-ui', { label: 'Demo 设置' })
