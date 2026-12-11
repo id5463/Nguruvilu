@@ -10,6 +10,8 @@ export type LayoutProps = {
   /** 受控：不传时抽屉开合由 Layout 自己管 */
   drawer?: Drawer | null;
   onDrawerChange?: (drawer: Drawer | null) => void;
+  /** 盖在整个界面之上的东西（设置页这类模态框）。不受网格布局影响。 */
+  overlay?: ReactNode;
 };
 
 const CSS = `
@@ -82,7 +84,7 @@ const CSS = `
 }
 `;
 
-export function Layout({ sidebar, main, details, title, drawer, onDrawerChange }: LayoutProps) {
+export function Layout({ sidebar, main, details, title, drawer, onDrawerChange, overlay }: LayoutProps) {
   const [ownDrawer, setOwnDrawer] = useState<Drawer | null>(null);
   const openDrawer = drawer === undefined ? ownDrawer : drawer;
   const hasDetails = details != null;
@@ -147,6 +149,7 @@ export function Layout({ sidebar, main, details, title, drawer, onDrawerChange }
           {details}
         </aside>
       )}
+      {overlay}
       <button
         type="button"
         className="nv-scrim"

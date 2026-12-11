@@ -108,6 +108,8 @@ pub struct Bus {
     /// The last "which packs ship UI" list the kernel published, as JSON.
     /// Same shape as the session list, same reason: the HTTP thread may not call Lua.
     packs: Mutex<Vec<u8>>,
+    /// 内核推上来的"生效中的设置"。界面读它，写走另一条队列。
+    settings: Mutex<Vec<u8>>,
 }
 
 /// 缓冲区上限。够一次长回合的追赶，又不至于把内存留给没人读的历史。
@@ -185,6 +187,17 @@ impl Bus {
         }
     }
 
+    /// 设置由内核推上来：`/api/settings` 由 HTTP 线程回答，而它读不到 Lua。
+    pub fn publish_settings(&self, json: Vec<u8>) {
+        let mut slot = self.settings.lock().unwrap_or_else(|p| p.into_inner());
+        *slot = json;
+    }
+
+    pub fn settings(&self) -> Vec<u8> {
+        let slot = self.settings.lock().unwrap_or_else(|p| p.into_inner());
+        if slot.is_empty() { b"{}".to_vec() } else { slot.clone() }
+    }
+
     pub fn publish_packs(&self, json: Vec<u8>) {
         *self.packs.lock().unwrap_or_else(|p| p.into_inner()) = json;
     }
@@ -206,6 +219,9 @@ impl Bus {
 pub struct Server {
     pub bus: Arc<Bus>,
     pub prompts: Arc<Queue>,
+    /// 界面提交的设置改动。写盘只能由内核做（它有 settings 模块），
+    /// 所以 HTTP 线程只管排队，内核每轮取一次。
+    pub settings: Arc<Queue>,
     listener: TcpListener,
 }
 
@@ -215,6 +231,7 @@ impl Server {
         Ok(Self {
             bus: Arc::new(Bus::default()),
             prompts: Arc::new(Queue::default()),
+            settings: Arc::new(Queue::default()),
             listener,
         })
     }
@@ -231,16 +248,18 @@ impl Server {
         let port = self.port()?;
         let bus = Arc::clone(&self.bus);
         let prompts = Arc::clone(&self.prompts);
+        let settings = Arc::clone(&self.settings);
         std::thread::spawn(move || {
             for stream in self.listener.incoming() {
                 let Ok(stream) = stream else { continue };
                 let bus = Arc::clone(&bus);
                 let prompts = Arc::clone(&prompts);
+                let settings = Arc::clone(&settings);
                 let dist = dist.clone();
                 // One thread per connection is what lets `/api/poll` answer
                 // while a prompt is queued.
                 std::thread::spawn(move || {
-                    let _ = answer(stream, &bus, &prompts, dist.as_deref());
+                    let _ = answer(stream, &bus, &prompts, &settings, dist.as_deref());
                 });
             }
         });
@@ -248,7 +267,13 @@ impl Server {
     }
 }
 
-fn answer(stream: TcpStream, bus: &Bus, prompts: &Queue, dist: Option<&str>) -> Result<()> {
+fn answer(
+    stream: TcpStream,
+    bus: &Bus,
+    prompts: &Queue,
+    writes: &Queue,
+    dist: Option<&str>,
+) -> Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
 
     let mut request_line = String::new();
@@ -342,6 +367,30 @@ fn answer(stream: TcpStream, bus: &Bus, prompts: &Queue, dist: Option<&str>) -> 
         });
         return write_response(stream, 200, "application/json; charset=utf-8",
             body.to_string().into_bytes());
+    }
+
+    // 生效中的设置：内核推上来的快照。GET 直接给，POST 排进队列让内核去写。
+    //
+    // 为什么 POST 不直接写文件：写设置要经过 settings 模块（它会合并文件层、
+    // 包层、命令行层，还要拒绝覆盖一份解析不了的文件），而那是 Lua 的活。
+    // HTTP 线程碰不到 Lua，所以只排队 —— 内核每轮取一次，取了就落盘。
+    if path.split('?' ).next() == Some("/api/settings") {
+        if method == "POST" {
+            let text: String = String::from_utf8_lossy(&body).to_string();
+            // 只收看得懂的：一份不是 JSON 的请求体排进去，内核每轮都要报一次错。
+            match serde_json::from_str::<serde_json::Value>(&text) {
+                Ok(value) if value.is_object() => {
+                    writes.push(text);
+                    return write_response(stream, 200, "application/json; charset=utf-8",
+                        br#"{"ok":true,"queued":true}"#.to_vec());
+                }
+                _ => {
+                    return write_response(stream, 400, "application/json; charset=utf-8",
+                        "{\"error\":\"设置必须是一个 JSON 对象\"}".as_bytes().to_vec());
+                }
+            }
+        }
+        return write_response(stream, 200, "application/json; charset=utf-8", bus.settings());
     }
 
     // 哪些包带界面。和 /api/sessions 同一个理由：内核已经发布过，这里只是读一份

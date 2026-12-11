@@ -12,6 +12,7 @@ import { initial, reduce as applyEvent } from '../services/events';
 import { visible } from '../services/branches';
 import { Slot } from '../components/Slot';
 import { loadPackUi } from '../services/packui';
+import { Settings } from '../components/Settings';
 import { apply as applyTheme } from './theme';
 
 /** 内核事件之外，界面自己要做的事：放一条用户消息、换会话、截断重写。 */
@@ -23,7 +24,7 @@ type Action =
 
 const COLUMN: CSSProperties = { width: '100%', maxWidth: 820, boxSizing: 'border-box', margin: '0 auto' };
 
-const S: Record<'banner' | 'error' | 'composer' | 'build', CSSProperties> = {
+const S: Record<'banner' | 'error' | 'composer' | 'build' | 'tools' | 'gear', CSSProperties> = {
   banner: {
     flex: 'none', padding: '6px 16px', fontSize: 12.5, textAlign: 'center', color: 'var(--muted,#6b7280)',
     borderBottom: '1px solid var(--border,#e3e6ea)', background: 'var(--code-bg,#f5f6f8)',
@@ -34,6 +35,11 @@ const S: Record<'banner' | 'error' | 'composer' | 'build', CSSProperties> = {
   },
   composer: { ...COLUMN, flex: 'none', padding: '0 16px 16px' },
   // 侧栏最底下那一行小字：这一份是谁、什么时候编的、home 在哪。
+  tools: { flex: 'none', padding: '10px 12px 4px', display: 'flex', gap: 6 },
+  gear: {
+    padding: '4px 10px', fontSize: 12, borderRadius: 8, cursor: 'pointer',
+    border: '1px solid var(--border,#e3e6ea)', background: 'transparent', color: 'var(--muted,#6b7280)',
+  },
   build: {
     flex: 'none', marginTop: 'auto', padding: '8px 12px', fontSize: 10.5, lineHeight: 1.5,
     color: 'var(--muted,#6b7280)', borderTop: '1px solid var(--border,#e3e6ea)',
@@ -120,6 +126,8 @@ export function App() {
   const active = useRef('');
   // 只有我们自己发过消息时才认领 session.start：子代理也在同一路事件流上跑
   const waiting = useRef(false);
+  // 设置页：一个开关就够，不需要路由。
+  const [settingsOpen, setSettingsOpen] = useState(false);
   // 事件回调建在 `open` 之前（它要 stare 一份稳定的），所以通过 ref 拿到最新的那个。
   const openRef = useRef<(id: string) => void>(() => undefined);
 
@@ -217,6 +225,9 @@ export function App() {
       title={title}
       sidebar={
         <>
+          <div style={S.tools}>
+            <button type="button" style={S.gear} title="设置" onClick={() => setSettingsOpen(true)}>⚙ 设置</button>
+          </div>
           <Slot name="sidebar.header" />
           <Sidebar
             sessions={list}
@@ -229,6 +240,7 @@ export function App() {
         </>
       }
       details={<Slot name="panel" style={{ height: '100%' }} />}
+      overlay={<Settings open={settingsOpen} onClose={() => setSettingsOpen(false)} />}
       main={
         <>
           <Slot name="main.above" />

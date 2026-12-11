@@ -75,6 +75,15 @@ pub fn run(kernel_dir: &Path, home: &Path, args: &[String]) -> Result<()> {
 static ACTIVE_BUS: std::sync::OnceLock<std::sync::Mutex<Option<std::sync::Arc<crate::http::Bus>>>> =
     std::sync::OnceLock::new();
 
+/// 待写入的设置队列。和 `active_bus` 一样的用法：`host.serve` 起来时挂上。
+static ACTIVE_SETTINGS: std::sync::OnceLock<
+    std::sync::Mutex<Option<std::sync::Arc<crate::http::Queue>>>,
+> = std::sync::OnceLock::new();
+
+fn active_settings() -> &'static std::sync::Mutex<Option<std::sync::Arc<crate::http::Queue>>> {
+    ACTIVE_SETTINGS.get_or_init(|| std::sync::Mutex::new(None))
+}
+
 fn active_bus() -> &'static std::sync::Mutex<Option<std::sync::Arc<crate::http::Bus>>> {
     ACTIVE_BUS.get_or_init(|| std::sync::Mutex::new(None))
 }
@@ -273,6 +282,8 @@ fn install_serve(lua: &Lua, host: &mlua::Table) -> anyhow::Result<()> {
                 .map_err(|e| mlua::Error::RuntimeError(format!("{e:#}")))?;
 
             let bus = std::sync::Arc::clone(&server.bus);
+            *active_settings().lock().unwrap_or_else(|p| p.into_inner()) =
+                Some(std::sync::Arc::clone(&server.settings));
             *active_bus().lock().unwrap_or_else(|p| p.into_inner()) = Some(bus);
 
             let queue = std::sync::Arc::clone(&server.prompts);
@@ -316,6 +327,26 @@ fn install_serve(lua: &Lua, host: &mlua::Table) -> anyhow::Result<()> {
                 Ok(())
             },
         )?,
+    )?;
+
+    // 设置：推给 HTTP 线程（给界面读），以及从队列里取界面提交的改动（交给内核写盘）。
+    host.set(
+        "publish_settings",
+        lua.create_function(|_, json: String| {
+            if let Some(bus) = active_bus().lock().unwrap_or_else(|p| p.into_inner()).clone() {
+                bus.publish_settings(json.into_bytes());
+            }
+            Ok(())
+        })?,
+    )?;
+    host.set(
+        "next_settings",
+        lua.create_function(|_, wait_ms: Option<u64>| {
+            let queue = active_settings().lock().unwrap_or_else(|p| p.into_inner()).clone();
+            let Some(queue) = queue else { return Ok(None) };
+            let wait = std::time::Duration::from_millis(wait_ms.unwrap_or(0));
+            Ok(queue.take(wait))
+        })?,
     )?;
 
     // The session list is published, not queried: `/api/sessions` is answered by

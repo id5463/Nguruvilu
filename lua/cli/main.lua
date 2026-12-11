@@ -184,6 +184,7 @@ function M.window(flags)
   -- 启动时先发一次：第一个打开页面的人不该看到空列表。
   M.publish()
   M.publish_packs()
+  M.publish_settings()
 
   -- 窗口在自己的线程里起，主线程立刻回来推对话循环。
   --
@@ -194,6 +195,7 @@ function M.window(flags)
   host.window(("http://127.0.0.1:%d/"):format(port), "Nguruvilu v2")
 
   while host.window_alive and host.window_alive() do
+    M.drain_settings(0)
     local ok, err = pcall(M.handle_prompt, flags, 500)
     if not ok then
       io.stderr:write("cli.main: 这一轮出错: " .. tostring(err) .. "\n")
@@ -201,6 +203,123 @@ function M.window(flags)
   end
 
   return 0
+end
+
+--- 设置里允许在界面上改的键。
+---
+--- 白名单而不是"把整个文件发出去"：设置文件里可能有别人塞进来的键（包层的、
+--- 手写的），界面保存时会把整份 POST 回来 —— 没有白名单的话，一次保存就把
+--- 不认识的键一起抹掉了。
+-- 哪些键是数字。写错了就是写错，不做"猜你想说的是几"。
+local NUMERIC = {
+  context_window = true, max_output_tokens = true, compact_percent = true,
+  tool_timeout_secs = true,
+}
+
+local EDITABLE = {
+  "model", "base_url", "api_key", "proxy",
+  "context_window", "max_output_tokens", "compact_percent",
+  "reasoning_effort", "tool_timeout_secs",
+}
+
+--- 把生效中的设置推给 HTTP 线程（界面读它）。
+---
+--- api_key 只报"有没有"和一个掩码：界面不需要真值，而把它发到浏览器就等于
+--- 把它写进任何一个打开的开发者工具里。
+function M.publish_settings()
+  local store = package.loaded["settings"]
+  if type(store) ~= "table" or type(store.effective) ~= "function" then return end
+  -- 读的是**文件那一层**，不是合并后的值。
+  --
+  -- 合并结果里混着包层和命令行层的覆盖：实测同一个设置，页面上显示 120、文件里是
+  -- 180，用户改了保存之后发现"改了没用"——因为真正生效的是另一层。设置页要编辑的
+  -- 就是 settings.json，那就照着它显示。
+  local ok, effective = pcall(function()
+    local text = host.fs.read(store.path())
+    if type(text) ~= "string" then return {} end
+    local decoded, err = host.json_decode(text:gsub("^\239\187\191", ""))
+    if type(decoded) ~= "table" then error(err or "设置文件不是 JSON 对象") end
+    return decoded
+  end)
+  if not ok or type(effective) ~= "table" then return end
+
+  local out = {}
+  for _, key in ipairs(EDITABLE) do
+    local value = effective[key]
+    if key == "api_key" then
+      out.has_api_key = type(value) == "string" and value ~= ""
+      out.api_key_hint = type(value) == "string" and #value > 8
+        and (value:sub(1, 3) .. "…" .. value:sub(-4)) or ""
+    elseif value ~= nil then
+      out[key] = value
+    end
+  end
+  out.file = store.path and store.path() or nil
+  out.model_options = {
+    "deepseek/deepseek-v4.1-flash", "deepseek/deepseek-v4.1",
+    "anthropic/claude-sonnet-4-5", "openai/gpt-5.1",
+  }
+
+  if type(host.publish_settings) == "function" then
+    host.publish_settings(host.json_encode(out))
+  end
+end
+
+--- 把界面提交的改动写进去。返回改了几个键。
+---
+--- 只写白名单里的键；写完重新加载一次，让内存里的合并结果立刻跟上 —— 否则
+--- 界面显示"已保存"，下一轮请求用的还是旧值。
+function M.apply_settings(text)
+  local store = package.loaded["settings"]
+  if type(store) ~= "table" or type(store.write) ~= "function" then return 0, "没有 settings 模块" end
+  local ok, patch = pcall(host.json_decode, text)
+  if not ok or type(patch) ~= "table" then return 0, "设置不是 JSON 对象" end
+
+  local allowed = {}
+  for _, key in ipairs(EDITABLE) do allowed[key] = true end
+
+  local wrote, failed = 0, {}
+  for key, value in pairs(patch) do
+    if allowed[key] then
+      -- 空字符串表示"清掉这一项"，而不是"设成空字符串"：界面把 api_key 留空
+      -- 提交上来，意思是不改它；要清掉得显式给 null。
+      -- 空字符串的意思是"这一项不改"：界面把没动过的输入框按原样提交，那不是清空。
+      -- 数值键转成数字：界面提交的是 JSON，输入框里的 "75" 到这边是字符串，
+      -- 原样写进文件会让压缩那一侧读到 string 而不是 number —— 那种错只在
+      -- 真正压缩的时候才炸，而那时用户早忘了自己改过设置。
+      if NUMERIC[key] then
+        local number = tonumber(value)
+        if not number then
+          failed[#failed + 1] = ("%s: 需要数字，收到 %s"):format(key, tostring(value))
+          goto continue
+        end
+        value = number
+      elseif type(value) ~= "string" then
+        value = tostring(value)
+      end
+      if value == "" then value = nil end
+      if value == nil then goto continue end
+      do
+        local written, why = store.write(key, value)
+        if written then wrote = wrote + 1
+        else failed[#failed + 1] = ("%s: %s"):format(key, tostring(why)) end
+      end
+      ::continue::
+    end
+  end
+  pcall(store.load, host.home)
+  if #failed > 0 then return wrote, table.concat(failed, "; ") end
+  return wrote
+end
+
+--- 取一次界面提交的改动并应用（没给超时就非阻塞）。
+function M.drain_settings(wait_ms)
+  if type(host.next_settings) ~= "function" then return false end
+  local text = host.next_settings(wait_ms or 0)
+  if type(text) ~= "string" then return false end
+  M.apply_settings(text)
+  M.publish_settings()
+  return true
 end
 
 --- 把当前会话列表推给 HTTP 线程。
@@ -349,12 +468,15 @@ function M.serve(flags)
   -- 启动时先发一次：第一个打开页面的人不该看到空列表。
   M.publish()
   M.publish_packs()
+  M.publish_settings()
 
   -- 等活的时候把等待交给宿主的条件变量（`Queue::take` 里是 `wait_timeout`），
   -- 而不是自己 while 空转：宿主的实现里，等 0 毫秒就是立刻返回，于是这个循环
   -- 会以 CPU 能做到的最快速度重复问"有活吗"——实测空闲时占满一个核。
   -- 500 毫秒只是"没有活时最长睡多久"，有活立刻醒，所以它不影响响应速度。
   while true do
+    -- 每轮先把界面提交的设置写完：设置改了，这一轮就该用新值。
+    M.drain_settings(0)
     M.handle_prompt(flags, 500)
   end
 end
