@@ -29,6 +29,11 @@ interface Payload {
   file?: string
   has_api_key?: boolean
   api_key_hint?: string
+  /** 搜索密钥（Tavily 等）：同样只报有没有，真值不进浏览器。 */
+  has_search_key?: boolean
+  search_key_hint?: string
+  /** 真实用过的模型（后端从最近会话里扫出来的），不是写死的清单。 */
+  model_options?: string[]
   last_apply?: { wrote?: number; error?: string | null }
 }
 
@@ -62,7 +67,7 @@ const SECTIONS: Section[] = [
     label: '模型与接口',
     about: '用哪个模型、连哪里、凭据是什么。改完下一轮对话就生效。',
     fields: [
-      { path: 'model', label: '模型', hint: '厂商/型号', options: MODEL_CHOICES },
+      { path: 'model', label: '模型', hint: '厂商/型号', options: MODEL_CHOICES }, // 运行时会被真实清单替换
       { path: 'base_url', label: '接口地址', hint: '留空用厂商默认地址' },
       { path: 'api_key', label: 'API Key', kind: 'password', hint: '真值不进浏览器；留空表示不改' },
       { path: 'reasoning_effort', label: '推理强度', kind: 'select', options: ['', 'low', 'medium', 'high'] },
@@ -195,6 +200,8 @@ export function Settings({ open, onClose }: { open: boolean; onClose: () => void
   const [payload, setPayload] = useState<Payload | null>(null);
   const [draft, setDraft] = useState<Record<string, string>>({});
   const [apiKey, setApiKey] = useState('');
+  // 搜索密钥：和 api_key 同一套规矩 —— 真值不进浏览器，留空表示不改。
+  const [searchKey, setSearchKey] = useState('');
   const [theme, setTheme] = useState<Choice>(currentTheme());
   const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -218,6 +225,7 @@ export function Settings({ open, onClose }: { open: boolean; onClose: () => void
       for (const field of fields) next[field.path] = asDraft(at(body.layer, field.path));
       setDraft(next);
       setApiKey('');
+      setSearchKey('');
     } catch (e) {
       setPayload(null);
       setNote({ ok: false, text: `读不到设置：${e instanceof Error ? e.message : String(e)}` });
@@ -262,6 +270,7 @@ export function Settings({ open, onClose }: { open: boolean; onClose: () => void
       if ((draft[field.path] ?? '') !== asDraft(at(payload?.layer, field.path))) list.push(field.path);
     }
     if (apiKey.trim() !== '') list.push('api_key');
+    if (searchKey.trim() !== '') list.push('search.apiKey');
     return list;
   }, [draft, payload, fields, apiKey]);
 
@@ -289,6 +298,7 @@ export function Settings({ open, onClose }: { open: boolean; onClose: () => void
         }
       }
       if (apiKey.trim() !== '') patch.api_key = apiKey.trim();
+      if (searchKey.trim() !== '') patch['search.apiKey'] = searchKey.trim();
       if (Object.keys(patch).length === 0) { setNote({ ok: true, text: '没有改动' }); return; }
 
       const response = await fetch('/api/settings', {
@@ -334,10 +344,14 @@ export function Settings({ open, onClose }: { open: boolean; onClose: () => void
       else setDraft({ ...draft, [field.path]: next });
     };
 
-    if (field.options) {
+    // 模型这一栏的候选来自后端（最近用过的模型），写死一份清单等于逼用户自己去查字符串。
+    const choices = field.path === 'model' && (payload?.model_options?.length ?? 0) > 0
+      ? payload!.model_options!
+      : field.options;
+    if (choices) {
       return (
         <div style={S.chips}>
-          {field.options.filter(Boolean).map((one) => (
+          {choices.filter(Boolean).map((one) => (
             <button
               key={one}
               type="button"
@@ -354,17 +368,22 @@ export function Settings({ open, onClose }: { open: boolean; onClose: () => void
       );
     }
 
+    const secret = field.path === 'api_key' || field.path === 'search.apiKey';
+    const secretValue = field.path === 'api_key' ? apiKey : searchKey;
+    const secretHint = field.path === 'api_key'
+      ? (payload?.has_api_key ? `已设置（${payload.api_key_hint ?? '已配置'}），留空不改` : '还没设置')
+      : (payload?.has_search_key ? `已设置（${payload.search_key_hint ?? '已配置'}），留空不改` : '还没设置');
     return (
       <input
         style={S.input}
-        type={field.kind === 'number' ? 'number' : field.kind === 'password' ? 'password' : 'text'}
-        value={value}
-        placeholder={
-          field.kind === 'password'
-            ? (payload?.has_api_key ? `已设置（${payload.api_key_hint ?? '已配置'}），留空不改` : '还没设置')
-            : (field.hint ?? fallback)
-        }
-        onChange={(e) => set(e.target.value)}
+        type={field.kind === 'number' ? 'number' : secret ? 'password' : 'text'}
+        value={secret ? secretValue : value}
+        placeholder={secret ? secretHint : (field.hint ?? fallback)}
+        onChange={(e) => {
+          if (field.path === 'api_key') setApiKey(e.target.value);
+          else if (field.path === 'search.apiKey') setSearchKey(e.target.value);
+          else set(e.target.value);
+        }}
       />
     );
   };

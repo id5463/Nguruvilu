@@ -242,10 +242,28 @@ function M.publish_settings()
   end
 
   -- 密钥只报"有没有"和提示：真值进浏览器就等于躺在任何一个开发者工具里。
-  local key = layer.api_key
-  local has_key = type(key) == "string" and key ~= ""
-  local hint = has_key and #key > 8 and (key:sub(1, 3) .. "…" .. key:sub(-4)) or ""
-  layer.api_key = host.json_null
+  --
+  -- 这里**按路径逐个抹**而不是只抹 api_key：实测 search.apiKey（Tavily 的密钥）
+  -- 是原样发出去的 —— 页面上能直接读到一个 tvly-dev-… 的明文。凡是名字像密钥的
+  -- 都算，包括以后新增的。
+  local SECRETS = { "api_key", "search.apiKey", "search.api_key", "relay_token", "relay_url_token" }
+  local has = {}
+  for _, path in ipairs(SECRETS) do
+    local node = layer
+    local parts = {}
+    for part in path:gmatch("[^%.]+") do parts[#parts + 1] = part end
+    for i = 1, #parts - 1 do
+      node = type(node) == "table" and node[parts[i]] or nil
+    end
+    local leaf = type(node) == "table" and parts[#parts] or nil
+    local value = leaf and node[leaf] or nil
+    if type(value) == "string" and value ~= "" then
+      has[path] = #value > 8 and (value:sub(1, 3) .. "…" .. value:sub(-4)) or "已设置"
+      node[leaf] = host.json_null
+    end
+  end
+
+  local has_key = has["api_key"] ~= nil
 
   local options = {}
   if type(store.defaults) == "function" then
@@ -253,12 +271,49 @@ function M.publish_settings()
     if ok and type(defaults) == "table" then options = defaults end
   end
 
+  -- 模型候选来自"最近用过的"，不是写死的四个：写死的名单里没有用户真正在用的那家，
+  -- 等于逼他自己去查字符串。从最近 20 个会话里扫 model 字段，几百毫秒。
+  local seen, options = {}, {}
+  local function note(model)
+    if type(model) == "string" and model ~= "" and not seen[model] then
+      seen[model] = true
+      options[#options + 1] = model
+    end
+  end
+  note(type(layer.model) == "string" and layer.model or "")
+  -- host.fs.list 回的是条目表（{name=..., dir=...}），不是名字数组。
+  local entries = host.fs.list(host.home .. "/sessions") or {}
+  local names = {}
+  for _, entry in ipairs(entries) do
+    local name = type(entry) == "string" and entry or (type(entry) == "table" and entry.name) or nil
+    if type(name) == "string" then names[#names + 1] = name end
+  end
+  table.sort(names)
+  local looked = 0
+  for i = #names, 1, -1 do
+    if looked >= 20 then break end
+    local name = names[i]
+    if type(name) == "string" and name:match("%.jsonl$") then
+      looked = looked + 1
+      local body = host.fs.read(host.home .. "/sessions/" .. name)
+      if type(body) == "string" then
+        for model in body:gmatch('"model"%s*:%s*"([^"]+)"') do
+          note(model)
+          if #options >= 12 then break end
+        end
+      end
+    end
+  end
+
   local out = {
     layer = layer,
+    model_options = options,
     defaults = options,
     file = store.path(),
     has_api_key = has_key,
-    api_key_hint = hint,
+    api_key_hint = has["api_key"] or "",
+    has_search_key = has["search.apiKey"] ~= nil or has["search.api_key"] ~= nil,
+    search_key_hint = has["search.apiKey"] or has["search.api_key"] or "",
     last_apply = M.last_apply,
   }
   if type(host.publish_settings) == "function" then
