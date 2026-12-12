@@ -37,7 +37,7 @@ interface Payload {
   last_apply?: { wrote?: number; error?: string | null }
 }
 
-type Kind = 'text' | 'password' | 'number' | 'select';
+type Kind = 'text' | 'password' | 'number' | 'select' | 'bool';
 
 interface Field {
   path: string
@@ -54,24 +54,17 @@ interface Section {
   fields?: Field[]
 }
 
-const MODEL_CHOICES = [
-  'deepseek/deepseek-v4.1-flash',
-  'deepseek/deepseek-v4.1',
-  'anthropic/claude-sonnet-4-5',
-  'openai/gpt-5.1',
-];
-
 const SECTIONS: Section[] = [
   {
     id: 'models',
     label: '模型与接口',
     about: '用哪个模型、连哪里、凭据是什么。改完下一轮对话就生效。',
     fields: [
-      { path: 'model', label: '模型', hint: '厂商/型号', options: MODEL_CHOICES }, // 运行时会被真实清单替换
+      { path: 'model', label: '模型', hint: '厂商/型号，随便写；下面是从你最近会话里找到的候选' },
       { path: 'base_url', label: '接口地址', hint: '留空用厂商默认地址' },
       { path: 'api_key', label: 'API Key', kind: 'password', hint: '真值不进浏览器；留空表示不改' },
-      { path: 'reasoning_effort', label: '推理强度', kind: 'select', options: ['', 'low', 'medium', 'high'] },
-      { path: 'delivery', label: '流式方式', kind: 'select', options: ['', 'buffered', 'stream'] },
+      { path: 'reasoning_effort', label: '推理强度', hint: '留空 = 不指定；常见 low / medium / high，也可以写别的' , options: ['low', 'medium', 'high'] },
+      { path: 'delivery', label: '流式方式', hint: '留空 = 默认；常见 buffered / stream', options: ['buffered', 'stream'] },
     ],
   },
   {
@@ -111,7 +104,7 @@ const SECTIONS: Section[] = [
     fields: [
       { path: 'max_steps', label: '单回合最多几步', kind: 'number' },
       { path: 'tool_timeout_secs', label: '工具超时', kind: 'number', hint: '秒' },
-      { path: 'tool_output.enabled', label: '剪枝过大的工具输出', kind: 'select', options: ['true', 'false'] },
+      { path: 'tool_output.enabled', label: '剪枝过大的工具输出', kind: 'bool' },
       { path: 'tool_output.head_chars', label: '保留头部字符', kind: 'number' },
       { path: 'tool_output.tail_chars', label: '保留尾部字符', kind: 'number' },
       { path: 'tool_output.keep_recent', label: '最近几条不剪', kind: 'number' },
@@ -344,21 +337,22 @@ export function Settings({ open, onClose }: { open: boolean; onClose: () => void
       else setDraft({ ...draft, [field.path]: next });
     };
 
-    // 模型这一栏的候选来自后端（最近用过的模型），写死一份清单等于逼用户自己去查字符串。
-    const choices = field.path === 'model' && (payload?.model_options?.length ?? 0) > 0
-      ? payload!.model_options!
-      : field.options;
-    if (choices) {
+    // 布尔只有两种取值，用两个按钮最清楚；其余**一律自由输入**。
+    //
+    // 之前把模型、推理强度、流式方式做成固定的几个按钮 —— 等于把配置文件能写的
+    // 东西在界面上限死了：换个模型就得等壳改代码。现在它们是普通输入框，
+    // 已知取值只作为建议（datalist），打什么都行。
+    if (field.kind === 'bool') {
       return (
         <div style={S.chips}>
-          {choices.filter(Boolean).map((one) => (
+          {['true', 'false'].map((one) => (
             <button
               key={one}
               type="button"
               style={value === one ? { ...S.chip, ...S.chipOn } : S.chip}
               onClick={() => set(one)}
             >
-              {one === 'true' ? '开' : one === 'false' ? '关' : one}
+              {one === 'true' ? '开' : '关'}
             </button>
           ))}
           <button type="button" style={value === '' ? { ...S.chip, ...S.chipOn } : S.chip} onClick={() => set('')}>
@@ -368,13 +362,27 @@ export function Settings({ open, onClose }: { open: boolean; onClose: () => void
       );
     }
 
+    // 建议值：模型来自真实会话，其余来自代码里认识的取值。都只是建议，不是限制。
+    const listId = 'ngu-list-' + field.path.replace(/\./g, '-');
+    const suggestions = field.path === 'model'
+      ? (payload?.model_options ?? [])
+      : (field.options ?? []);
     const secret = field.path === 'api_key' || field.path === 'search.apiKey';
     const secretValue = field.path === 'api_key' ? apiKey : searchKey;
     const secretHint = field.path === 'api_key'
       ? (payload?.has_api_key ? `已设置（${payload.api_key_hint ?? '已配置'}），留空不改` : '还没设置')
       : (payload?.has_search_key ? `已设置（${payload.search_key_hint ?? '已配置'}），留空不改` : '还没设置');
     return (
+      <>
+      {suggestions.length > 0 && (
+        <datalist id={listId}>
+          {suggestions.filter(Boolean).map((one) => (
+            <option key={one} value={one} />
+          ))}
+        </datalist>
+      )}
       <input
+        list={suggestions.length > 0 ? listId : undefined}
         style={S.input}
         type={field.kind === 'number' ? 'number' : secret ? 'password' : 'text'}
         value={secret ? secretValue : value}
@@ -385,6 +393,7 @@ export function Settings({ open, onClose }: { open: boolean; onClose: () => void
           else set(e.target.value);
         }}
       />
+      </>
     );
   };
 
@@ -574,18 +583,36 @@ export function Settings({ open, onClose }: { open: boolean; onClose: () => void
 //   * 分区导航从竖排变横排可滑，否则它要吃掉半屏；
 //   * 字段行从"左标签 / 右控件"两列变一列，否则控件只剩几十像素。
 const MOBILE_CSS = `
+/* 面板高度：先给老浏览器一个 vh 版本，认得 dvh 的再用动态视口高度。
+   两条都保留 —— 只有一条的话，不支持 dvh 的浏览器会用"地址栏收起后"的
+   vh，把面板底部顶出屏幕，而遮罩层又滑不动。 */
+.ngu-set-panel { height: min(720px, calc(100vh - 32px)); max-height: calc(100vh - 32px); }
+@supports (height: 100dvh) {
+  .ngu-set-panel { height: min(720px, calc(100dvh - 32px)); max-height: calc(100dvh - 32px); }
+}
+/* 面板内部的三段：导航（可滚）、内容区（flex:1 且能收缩）、底部固定 */
+.ngu-set-panel > div { min-height: 0; }
+
 @media (max-width: 640px) {
   .ngu-set-panel {
     flex-direction: column !important;
     width: calc(100vw - 16px) !important;
-    height: min(92vh, 100vh - 16px) !important;
-    max-height: calc(100vh - 16px) !important;
+    /* min() 里混单位必须用 calc 包一下，否则整条声明被浏览器丢掉，
+       面板就退回桌面的固定高度，小屏上正好把底部切掉。 */
+    height: calc(100vh - 24px) !important;
+    height: calc(100dvh - 24px) !important;
+    max-height: calc(100dvh - 24px) !important;
     border-radius: 16px !important;
   }
+  /* 手机上内容列和滚动区必须能收缩，否则又会"滑不动" */
+  .ngu-set-panel > div { min-height: 0 !important; }
   .ngu-set-nav {
     width: 100% !important;
+    max-height: 52px !important;
     flex-direction: row !important;
+    flex-wrap: nowrap !important;
     overflow-x: auto !important;
+    overflow-y: hidden !important;
     gap: 6px !important;
     padding: 10px 10px 8px !important;
     border-right: 0 !important;
@@ -610,14 +637,21 @@ const MOBILE_CSS = `
 `;
 
 const S: Record<string, CSSProperties> = {
-  overlay: { position: 'fixed', inset: 0, zIndex: 40, display: 'flex', alignItems: 'center', justifyContent: 'center' },
+  overlay: {
+    position: 'fixed', inset: 0, zIndex: 40,
+    display: 'flex', alignItems: 'center', justifyContent: 'center',
+    // 兜底：面板比视口还高时，整层可以滚 —— 否则底部（保存键）永远够不到。
+    overflowY: 'auto', padding: 12, boxSizing: 'border-box',
+  },
   mask: { position: 'absolute', inset: 0, background: 'rgba(0,0,0,.32)' },
   panel: {
     position: 'relative',
     display: 'flex',
     width: 'var(--shell-panel-w, 820px)',
-    height: 'min(720px, calc(100vh - 64px))',
-    maxWidth: 'calc(100vw - 48px)',
+    // 高度交给 .ngu-set-panel（样式表里 vh → dvh 两级兜底）。
+    // 手机上的 100vh 是"地址栏收起后"的高度，比可见区高；写死在行内会把
+    // 面板底部连保存键一起顶出屏幕，而遮罩层又滑不动 —— 就是"设置不能滑动"。
+    maxWidth: 'calc(100vw - 24px)',
     borderRadius: 'var(--radius-lg, 20px)',
     overflow: 'hidden',
     background: 'var(--bg, #fff)',
@@ -627,6 +661,8 @@ const S: Record<string, CSSProperties> = {
   },
   nav: {
     flex: 'none',
+    minHeight: 0,
+    overflowY: 'auto',
     width: 'var(--shell-nav-w, 196px)',
     display: 'flex',
     flexDirection: 'column',
@@ -660,7 +696,9 @@ const S: Record<string, CSSProperties> = {
     flex: 'none', minWidth: 18, textAlign: 'center', fontSize: 10.5, padding: '1px 5px',
     borderRadius: 999, background: 'var(--accent, #2f6feb)', color: 'var(--bg, #fff)',
   },
-  content: { flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column' },
+  // minHeight: 0 是关键：flex 子项默认 min-height:auto，内容一多就不肯收缩，
+  // 面板 overflow:hidden 会把下半截（含保存键）直接切掉 —— 表现为"滑不动"。
+  content: { flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column' },
   header: { flex: 'none', display: 'flex', alignItems: 'flex-start', gap: 12, padding: '18px 18px 12px' },
   headText: { flex: 1, minWidth: 0 },
   headTitle: { fontSize: 15, fontWeight: 600 },
@@ -669,7 +707,11 @@ const S: Record<string, CSSProperties> = {
     flex: 'none', width: 28, height: 28, border: 0, borderRadius: 8, cursor: 'pointer',
     background: 'transparent', color: 'var(--muted, #6b7280)', fontSize: 13,
   },
-  options: { flex: 1, minHeight: 0, overflow: 'auto', padding: '0 18px 18px' },
+  options: {
+    flex: 1, minHeight: 0, overflowY: 'auto', overflowX: 'hidden',
+    overscrollBehavior: 'contain', WebkitOverflowScrolling: 'touch',
+    padding: '0 18px 18px',
+  },
   row: {
     display: 'grid',
     gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 260px)',
