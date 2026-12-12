@@ -116,9 +116,11 @@ const SECTIONS: Section[] = [
     label: '子代理',
     about: 'delegate 派出去的那个进程跑多久、能嵌几层。',
     fields: [
-      { path: 'subagent_max_steps', label: '最多几步', kind: 'number' },
-      { path: 'subagent_wall_secs', label: '最长运行', kind: 'number', hint: '秒' },
-      { path: 'subagent_max_depth', label: '最大嵌套深度', kind: 'number' },
+      // 只留真的接上了代码的那一个。
+      //
+      // 这里原来还有"最多几步 / 最长运行 / 最大嵌套深度"—— 那三个值**没有任何代码读**
+      // （delegate 是异步派一个独立进程、根本不等它），摆在这里就是假开关。
+      // 宁可少一个开关，也不要一个改了没反应的。
       { path: 'delegate_cli', label: '用的内核程序', hint: '留空用当前这份' },
     ],
   },
@@ -128,8 +130,7 @@ const SECTIONS: Section[] = [
     about: 'MCP、插件、下载、搜索。',
     fields: [
       { path: 'mcp_timeout_secs', label: 'MCP 超时', kind: 'number', hint: '秒' },
-      { path: 'plugin_timeout_secs', label: '插件超时', kind: 'number', hint: '秒' },
-      { path: 'job_wait_secs', label: '后台作业等待', kind: 'number', hint: '秒' },
+
       { path: 'download_timeout_secs', label: '下载超时', kind: 'number', hint: '秒' },
       { path: 'pack_copy_timeout_secs', label: '装包拷贝超时', kind: 'number', hint: '秒' },
       { path: 'search.provider', label: '搜索提供方' },

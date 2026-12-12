@@ -115,11 +115,20 @@ function M.delegate(args)
     return "内核里没有 agent.spawn，派不了子任务"
   end
 
+  -- 用哪份内核起子代理：设置里的 delegate_cli 优先（它就是"换内核"的入口）。
+  local store = package.loaded["settings"]
+  local cli = nil
+  if type(store) == "table" and type(store.read) == "function" then
+    local ok, value = pcall(store.read, "delegate_cli")
+    if ok and type(value) == "string" and value ~= "" then cli = value end
+  end
+
   local spec, err = spawn.spawn {
     prompt = task,
     cwd = trim(args.cwd) ~= "" and trim(args.cwd) or nil,
     packs = args.packs,
     bare = false,
+    exe = cli,
   }
   if not spec then return ("算不出启动命令：%s"):format(tostring(err)) end
 

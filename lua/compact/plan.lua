@@ -162,7 +162,7 @@ function M.plan(messages, opts)
   end
 
   local summarize = first - 1
-  if summarize < MIN_SUMMARIZE then
+  if summarize < (tonumber(setting("compact_min_summarize", MIN_SUMMARIZE)) or MIN_SUMMARIZE) then
     return nil, ("要压的只有 %d 条，不值得压"):format(summarize)
   end
 

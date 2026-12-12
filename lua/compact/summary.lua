@@ -170,7 +170,7 @@ local function facts_of(messages)
     value = (tostring(value):gsub("^%s+", ""):gsub("%s+$", ""))
     if value == "" or #value > 200 or seen[value] then return end
     seen[value] = true
-    if #list < MAX_FACTS then list[#list + 1] = value end
+    if #list < (tonumber(setting("compact_max_facts", MAX_FACTS)) or MAX_FACTS) then list[#list + 1] = value end
   end
   for _, msg in ipairs(messages) do
     if type(msg) == "table" then

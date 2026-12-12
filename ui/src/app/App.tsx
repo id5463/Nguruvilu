@@ -248,7 +248,32 @@ export function App() {
   // 每次渲染把它指到最新的 `open`：事件流那边只认这个引用。
   openRef.current = open;
 
-  const cut = useCallback((id: string) => dispatch({ t: 'cut', id }), []);
+  // 从这里重写 = 删掉这条及其之后 + **把用户那句话重新发一遍**。
+  //
+  // 之前只做了前半截：界面把消息截短了，但没有向后端重新发请求 —— 于是"重写"
+  // 看起来只是把对话删了一截，模型根本没重新答。用户点的是"重写"，不是"删除"。
+  const cut = useCallback((id: string) => {
+    const list = state.messages;
+    const at = list.findIndex((one) => one.id === id);
+    if (at < 0) return;
+    // 落在助手消息上时，要连同它上面那条用户消息一起重发：用户想改的是自己的提问。
+    let anchor = at;
+    while (anchor > 0 && list[anchor].role !== 'user') anchor -= 1;
+    const text = list[anchor].role === 'user' ? list[anchor].text : '';
+    // 先切到那条用户消息之前（用户消息本身也去掉，因为马上要重新发）
+    dispatch({ t: 'cut', id: list[anchor].id });
+    if (text.trim() !== '') {
+      waiting.current = true;
+      dispatch({ t: 'say', id: uid(), text });
+      prompt(text, active.current || undefined)
+        .then((ack) => {
+          if (!ack.session) return;
+          active.current = ack.session;
+          dispatch({ t: 'session', session: ack.session });
+        })
+        .catch(fail);
+    }
+  }, [state.messages, fail]);
 
   // 要更早的：每次都按"已加载 + 40"整段重取，而不是拼接 —— 拼接要先对齐
   // 两条数据的边界，而边界在压缩之后本来就不直观。

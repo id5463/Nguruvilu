@@ -6,6 +6,16 @@
 
 local M = {}
 
+-- 读一个设置；没有 settings 模块就用调用方给的默认值。
+local function setting(key, fallback)
+  local store = package.loaded["settings"]
+  if type(store) == "table" and type(store.read) == "function" then
+    local ok, value = pcall(store.read, key)
+    if ok and value ~= nil then return value end
+  end
+  return fallback
+end
+
 local DEFAULT_TIMEOUT = 60
 
 -- tail -f 的轮询间隔：一条请求多出来的延迟就是这个量级，再小只是白烧 CPU。
@@ -195,7 +205,10 @@ function M.request(opts)
   if type(opts.method) ~= "string" or opts.method == "" then
     error("mcp.request: 需要 method", 2)
   end
-  local timeout = opts.timeout or server.timeout or DEFAULT_TIMEOUT
+  -- 设置里的 mcp_timeout_secs 优先于常量：MCP 服务器慢起来是几分钟级的，
+  -- 60 秒的写死值让"偶发慢"变成"每次都要怀疑配置"。
+  local fallback = tonumber(setting("mcp_timeout_secs", DEFAULT_TIMEOUT)) or DEFAULT_TIMEOUT
+  local timeout = opts.timeout or server.timeout or fallback
 
   server.seq = server.seq + 1
   local id = server.seq

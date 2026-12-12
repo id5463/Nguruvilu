@@ -1,6 +1,7 @@
 import { memo, useState, type CSSProperties } from 'react';
 import type { ChatMessage as Msg, Usage } from '../types';
 import Button from './Button';
+import { copyText } from '../services/clipboard';
 import Markdown from './Markdown';
 import ToolRow from './ToolRow';
 
@@ -63,9 +64,20 @@ export const ChatMessage = memo(function ChatMessage({ message, onBranch }: Chat
   const thinking = typeof message.thinking === 'string' ? message.thinking : '';
   const tools = message.tools ?? [];
 
+  const [copied, setCopied] = useState('');
+  const copy = () => {
+    void copyText(message.text ?? '').then((ok) => {
+      setCopied(ok ? '已复制' : '复制失败');
+      window.setTimeout(() => setCopied(''), 1500);
+    });
+  };
+
   const branch = (
     <div className="ngu-msg-actions" style={S.actions}>
-      <Button kind="ghost" onClick={() => onBranch(message.id)} title="从这里重写">
+      <Button kind="ghost" onClick={copy} title="复制这条消息的正文">
+        {copied || '复制'}
+      </Button>
+      <Button kind="ghost" onClick={() => onBranch(message.id)} title="删掉这条及其之后，并把用户那句话重新发一遍">
         从这里重写
       </Button>
     </div>

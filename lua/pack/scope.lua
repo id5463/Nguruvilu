@@ -129,6 +129,62 @@ function M.disabled_dir(scope, session)
   return nil, "pack.scope: 要在会话层操作，而当前没有会话"
 end
 
+--- 停用名单（home 下的 packs-disabled.json）。
+---
+--- 为什么要一份总名单：停用标记原本写在包目录里的 .ngu-disabled，但服务器上的账本
+--- 常常和磁盘对不上（账本写 browser-use-1.1.0，磁盘是 1.0.0）—— 于是"写标记"写进
+--- 一个不存在的路径，失败且没人看得见。UI 上就表现成"包停不掉"。
+--- 名单按**包名**记，与目录无关。
+local DISABLED_FILE = "packs-disabled.json"
+
+local function disabled_path()
+  return (host.home or ".") .. "/" .. DISABLED_FILE
+end
+
+--- 名单里的包名集合。
+function M.disabled_list()
+  local out = {}
+  local text = host.fs.read(disabled_path())
+  if type(text) ~= "string" then return out end
+  local ok, decoded = pcall(host.json_decode, text:gsub("^\239\187\191", ""))
+  if not ok or type(decoded) ~= "table" then return out end
+  for _, entry in ipairs(decoded) do
+    if type(entry) == "string" then out[entry] = true end
+  end
+  return out
+end
+
+local function write_list(set)
+  local names = {}
+  for name in pairs(set) do names[#names + 1] = name end
+  table.sort(names)
+  local ok, err = host.fs.write(disabled_path(), host.json_encode(names))
+  if not ok then return nil, err end
+  return true
+end
+
+--- 把一个包记进停用名单。返回是否成功、失败原因。
+function M.disable(name)
+  if type(name) ~= "string" or name == "" then return nil, "包名不对" end
+  local set = M.disabled_list()
+  set[name] = true
+  local ok, err = write_list(set)
+  if not ok then return nil, ("写不了停用名单：%s"):format(tostring(err)) end
+  return true
+end
+
+--- 从停用名单里去掉一个包。
+function M.enable(name)
+  if type(name) ~= "string" or name == "" then return nil, "包名不对" end
+  local set = M.disabled_list()
+  if set[name] then
+    set[name] = nil
+    local ok, err = write_list(set)
+    if not ok then return nil, ("写不了停用名单：%s"):format(tostring(err)) end
+  end
+  return true
+end
+
 --- 一个包在某一段对话里算不算停用。`dir` 是这个包的安装目录，nil 表示不知道。
 ---
 --- 只读三个文件，不解码任何东西：停用是"用户决定不要它了"，而这个决定已经落在文件
@@ -137,6 +193,10 @@ function M.disabled(name, dir, session)
   if type(name) ~= "string" or not name:match("%S") then
     return nil, ("pack.scope: 包名不对（%s）"):format(tostring(name))
   end
+
+  -- 总名单优先：它和包目录在不在无关，是"用户说了不要它"的直接记录。
+  local listed = M.disabled_list()
+  if listed[name] then return true end
 
   if type(dir) == "string" and dir ~= "" and host.fs.exists(slash(dir) .. "/" .. M.MARKER) then
     return true

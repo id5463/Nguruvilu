@@ -310,6 +310,7 @@ function M.publish_settings()
     model_options = options,
     defaults = options,
     file = store.path(),
+    last_pack = M.last_pack,
     has_api_key = has_key,
     api_key_hint = has["api_key"] or "",
     has_search_key = has["search.apiKey"] ~= nil or has["search.api_key"] ~= nil,
@@ -371,27 +372,34 @@ function M.apply_pack_toggle(text)
     return false, ("账本里没有 %q 的目录"):format(name)
   end
 
-  -- 全局层的停用标记是**包目录里的 .ngu-disabled**；`scope.mark` 是会话层那套
-  -- （写 <disabled 目录>/<包名>），用错了会"报成功但文件没变"。
+  -- 用**停用名单**（按包名），不是往包目录里写标记：服务器上账本的目录常常和磁盘
+  -- 对不上，写标记会写进不存在的路径 —— 那就是"包停不掉"的真正原因。
   local done, why
   if patch.enabled == true then
-    local marker = dir .. "/" .. (scope.MARKER or ".ngu-disabled")
-    if host.fs.exists(marker) then
-      done, why = host.fs.remove(marker)
-      if not done then why = ("删不掉 %s：%s"):format(marker, tostring(why)) end
-    else
-      done = true
-    end
+    done, why = scope.enable(name)
   else
-    local marker = dir .. "/" .. (scope.MARKER or ".ngu-disabled")
-    done, why = host.fs.write(marker, "")
-    if not done then why = ("写不进 %s：%s"):format(marker, tostring(why)) end
+    done, why = scope.disable(name)
   end
-  if not done then return false, tostring(why) end
+  if not done then
+    M.last_pack = { name = name, enabled = patch.enabled == true, ok = false, error = tostring(why) }
+    return false, tostring(why)
+  end
+  -- 目录标记顺手也维护一下（两个方向都做，读的时候任一为真即视为停用）。
+  if type(dir) == "string" then
+    local marker = dir .. "/" .. (scope.MARKER or ".ngu-disabled")
+    if patch.enabled == true then
+      if host.fs.exists(marker) then pcall(host.fs.remove, marker) end
+    elseif host.fs.exists(dir) then
+      pcall(host.fs.write, marker, "")
+    end
+  end
+  M.last_pack = { name = name, enabled = patch.enabled == true, ok = true }
 
-  -- 启停会改变"哪些包的界面该上"，两份快照都要重推。
+  -- 启停会改变"哪些包的界面该上"，两份快照都要重推；设置快照也带上这次的结果，
+  -- 否则界面上"停用失败"永远没有下文。
   M.publish_installed()
   M.publish_packs()
+  M.publish_settings()
   return true
 end
 

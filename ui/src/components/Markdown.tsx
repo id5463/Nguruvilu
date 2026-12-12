@@ -1,4 +1,5 @@
 import { memo, useCallback, useMemo, useState, type CSSProperties, type ReactNode } from 'react'
+import { copyText } from '../services/clipboard'
 
 // 组件目录约定不配 .module.css，所以样式走内联；颜色全取 app/theme.ts 写在 :root 上的变量，
 // 兜底值是一套中性色板（只在变量缺席时生效）。
@@ -137,9 +138,8 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
   // 失败要明说：静默成功会让人以为粘贴板里是代码，实际是上一次的内容。
   const copy = useCallback(() => {
     const done = (ok: boolean) => (setState(ok ? '已复制' : '复制失败'), window.setTimeout(() => setState(''), 1500))
-    const p = navigator.clipboard?.writeText(code)
-    if (p) p.then(() => done(true), () => done(false))
-    else done(false)
+    // 走 copyText：http 访问时 navigator.clipboard 不可用，那里有 execCommand 兜底。
+    void copyText(code).then(done)
   }, [code])
   return (
     <div style={S.pre}>
