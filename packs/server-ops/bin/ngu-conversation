@@ -1,0 +1,138 @@
+#!/bin/bash
+# 一个对话一个独立进程：起、停、查。
+#
+# 和桌面端完全一致，只是那里开窗口、这里开端口：
+#     ngu --serve 127.0.0.1:<port> --session <id>
+#
+# 进程**平级**：起完这个脚本就退出，它不监视、不转发、不持有任何对话状态。
+# 登记表只是一张便条（哪个对话在哪个端口），不是守护进程。
+set -u
+
+HOME_DIR="${NGU_HOME:-$HOME/.nguruvilu}"
+# 一行一个对话：session<TAB>port<TAB>pid
+REGISTRY="$HOME_DIR/peers.tsv"
+mkdir -p "$HOME_DIR"
+
+find_exe() {
+  if [ -n "${NGU_EXE:-}" ] && [ -x "$NGU_EXE" ]; then printf '%s' "$NGU_EXE"; return; fi
+  local here
+  here="$(cd "$(dirname "$0")" && pwd)"
+  local candidate
+  for candidate in "$here/../../ngu" "$here/../../../ngu"; do
+    if [ -x "$candidate" ]; then (cd "$(dirname "$candidate")" && printf '%s/%s' "$(pwd)" "$(basename "$candidate")"); return; fi
+  done
+  command -v ngu 2>/dev/null || true
+}
+
+EXE="$(find_exe)"
+if [ -z "$EXE" ]; then
+  echo "找不到 ngu 可执行文件：设 NGU_EXE=/path/to/ngu" >&2
+  exit 1
+fi
+
+rows() { [ -f "$REGISTRY" ] && grep -v '^[[:space:]]*$' "$REGISTRY" || true; }
+row_of() { rows | awk -F '\t' -v s="$1" '$1 == s { print $2 "\t" $3 }'; }
+alive() { [ -n "${1:-}" ] && kill -0 "$1" 2>/dev/null; }
+
+drop_row() {
+  local keep
+  keep="$(rows | awk -F '\t' -v s="$1" '$1 != s')"
+  { [ -n "$keep" ] && printf '%s\n' "$keep"; } > "$REGISTRY.tmp" || true
+  mv "$REGISTRY.tmp" "$REGISTRY"
+}
+
+free_port() {
+  local port=9120
+  while [ "$port" -lt 9300 ]; do
+    if ! ss -ltn 2>/dev/null | grep -q ":$port "; then printf '%s' "$port"; return; fi
+    port=$((port + 1))
+  done
+  printf '0'
+}
+
+cmd_start() {
+  local session="${1:-}"
+  local port="${2:-}"
+  if [ -z "$session" ]; then echo "用法：ngu-conversation start <session-id> [port]" >&2; exit 2; fi
+
+  local existing eport epid
+  existing="$(row_of "$session")"
+  if [ -n "$existing" ]; then
+    eport="$(printf '%s' "$existing" | cut -f1)"
+    epid="$(printf '%s' "$existing" | cut -f2)"
+    if alive "$epid"; then
+      echo "已在运行：会话 $session → http://127.0.0.1:$eport/ (pid $epid)"
+      return
+    fi
+    drop_row "$session"
+  fi
+
+  [ -z "$port" ] && port="$(free_port)"
+  if [ "$port" = "0" ]; then echo "找不到空闲端口" >&2; exit 1; fi
+
+  local log="$HOME_DIR/conversation-$session.log"
+  # setsid：摘到自己的会话里 —— 这个脚本退出、甚至它爹死了，这份进程都还在。
+  setsid nohup "$EXE" --serve "127.0.0.1:$port" --session "$session" \
+    >> "$log" 2>&1 < /dev/null &
+  local pid=$!
+  sleep 2
+  if ! alive "$pid"; then
+    echo "起不来，看日志：$log" >&2
+    tail -5 "$log" >&2 2>/dev/null
+    exit 1
+  fi
+
+  printf '%s\t%s\t%s\n' "$session" "$port" "$pid" >> "$REGISTRY"
+  echo "已启动：会话 $session → http://127.0.0.1:$port/ (pid $pid)"
+  echo "日志：$log"
+}
+
+cmd_stop() {
+  local session="${1:-}"
+  if [ -z "$session" ]; then echo "用法：ngu-conversation stop <session-id>" >&2; exit 2; fi
+  local row port pid
+  row="$(row_of "$session")"
+  if [ -z "$row" ]; then echo "没有这个会话的进程记录：$session"; return; fi
+  port="$(printf '%s' "$row" | cut -f1)"
+  pid="$(printf '%s' "$row" | cut -f2)"
+  if alive "$pid"; then
+    kill "$pid" 2>/dev/null
+    sleep 1
+    alive "$pid" && kill -9 "$pid" 2>/dev/null
+    echo "已停止：$session (pid $pid)，端口 $port 释放"
+  else
+    echo "进程早就不在了：$session (pid $pid)"
+  fi
+  drop_row "$session"
+}
+
+cmd_list() {
+  local data
+  data="$(rows)"
+  if [ -z "$data" ]; then echo "（没有对话进程在跑）"; return; fi
+  printf '%-40s %-6s %-8s %s\n' 会话 端口 pid 状态
+  printf '%s\n' "$data" | while IFS=$'\t' read -r session port pid; do
+    if alive "$pid"; then state=运行中; else state=已死; fi
+    printf '%-40s %-6s %-8s %s\n' "$session" "$port" "$pid" "$state"
+  done
+}
+
+cmd_url() {
+  local session="${1:-}"
+  local port
+  port="$(row_of "$session" | cut -f1)"
+  if [ -z "$port" ]; then echo "这个对话还没有自己的进程：$session（先 start）" >&2; exit 1; fi
+  echo "http://127.0.0.1:$port/"
+}
+
+case "${1:-}" in
+  start) shift; cmd_start "$@" ;;
+  stop)  shift; cmd_stop "$@" ;;
+  list)  cmd_list ;;
+  url)   shift; cmd_url "$@" ;;
+  exe)   printf '%s\n' "$EXE" ;;
+  *)
+    echo "用法：ngu-conversation {start <session> [port] | stop <session> | list | url <session> | exe}" >&2
+    exit 2
+    ;;
+esac

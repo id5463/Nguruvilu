@@ -1,0 +1,35 @@
+# 每对话一个独立进程的 systemd 模板单元。
+#
+# 用法（session id 里不能有 `@`，systemd 用 `@` 分隔实例名）：
+#
+#   sudo cp ngu-conversation@.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now ngu-conversation@20261212-062845-37ae6f
+#
+# 它做的事和 `ngu-conversation start <id>` 完全一样，区别只在"谁来起"：
+# 这里是 systemd，开机也会自启。
+#
+# 端口由 `%i` 对应的登记表决定；没登记过就用 0 让内核分配（会记在日志里）。
+[Unit]
+Description=nguruvilu 对话进程 %i（一个对话一个进程）
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=%i
+# 实际使用时不带 User=（或者是服务账号）；这一行留给需要按用户分隔的部署改。
+WorkingDirectory=/home/ubuntu/guruvilu2
+Environment=NGU_HOME=/home/ubuntu/.nguruvilu
+# 端口 0 = 让内核挑一个空闲端口并在日志里报出来；要固定端口就换成具体数字。
+ExecStart=/home/ubuntu/guruvilu2/ngu --serve 127.0.0.1:0 --session %i
+Restart=on-failure
+RestartSec=3
+# 每个对话一份进程，所以内存限制按"单份"来给；多开时整组内存要一起算。
+MemoryHigh=600M
+MemoryMax=900M
+StandardOutput=append:/home/ubuntu/.nguruvilu/conversation-%i.log
+StandardError=append:/home/ubuntu/.nguruvilu/conversation-%i.log
+
+[Install]
+WantedBy=multi-user.target

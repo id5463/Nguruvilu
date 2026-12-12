@@ -1,0 +1,10 @@
+{
+  "formatVersion": 1,
+  "game": "nguruvilu",
+  "name": "server-ops",
+  "versionId": "1.0.0",
+  "license": "MIT",
+  "kernelVersion": "0.1.0",
+  "dependencies": { "nguruvilu": ">=0.1.0" },
+  "description": "服务器运维：每个对话一个独立进程（起停、端口分配、systemd 模板、部署与升级）。桌面端不需要这个包。"
+}

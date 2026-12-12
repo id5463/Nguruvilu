@@ -1,0 +1,14 @@
+version: 1
+name: server-ops
+description: 服务器运维：每个对话一个独立进程。
+defaults:
+  scope: global
+stages: []
+
+# 前端总是要用的东西（内核、界面）不在这个包里；这里只有"服务器才需要"的部署物：
+#   bin/ngu-conversation     起停一个对话进程、分配端口、列出现状
+#   systemd/ngu-conversation@.service   开机自启的模板单元
+#   systemd/ngu-serve.service           单实例（所有对话一个进程）的旧式单元，保留兼容
+#   install.sh               服务器一条命令装完
+#
+# 桌面端装不装这个包都一样：没有任何 UI 依赖它，也没有任何内核模块引用它。
