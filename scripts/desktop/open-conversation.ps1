@@ -56,12 +56,24 @@ if ($existing) {
   (Get-Rows | Where-Object { ($_ -split "`t")[0] -ne $Session }) | Set-Content $registry -Encoding UTF8
 }
 
+# 挑端口：直接试绑，比 Get-NetTCPConnection 快得多（后者在部分环境会卡好几秒）。
+function Test-FreePort([int]$candidate) {
+  $listener = $null
+  try {
+    $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, $candidate)
+    $listener.Start()
+    return $true
+  } catch {
+    return $false
+  } finally {
+    if ($listener) { $listener.Stop() }
+  }
+}
+
 if ($Port -le 0) {
   $Port = 9120
-  while ($Port -lt 9300) {
-    if (-not (Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)) { break }
-    $Port++
-  }
+  while ($Port -lt 9300 -and -not (Test-FreePort $Port)) { $Port++ }
+  if ($Port -ge 9300) { throw '找不到空闲端口' }
 }
 
 $log = Join-Path $homeDir "conversation-$Session.log"
