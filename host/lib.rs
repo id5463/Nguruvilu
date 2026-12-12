@@ -6,6 +6,7 @@
 
 pub mod assets;
 pub mod cancel;
+pub mod forward;
 pub mod fs;
 pub mod http;
 pub mod lua;

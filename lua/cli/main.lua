@@ -679,6 +679,11 @@ function M.handle_prompt(flags, wait_ms)
   local runner = need("cli.run")
   local get = settings_for(flags)
 
+  -- 从队列里取一条。这一行曾经被编辑弄丢过：`raw` 变成全局 nil，于是每一轮
+  -- 都 json_decode 失败直接 return false —— 回合从来不执行，而且不报错。
+  local raw = host.next_prompt and host.next_prompt(wait_ms or 0) or nil
+  if type(raw) ~= "string" then return false end
+
   local ok, body = pcall(host.json_decode, raw)
   if not (ok and type(body) == "table" and type(body.text) == "string") then
     return false

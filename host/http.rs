@@ -301,6 +301,7 @@ fn answer(
     let path = parts.next().unwrap_or("/").to_string();
 
     let mut length = 0usize;
+    let mut forwarded_here = false;
     loop {
         let mut header = String::new();
         if reader.read_line(&mut header)? == 0 {
@@ -310,7 +311,13 @@ fn answer(
         if header.is_empty() {
             break;
         }
-        if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+        let lowered = header.to_ascii_lowercase();
+        if lowered.starts_with("x-ngu-forwarded:") {
+            // 已经是被转发过来的请求：这一层不能再转，否则会无限自转
+            // （实测：工作进程读同一个 endpoint，把请求又发给自己，客户端一直等）。
+            forwarded_here = true;
+        }
+        if let Some(value) = lowered.strip_prefix("content-length:") {
             length = value.trim().parse().unwrap_or(0);
         }
     }
@@ -318,6 +325,27 @@ fn answer(
     let mut body = vec![0u8; length];
     if length > 0 {
         reader.read_exact(&mut body)?;
+    }
+
+    // ---- 这一层只做一件事：属于某个对话的请求，转给它自己的工作进程 ----
+    //
+    // 前端永远只跟自己的来源说话（地址栏不变），所以"这个对话有没有独立进程、
+    // 在哪个端口"必须在这一层消化掉。转发目标只认回环地址（见 forward::loopback_port）。
+    {
+        let home = crate::home_dir();
+        let route_session = session_of_request(&method, &path, &body);
+        if !forwarded_here {
+        if let Some(session) = route_session {
+            if let Some(port) = crate::forward::loopback_port(&home, &session) {
+                eprintln!("[forward] {method} {path} session={session} → 127.0.0.1:{port}");
+                match crate::forward::forward(stream, &method, &path, &body, port) {
+                    Ok(()) => eprintln!("[forward] 完成"),
+                    Err(error) => eprintln!("[forward] 失败：{error}"),
+                }
+                return Ok(());
+            }
+        }
+        }
     }
 
     // 长连接事件流。这是旧内核（`I:\nguruvilu\desktop\src\serve.rs` 的 `sse()`）
@@ -630,6 +658,39 @@ fn query_of(path: &str, key: &str) -> Option<String> {
             return Some(value.to_string());
         }
     }
+    None
+}
+
+/// 这个请求属于哪个会话。不属于任何会话就返回 None（那些是全局请求）。
+///
+/// 归口的三类：
+///   * `POST /api/prompt` —— 请求体里的 `session`
+///   * `GET /api/sessions/<id>` —— 路径里的 id
+///   * `GET /api/poll` —— 查询串里的 `session`（界面轮询时带上，前端仍然不知道端口）
+fn session_of_request(method: &str, path: &str, body: &[u8]) -> Option<String> {
+    let (route, query) = match path.split_once('?') {
+        Some((head, rest)) => (head, rest),
+        None => (path, ""),
+    };
+
+    if route == "/api/prompt" && method == "POST" {
+        let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+        return value.get("session").and_then(|v| v.as_str()).map(str::to_string);
+    }
+
+    if let Some(id) = route.strip_prefix("/api/sessions/") {
+        if !id.is_empty() && !id.contains('/') {
+            return Some(id.to_string());
+        }
+    }
+
+    if route == "/api/poll" {
+        return query
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("session="))
+            .map(|value| value.to_string());
+    }
+
     None
 }
 
