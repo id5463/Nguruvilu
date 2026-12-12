@@ -505,7 +505,7 @@ export function Settings({ open, onClose }: { open: boolean; onClose: () => void
       <div className="ngu-set-panel" style={S.panel} role="dialog" aria-modal="true" aria-label="设置">
         <nav className="ngu-set-nav" style={S.nav}>
           <div style={S.navTitle}>设置</div>
-          <div style={S.navList}>
+          <div className="ngu-set-navlist" style={S.navList}>
             {SECTIONS.map((one) => {
               const count = one.id === 'packs' ? 0 : changedIn(one);
               return (
@@ -619,6 +619,16 @@ const MOBILE_CSS = `
     border-bottom: 1px solid var(--border, #e3e6ea) !important;
   }
   .ngu-set-nav > div:first-child { display: none; }
+  /* 列表这一层也必须横排：只把外层导航改成 row 的话，列表仍按 column 排，
+     10 个分区被 52px 高的容器裁掉，只剩第一个露在外面 —— 表现就是
+     "只有模型与接口能用"。 */
+  .ngu-set-navlist {
+    flex-direction: row !important;
+    flex-wrap: nowrap !important;
+    gap: 6px !important;
+    height: auto !important;
+    min-height: 0 !important;
+  }
   .ngu-set-cell {
     flex: none !important;
     width: auto !important;
