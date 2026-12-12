@@ -88,9 +88,11 @@ cmd_start() {
 
   local log="$HOME_DIR/conversation-$session.log"
   # setsid：摘到自己的会话里 —— 这个脚本退出、甚至它爹死了，这份进程都还在。
-  # 绑 0.0.0.0：这是"一个端口一个对话"，别的设备也要能打开它。
-  # 想只让本机访问就把 NGU_BIND 设成 127.0.0.1（默认 0.0.0.0）。
-  local_bind="${NGU_BIND:-0.0.0.0}"
+  # 只绑回环：前端永远只跟自己的入口（8088）说话，由**后端**把属于这个对话的
+  # 请求转给这里（见 host/forward.rs）。工作进程不需要对外开端口，所以也不用动
+  # 云安全组。
+  # 想直连这个端口（不走后端转发）就把 NGU_BIND 设成 0.0.0.0。
+  local_bind="${NGU_BIND:-127.0.0.1}"
   setsid nohup "$EXE" --serve "$local_bind:$port" --session "$session" \
     >> "$log" 2>&1 < /dev/null &
   local pid=$!
