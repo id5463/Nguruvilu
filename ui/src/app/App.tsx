@@ -219,6 +219,13 @@ export function App() {
   }, [fail]);
 
   const open = useCallback((id: string, tail?: number) => {
+    // 这个对话如果已经由**另一个进程**在服务（sessions/<id>/endpoint），直接去那边。
+    // 内核不认识"进程""端口"，它只把 endpoint 这个通用字段带出来；写它是包的事。
+    const remote = list.find((one) => one.id === id)?.endpoint;
+    if (typeof remote === 'string' && remote !== '' && !remote.startsWith(location.origin)) {
+      location.href = remote;
+      return;
+    }
     openSession(id, tail)
       .then((read) => {
         active.current = id;

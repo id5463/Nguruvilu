@@ -696,6 +696,9 @@ end
 --- 这一份进程代表哪个对话（`--session <id>`）。空表示"谁发就建谁的"。
 local pinned_session = nil
 
+--- 每多久重推一次会话清单（单位：循环次数）。
+local publish_tick = 0
+
 function M.serve(flags)
   pinned_session = type(flags.session) == "string" and flags.session ~= "" and flags.session or nil
   local addr = type(flags.serve) == "string" and flags.serve or "127.0.0.1:8765"
@@ -723,6 +726,15 @@ function M.serve(flags)
     -- 每轮先把界面提交的设置/启停写完：改了，这一轮就该用新值。
     M.drain_settings(0)
     M.drain_packs(0)
+    -- 会话清单定期重推：它是**快照**，而 sessions/<id>/endpoint 这类文件会被
+    -- 别的进程随时写出/删掉（比如 server-ops 起了一份对话进程）。不重推的话，
+    -- 界面要等到某个回合结束才看见"这个对话已经有自己的端口了"。
+    -- 每 20 圈推一次（默认一圈 500ms 等待，约 10 秒），开销是读一遍清单。
+    publish_tick = publish_tick + 1
+    if publish_tick % 20 == 0 then
+      M.publish()
+    end
+
     -- 核心不派子代理：这一轮在本进程里跑。
     --
     -- 子进程那套（serve/isolate.lua、agent.spawn）是**给包做子代理**用的：

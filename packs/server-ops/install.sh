@@ -67,4 +67,7 @@ cat <<EOF
   sudo systemctl enable --now 'ngu-conversation@<会话id>'                # 交给 systemd
 
 桌面端不需要这个包，也不需要这个脚本。
+
+一个对话一个端口 = 要动云安全组：入站放行 TCP 9100-9200（腾讯云控制台）。
+主机防火墙通常不用动；不放行的话，只能在服务器本机访问那些端口。
 EOF

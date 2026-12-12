@@ -88,7 +88,10 @@ cmd_start() {
 
   local log="$HOME_DIR/conversation-$session.log"
   # setsid：摘到自己的会话里 —— 这个脚本退出、甚至它爹死了，这份进程都还在。
-  setsid nohup "$EXE" --serve "127.0.0.1:$port" --session "$session" \
+  # 绑 0.0.0.0：这是"一个端口一个对话"，别的设备也要能打开它。
+  # 想只让本机访问就把 NGU_BIND 设成 127.0.0.1（默认 0.0.0.0）。
+  local_bind="${NGU_BIND:-0.0.0.0}"
+  setsid nohup "$EXE" --serve "$local_bind:$port" --session "$session" \
     >> "$log" 2>&1 < /dev/null &
   local pid=$!
   sleep 2
@@ -99,6 +102,13 @@ cmd_start() {
   fi
 
   printf '%s\t%s\t%s\n' "$session" "$port" "$pid" >> "$REGISTRY"
+  # 告诉界面"这个对话现在在别的端口上"：写一个通用字段文件，内核不认识它的含义，
+  # 只负责把它带到会话清单里（见 lua/session/list.lua）。
+  local session_dir="$HOME_DIR/sessions/$session"
+  mkdir -p "$session_dir"
+  # endpoint 里写"别人该用哪个地址访问"：本机测试用默认值就行，服务器上要设
+  # NGU_PUBLIC_HOST=你的公网地址（否则界面会把人导到 127.0.0.1）。
+  printf 'http://%s:%s/\n' "${NGU_PUBLIC_HOST:-127.0.0.1}" "$port" > "$session_dir/endpoint"
   echo "已启动：会话 $session → http://127.0.0.1:$port/ (pid $pid)"
   echo "日志：$log"
 }
@@ -120,6 +130,7 @@ cmd_stop() {
     echo "进程早就不在了：$session (pid $pid)"
   fi
   drop_row "$session"
+  rm -f "$HOME_DIR/sessions/$session/endpoint"
 }
 
 cmd_list() {

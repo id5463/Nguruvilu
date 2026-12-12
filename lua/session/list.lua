@@ -120,12 +120,25 @@ function M.list(home)
     local header = lines and header_of(lines)
     if header then
       local id = header.id or stem
+      -- endpoint：这个对话是否由**另一个进程**（另一个端口）在服务。
+      --
+      -- 谁写这个文件？不需要内核知道。任何东西都可以写一份
+      --   sessions/<id>/endpoint  内容是 "http://host:port/"
+      -- 内核只做一件通用的事：文件在就把它带给界面。于是"一个对话一个进程"
+      -- 在服务器上由 server-ops 包写、在桌面端由窗口启动器写，内核两边都不认识。
+      local endpoint = nil
+      local text = host.fs.read(root .. "/" .. id .. "/endpoint")
+      if type(text) == "string" then
+        local trimmed = text:gsub("%s+$", "")
+        if trimmed:match("^https?://") then endpoint = trimmed end
+      end
       sessions[#sessions + 1] = {
         id = id,
         title = title_of(lines),
         messages = entry.size > 0 and math.max(1, math.floor(entry.size / 320)) or 0,
         running = host.fs.exists(root .. "/" .. id .. ".lock"),
         updated_at = stamp(header.updated_at or header.created_at),
+        endpoint = endpoint,
       }
     end
   end

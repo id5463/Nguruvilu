@@ -200,6 +200,8 @@ export type ChatState = {
 
 /** 会话清单的一项。注意 messages 是条数，不是数组（内核 session.list 的约定）。 */
 export type Session = {
+  /** 这个对话由别的进程/端口服务时，它的地址（sessions/<id>/endpoint）。 */
+  endpoint?: string
   id: string
   title: string
   messages: number
