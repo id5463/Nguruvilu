@@ -168,9 +168,13 @@ export function App() {
     void loadPackUi();
   }, [refresh]);
 
+  // 事件流的句柄：会话切换时要告诉它"现在看的是哪个对话" ——
+  // 后端据此决定这个对话的请求要不要转给它自己的进程。前端仍然只知道会话 id。
+  const link_ = useRef<{ stop: () => void; setSession: (id: string) => void } | null>(null)
+
   useEffect(
-    () =>
-      connect({
+    () => {
+      link_.current = connect({
         onState: setLink,
         onEvent: (ev) => {
           if (active.current === '') {
@@ -192,7 +196,9 @@ export function App() {
           void refresh();
           if (active.current !== '') openRef.current(active.current);
         },
-      }),
+      });
+      return () => { link_.current?.stop(); link_.current = null };
+    },
     [refresh],
   );
 
@@ -246,6 +252,12 @@ export function App() {
     } catch { /* 同上 */ }
     if (location.hash !== '') history.replaceState(null, '', location.pathname);
   }, []);
+
+  // 当前会话一变就告诉事件流：后端据此决定"这个对话的请求要不要转给它自己的进程"。
+  // 前端只知道会话 id，不知道端口、也不知道后面有几个进程。
+  useEffect(() => {
+    link_.current?.setSession(state.session ?? '');
+  }, [state.session]);
 
   // 每次渲染把它指到最新的 `open`：事件流那边只认这个引用。
   openRef.current = open;

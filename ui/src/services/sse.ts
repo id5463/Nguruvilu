@@ -49,12 +49,18 @@ const parse = (raw: string): Ev | null => {
 }
 
 /** 轮询兜底：原来的实现，只在长连接被浏览器彻底放弃之后用。 */
-function poll(handlers: SseHandlers): () => void {
+/** 连接句柄：断开，以及"现在看的是哪个对话"。 */
+export type Link = { stop: () => void; setSession: (id: string) => void }
+
+function poll(handlers: SseHandlers): Link {
   let since = 0
   let timer: ReturnType<typeof setTimeout> | null = null
   let attempt = 0
   let closed = false
   let started = false
+  // 当前正在看哪个对话。后端拿它决定"这个对话有没有自己的进程、要不要转发过去"。
+  // 注意这**不是**端口信息：前端只知道会话 id，不知道后面有几个进程。
+  let session = ''
 
   const emitState = (state: LinkState) => {
     try { handlers.onState?.(state) } catch (e) { console.error('[poll] onState', e) }
@@ -68,7 +74,8 @@ function poll(handlers: SseHandlers): () => void {
   const tick = async () => {
     if (closed) return
     try {
-      const response = await fetch(`/api/poll?since=${since}`, { cache: 'no-store' })
+      const query = session === '' ? `since=${since}` : `since=${since}&session=${encodeURIComponent(session)}`
+      const response = await fetch(`/api/poll?${query}`, { cache: 'no-store' })
       if (!response.ok) throw new Error(`poll ${response.status}`)
       const payload = (await response.json()) as { version?: number; events?: unknown[]; gap?: boolean }
       if (!started) {
@@ -102,13 +109,16 @@ function poll(handlers: SseHandlers): () => void {
   }
 
   void tick()
-  return () => {
-    closed = true
-    if (timer !== null) {
-      clearTimeout(timer)
-      timer = null
-    }
-    emitState('closed')
+  return {
+    stop: () => {
+      closed = true
+      if (timer !== null) {
+        clearTimeout(timer)
+        timer = null
+      }
+      emitState('closed')
+    },
+    setSession: (id: string) => { session = id },
   }
 }
 
@@ -118,13 +128,13 @@ function poll(handlers: SseHandlers): () => void {
  * 优先 `EventSource`（一个增量一条事件，浏览器自己重连）；只有它彻底放弃时才
  * 退回轮询。
  */
-export function connect(handlers: SseHandlers): () => void {
+export function connect(handlers: SseHandlers): Link {
   if (typeof EventSource === 'undefined') return poll(handlers)
 
   let closed = false
   let attempt = 0
   let source: EventSource | null = null
-  let fallback: (() => void) | null = null
+  let fallback: Link | null = null
 
   const emitState = (state: LinkState) => {
     try { handlers.onState?.(state) } catch (e) { console.error('[sse] onState', e) }
@@ -185,11 +195,15 @@ export function connect(handlers: SseHandlers): () => void {
 
   open()
 
-  return () => {
-    closed = true
-    source?.close()
-    source = null
-    fallback?.()
-    fallback = null
+  return {
+    stop: () => {
+      closed = true
+      source?.close()
+      source = null
+      fallback?.stop()
+      fallback = null
+    },
+    // SSE 那一支不需要会话：事件流本身不区分对话，界面自己按 session 过滤。
+    setSession: () => { /* noop */ },
   }
 }
