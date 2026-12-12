@@ -13,15 +13,31 @@ HOME_DIR="${NGU_HOME:-$HOME/.nguruvilu}"
 REGISTRY="$HOME_DIR/peers.tsv"
 mkdir -p "$HOME_DIR"
 
+# 找 ngu 可执行文件的顺序（**最后才是 PATH**）：
+#   1. NGU_EXE
+#   2. ~/guruvilu2/ngu（本包的 install.sh 就装在这里）
+#   3. 包自己上几层目录里的 ngu
+#   4. PATH
+#
+# 为什么 PATH 放最后：实测服务器上 PATH 里的 ngu 是**v1 的**，参数不兼容，
+# 报错是 `unexpected argument '--serve'` —— 用错了二进制，错误信息还会指错方向。
 find_exe() {
   if [ -n "${NGU_EXE:-}" ] && [ -x "$NGU_EXE" ]; then printf '%s' "$NGU_EXE"; return; fi
+  local candidate
+  for candidate in "${NGU_PREFIX:-$HOME/guruvilu2}/ngu"; do
+    if [ -x "$candidate" ]; then printf '%s' "$candidate"; return; fi
+  done
   local here
   here="$(cd "$(dirname "$0")" && pwd)"
-  local candidate
-  for candidate in "$here/../../ngu" "$here/../../../ngu"; do
+  for candidate in "$here/../../../ngu" "$here/../../ngu"; do
     if [ -x "$candidate" ]; then (cd "$(dirname "$candidate")" && printf '%s/%s' "$(pwd)" "$(basename "$candidate")"); return; fi
   done
-  command -v ngu 2>/dev/null || true
+  local found
+  found="$(command -v ngu 2>/dev/null || true)"
+  if [ -n "$found" ]; then
+    echo "警告：用的是 PATH 里的 $found —— 确认它是 v2（`$found --version` 输出 'Lua 5.5'）" >&2
+    printf '%s' "$found"
+  fi
 }
 
 EXE="$(find_exe)"
