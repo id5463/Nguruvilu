@@ -293,6 +293,16 @@ function M.set_credential(provider, key)
   return true
 end
 
+--- 某个会话自己的设置覆盖（sessions/<id>/settings.json）。没有就是空表。
+function M.session_overlay(session)
+  if type(session) ~= "string" or session == "" then return {} end
+  local text = host.fs.read((home or ".") .. "/sessions/" .. session .. "/settings.json")
+  if type(text) ~= "string" then return {} end
+  local ok, decoded = pcall(host.json_decode, text:gsub("^\239\187\191", ""))
+  if not ok or type(decoded) ~= "table" then return {} end
+  return decoded
+end
+
 --- 这一轮到底用哪个 provider / 模型 / 地址 / 密钥。
 ---
 --- # 优先级（从高到低）——这里只写一份，别处不许再抄

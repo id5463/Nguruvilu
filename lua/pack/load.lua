@@ -299,7 +299,21 @@ function M.load(opts)
     return report
   end
 
+  -- 会话自己的装载集：sessions/<id>/settings.json 里的 packs 数组。
+  --
+  -- 这就是"技能不该全局可见"的落点：一个对话没点名，就按全局的来（只有停用的
+  -- 被排掉）；点了名，就只有那几个包活着，它的技能、MCP、工具都只在这几个包里。
   local only = type(opts.only) == "table" and opts.only or nil
+  if only == nil and type(opts.session) == "string" and opts.session ~= "" then
+    local store = package.loaded["settings"]
+    if type(store) == "table" and type(store.session_overlay) == "function" then
+      local ok, overlay = pcall(store.session_overlay, opts.session)
+      if ok and type(overlay) == "table" and type(overlay.packs) == "table" then
+        only = overlay.packs
+        report.session_packs = only
+      end
+    end
+  end
   local allowed = nil
   if only then
     allowed = {}
