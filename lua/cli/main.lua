@@ -181,6 +181,29 @@ end
 --- 跑一轮对话可能要几十秒，那期间的 `tick` 会重入——所以用 `busy` 挡住，
 --- 不然同一个会话会被跑两遍。
 function M.window(flags)
+  -- `--window <url>`：这个对话已经由**别的进程**（别的端口）在服务，这里只要开个
+  -- 窗口指过去。桌面端"一个对话一个窗口"就是这么来的 —— 窗口是一个显示器，
+  -- 不是第二个内核。
+  if type(flags.window) == "string" and flags.window ~= "" then
+    local url = flags.window
+    if not url:match("^https?://") then url = "http://" .. url end
+    if type(host.window) ~= "function" then
+      io.stderr:write("这份二进制没有编译窗口模式；直接打开 " .. url .. "\n")
+      return 1
+    end
+    host.window(url, "Nguruvilu v2")
+    -- host.window 是**非阻塞**的（窗口跑在后台线程）。这里必须等它关掉，
+    -- 否则主线程一 return 进程就退出，窗口跟着没了（表现为"一闪就没了、exit=0"）。
+    if type(host.window_alive) == "function" then
+      while host.window_alive() do host.sleep(100) end
+    end
+    return 0
+  end
+
+  -- 窗口模式也钉住会话：`ngu --session <id>` 就是"这个对话一个进程 + 一个窗口"。
+  -- 和服务器端 `--serve :port --session <id>` 是同一件事，只是这里多开一个窗口。
+  pinned_session = type(flags.session) == "string" and flags.session ~= "" and flags.session or nil
+
   local port = host.serve { addr = "127.0.0.1:0", dist = flags.dist or "ui/dist" }
   if not port then
     io.stderr:write("cli.main: 起不了 HTTP 服务")

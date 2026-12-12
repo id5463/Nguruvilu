@@ -31,6 +31,8 @@ local VALUE = {
   delivery = false, persona = false, cache_policy = false,
   out = false, platform = false,
   limit = false, prices = false, serve = false, dist = false,
+  -- `--window <url>`：只开窗口指向这个地址（那个对话已经在别的进程/端口上跑）
+  window = false,
   -- `pack` 的两个层选择：`--scope global|session` 说动哪一层，`--session <id>` 说
   -- 是哪一段对话。后者是值（可重复出现，取最后一个），因为一段对话只有一个 id。
   scope = false, as = false,
