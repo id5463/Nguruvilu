@@ -106,7 +106,7 @@ local function tools_for(flags, for_session)
   if mode ~= "none" and package.loaded["pack.load"] then
     local ok, report = pcall(package.loaded["pack.load"].load, {
       registry = registry,
-      session = session_id(),
+          session = for_session or session_id(),
       only = type(mode) == "table" and mode or nil,
     })
     if not ok then
@@ -848,14 +848,16 @@ function M.run(argv)
     deps = {
       message = need("message"),
       llm = need("llm"),
-      tools = tools_for(parsed.flags),
+      -- 一元模式（-p）也要带上会话：隔离调度的子进程走的就是这条路，
+    -- 不带的话它拿不到 sessions/<id>/settings.json 的 packs。
+    tools = tools_for(parsed.flags, parsed.flags.session),
       ["session.append"] = need("session.append"),
     },
     -- 函数而不是字符串：`agent.loop` 在包集合变化时会再问一次（对话中途换包）。
     system = function() return system_for(get) end,
     model = get("model"),
     -- 代际号变了就重建工具表：`tools_for` 会 reset 再重新装一遍包的工具。
-    refresh = function() tools_for(parsed.flags) end,
+    refresh = function() tools_for(parsed.flags, parsed.flags.session) end,
     on_event = sink,
     quiet = parsed.flags.json == true,
   }
