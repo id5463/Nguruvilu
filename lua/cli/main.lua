@@ -644,7 +644,9 @@ function M.handle_prompt(flags, wait_ms)
 
   local run_ok, run_err = pcall(runner.run, {
     prompt = body.text,
-    session = body.session,
+        -- 钉住的会话优先：用 `--serve :port --session <id>` 起来的进程，
+        -- 自己就代表这个对话 —— 谁发消息都算在这个会话上。
+        session = body.session or pinned_session,
     settings = get,
     -- 停止按钮的读端。宿主的 `/api/cancel` 翻转一块原子内存，这里每一帧问一次；
     -- 循环在两次请求之间、两段流之间、每个工具之间都会问，所以按下去之后的下一步
@@ -691,7 +693,11 @@ end
 --- Lua 状态只能由创建它的线程碰，所以 HTTP 在宿主的另一个线程上跑，它不调
 --- Lua：prompt 进队列，事件出队列，中间只过字符串。这个线程从 `host.next_prompt`
 --- 拉一条，跑完，再拉下一条。对话阻塞的是这里，浏览器那边照样能轮询进度。
+--- 这一份进程代表哪个对话（`--session <id>`）。空表示"谁发就建谁的"。
+local pinned_session = nil
+
 function M.serve(flags)
+  pinned_session = type(flags.session) == "string" and flags.session ~= "" and flags.session or nil
   local addr = type(flags.serve) == "string" and flags.serve or "127.0.0.1:8765"
   local port = host.serve { addr = addr, dist = flags.dist or "ui/dist" }
   if not port then
@@ -717,18 +723,12 @@ function M.serve(flags)
     -- 每轮先把界面提交的设置/启停写完：改了，这一轮就该用新值。
     M.drain_settings(0)
     M.drain_packs(0)
-    -- 隔离模式：一轮一个干净子进程（自己的设置、包集合、技能、工具表）。
-    -- 隔离没做到就回退到进程内跑 —— "没隔离"比"这条消息丢了"轻得多。
-    local ran = false
-    if flags.isolate ~= false then
-      local ok, isolate = pcall(require, "serve.isolate")
-      if ok and type(isolate) == "table" and type(isolate.run_turn) == "function" then
-        ran = M.handle_isolated(isolate, flags)
-      end
-    end
-    if not ran then
-      M.handle_prompt(flags, 500)
-    end
+    -- 核心不派子代理：这一轮在本进程里跑。
+    --
+    -- 子进程那套（serve/isolate.lua、agent.spawn）是**给包做子代理**用的：
+    -- 一个包可以让别的对话当它的子代理，或者让自己成为别人的子代理。
+    -- 把它放进核心循环，就把"平等实例"变成了"上下级" —— 那是错的位置。
+    M.handle_prompt(flags, 500)
   end
 end
 
