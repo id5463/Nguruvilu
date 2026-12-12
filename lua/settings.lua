@@ -41,6 +41,9 @@ local DEFAULTS = {
   api_key = "",
   model = "deepseek-v4.1-flash",
   reasoning_effort = "",
+  -- 提供方目录与默认路由（形状照 DSH：providers.<id>.{api,base_url,models}）
+  providers = {},
+  route = { provider = "", model = "" },
   compact_percent = 75,
   compact_keep_recent = 8,
   -- 保留预算：0 = 按窗口的 35% 算（和"压力不大就不动手"同一个数）。
@@ -260,6 +263,106 @@ end
 function M.read(key)
   local parts = split(key)
   return at(merge(), parts)
+end
+
+--- 凭据：单独一个文件（0600），不跟 settings.json 混在一起。
+---
+--- 为什么要分开：settings.json 用户会复制、会贴到别处、会被界面整份读出来，
+--- 密钥躺在里面就等于跟着一起流动。凭据文件只有一个职责 —— 存 key。
+function M.credentials_path()
+  return (home or (host and host.home) or ".") .. "/credentials.json"
+end
+
+--- 读凭据表。文件不在就是空表（第一次运行）。
+function M.credentials()
+  local text = host.fs.read(M.credentials_path())
+  if type(text) ~= "string" then return {} end
+  local ok, decoded = pcall(host.json_decode, text:gsub("^\239\187\191", ""))
+  if not ok or type(decoded) ~= "table" then return {} end
+  return decoded
+end
+
+--- 写一个提供方的 key。Unix 下落盘用 0600：同机别的用户不该读到它。
+function M.set_credential(provider, key)
+  if type(provider) ~= "string" or provider == "" then return nil, "提供方名不对" end
+  local all = M.credentials()
+  all[provider] = key
+  local wrote, err = host.fs.write(M.credentials_path(), host.json_encode(all))
+  if not wrote then return nil, err end
+  if type(host.fs.chmod) == "function" then pcall(host.fs.chmod, M.credentials_path(), "600") end
+  return true
+end
+
+--- 这一轮到底用哪个 provider / 模型 / 地址 / 密钥。
+---
+--- # 优先级（从高到低）——这里只写一份，别处不许再抄
+---
+---   1. 会话自己的覆盖    sessions/<id>/settings.json 的 route 或 model
+---   2. 全局的 route       settings.json 的 route = { provider, model }
+---   3. 该 provider 的声明 settings.json 的 providers[provider]（base_url / api）
+---   4. 密钥              凭证文件 credentials.json → 环境变量（只兜底，不覆盖）
+---   5. 遗留的平铺键       model / base_url / api_key（老配置照旧能跑）
+---
+--- v1 的做法是"环境变量盖掉一切"——那是 bug：服务器上设一个 NGU_API_KEY 就把
+--- 每个对话自己点名的 API 全盖了。这里环境变量只在**没人指定 key** 时兜底。
+function M.route(session)
+  local merged = merge()
+  local env = type(host.env) == "function" and host.env or function() return nil end
+
+  -- 1. 会话覆盖
+  local from_session = {}
+  if type(session) == "string" and session ~= "" then
+    local text = host.fs.read((home or ".") .. "/sessions/" .. session .. "/settings.json")
+    if type(text) == "string" then
+      local ok, decoded = pcall(host.json_decode, text:gsub("^\239\187\191", ""))
+      if ok and type(decoded) == "table" then from_session = decoded end
+    end
+  end
+
+  local route = type(from_session.route) == "table" and from_session.route
+    or (type(merged.route) == "table" and merged.route)
+    or {}
+
+  local provider_name = type(route.provider) == "string" and route.provider or ""
+  local providers = type(merged.providers) == "table" and merged.providers or {}
+  local provider = provider_name ~= "" and type(providers[provider_name]) == "table"
+    and providers[provider_name] or nil
+
+  -- 模型：会话 > 全局 route > 遗留平铺键 > session 里记的
+  local model = (type(from_session.model) == "string" and from_session.model ~= "" and from_session.model)
+    or (type(route.model) == "string" and route.model ~= "" and route.model)
+    or (type(merged.model) == "string" and merged.model ~= "" and merged.model)
+    or nil
+
+  -- 地址：提供方声明 > 会话/全局的 base_url
+  local base_url = (provider and type(provider.base_url) == "string" and provider.base_url ~= "" and provider.base_url)
+    or (type(from_session.base_url) == "string" and from_session.base_url ~= "" and from_session.base_url)
+    or (type(merged.base_url) == "string" and merged.base_url ~= "" and merged.base_url)
+    or nil
+
+  -- 密钥：凭据文件按 provider 取 → 遗留平铺键 → 环境变量兜底
+  local creds = M.credentials()
+  local key = nil
+  local key_from = nil
+  if provider_name ~= "" and type(creds[provider_name]) == "string" and creds[provider_name] ~= "" then
+    key, key_from = creds[provider_name], "credentials:" .. provider_name
+  elseif type(merged.api_key) == "string" and merged.api_key ~= "" then
+    key, key_from = merged.api_key, "settings"
+  else
+    -- 环境变量只兜底：没人指定过 key 时才算数。
+    local name = provider_name ~= "" and ("NGU_" .. provider_name:upper():gsub("[^%w]", "_") .. "_API_KEY") or nil
+    local from_env = (name and env(name)) or env("NGU_API_KEY") or env("OPENAI_API_KEY")
+    if type(from_env) == "string" and from_env ~= "" then key, key_from = from_env, "env" end
+  end
+
+  return {
+    provider = provider_name ~= "" and provider_name or "legacy",
+    model = model,
+    base_url = base_url,
+    key = key,
+    key_from = key_from,
+    per_session = type(from_session.route) == "table" or type(from_session.model) == "string",
+  }
 end
 
 --- 读盘。返回合并后的设置。

@@ -94,10 +94,20 @@ local function request_step(opts, schemas)
 
   local get = opts.get
   -- 设置先于 session.model：model 是立刻生效的键（settings 的 IMMEDIATE）。
+  -- 这一轮用哪家 / 哪个模型 / 哪把 key：交给 settings.route 统一算。
+  -- 会话自己点名的排最前，环境变量只兜底（v1 的"env 盖一切"是 bug）。
+  local store = package.loaded["settings"]
+  local route = {}
+  if type(store) == "table" and type(store.route) == "function" then
+    local ok, got = pcall(store.route, opts.session and opts.session.id or nil)
+    if ok and type(got) == "table" then route = got end
+  end
+
   local request = {
-    model = opts.model or get("model") or opts.session.model,
+    model = opts.model or (route.model ~= "" and route.model) or get("model") or opts.session.model,
     messages = opts.session.messages, system = opts.system_text, tools = schemas,
-    base_url = get("base_url"), key = get("api_key"), max_tokens = get("max_output_tokens"),
+    base_url = route.base_url or get("base_url"), key = route.key or get("api_key"),
+    max_tokens = get("max_output_tokens"),
     timeout = get("llm_timeout_secs"), idle_timeout = get("stream_idle_secs"),
     proxy = get("proxy"),
     on_event = on_event,
