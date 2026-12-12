@@ -5,6 +5,11 @@
 
 local M = {}
 
+-- 这一份进程代表哪个对话（`--serve :port --session <id>`）。
+-- 必须在 M.publish 之前声明：Lua 的 local 只对它之后定义的函数可见，
+-- 放后面的话 publish 里读到的是 nil —— 实测"钉住的进程还是列出全部会话"。
+local pinned_session = nil
+
 local function need(name)
   local module = package.loaded[name]
   if module == nil then
@@ -615,7 +620,21 @@ function M.publish_packs()
 end
 
 function M.publish()
-  local ok, list = pcall(function() return need("session").list() end)
+  local ok, list = pcall(function()
+    local rows = need("session").list()
+    -- 钉住了会话的进程（`--serve :port --session <id>`）只报它自己那一个。
+    --
+    -- 不这么做的话：手机上打开某个对话的独立端口，侧栏里还是全部 269 个会话，
+    -- 点任何一个都在这个进程里加载 —— 那"一个对话一个进程"就只剩口号了。
+    if pinned_session ~= nil and type(rows) == "table" then
+      local only = {}
+      for _, row in ipairs(rows) do
+        if row.id == pinned_session then only[#only + 1] = row end
+      end
+      return only
+    end
+    return rows
+  end)
   if ok and type(list) == "table" then
     host.publish_sessions(host.json_encode(list))
   else
@@ -693,8 +712,6 @@ end
 --- Lua 状态只能由创建它的线程碰，所以 HTTP 在宿主的另一个线程上跑，它不调
 --- Lua：prompt 进队列，事件出队列，中间只过字符串。这个线程从 `host.next_prompt`
 --- 拉一条，跑完，再拉下一条。对话阻塞的是这里，浏览器那边照样能轮询进度。
---- 这一份进程代表哪个对话（`--session <id>`）。空表示"谁发就建谁的"。
-local pinned_session = nil
 
 --- 每多久重推一次会话清单（单位：循环次数）。
 local publish_tick = 0
