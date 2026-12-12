@@ -717,8 +717,42 @@ function M.serve(flags)
     -- 每轮先把界面提交的设置/启停写完：改了，这一轮就该用新值。
     M.drain_settings(0)
     M.drain_packs(0)
-    M.handle_prompt(flags, 500)
+    -- 隔离模式：一轮一个干净子进程（自己的设置、包集合、技能、工具表）。
+    -- 隔离没做到就回退到进程内跑 —— "没隔离"比"这条消息丢了"轻得多。
+    local ran = false
+    if flags.isolate ~= false then
+      local ok, isolate = pcall(require, "serve.isolate")
+      if ok and type(isolate) == "table" and type(isolate.run_turn) == "function" then
+        ran = M.handle_isolated(isolate, flags)
+      end
+    end
+    if not ran then
+      M.handle_prompt(flags, 500)
+    end
   end
+end
+
+
+--- 从队列取一条消息，交给子进程跑一轮。返回 true 表示这一轮已被处理。
+---
+--- 没有消息时立刻返回 false（调用方回退到进程内的阻塞取队列），所以空闲时
+--- 仍然是一秒一次的等待，不会空转。
+function M.handle_isolated(isolate, flags)
+  if type(host.next_prompt) ~= "function" then return false end
+  local raw = host.next_prompt(0)
+  if type(raw) ~= "string" then return false end
+  local ok, body = pcall(host.json_decode, raw)
+  if not ok or type(body) ~= "table" or type(body.text) ~= "string" then return false end
+  local ran, why = isolate.run_turn(flags, body, 600000)
+  if not ran then
+    io.stderr:write("[isolate] 这一轮没能在子进程里跑：" .. tostring(why) .. "（回退到进程内）\n")
+    -- 已经出队了：把消息塞回去，交给进程内那条路
+    if type(host.push_prompt) == "function" then host.push_prompt(raw) end
+    return false
+  end
+  M.publish()
+  M.publish_packs()
+  return true
 end
 
 --- 装配并跑一次对话。返回退出码。
