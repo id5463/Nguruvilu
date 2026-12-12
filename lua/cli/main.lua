@@ -89,7 +89,9 @@ end
 --- 冻结在回合开头（契约 §2）：中途换表会让模型已经看到的调用对不上号。
 --- 必须放进 `package.loaded`，因为 `cli.run` 按名字从那里取——两处不是同一个
 --- 对象的话，模型会看到一个空工具表，而且不会有任何报错。
-local function tools_for(flags)
+--- `session` 决定"这个对话装载哪几个包"：它是 sessions/<id>/settings.json 里的
+--- packs 数组，装载器会读它。不传就按全局（只排掉停用的）。
+local function tools_for(flags, for_session)
   local registry = need("tools.registry")
   if type(registry.reset) == "function" then
     registry.reset()
@@ -632,9 +634,6 @@ end
 --- 变量上而不是 Lua 的空转上 —— 以前这里恒为 0，于是服务一启动就把一整颗 CPU
 --- 烧在"没有活"这件事上（实测空闲 101% 单核）。
 function M.handle_prompt(flags, wait_ms)
-  local raw = host.next_prompt(wait_ms or 0)
-  if not raw then return false end
-
   local runner = need("cli.run")
   local get = settings_for(flags)
 
@@ -654,14 +653,17 @@ function M.handle_prompt(flags, wait_ms)
     deps = {
       message = need("message"),
       llm = need("llm"),
-    tools = tools_for(flags),
+    -- 每轮按**这条消息属于的会话**建工具表：包、MCP、技能都跟着它走。
+    -- 之前只在进程启动时建一次，"这个对话只用这几个包"就没有生效点
+    -- （实测：会话点名 packs 后，日志里照样在装载别的包）。
+    tools = tools_for(flags, body.session),
       ["session.append"] = need("session.append"),
     },
     -- 函数而不是字符串：`agent.loop` 在包集合变化时会再问一次（对话中途换包）。
     system = function() return system_for(get, flags) end,
     model = get("model"),
     -- 代际号变了就重建工具表：`tools_for` 会 reset 再重新装一遍包的工具。
-    refresh = function() tools_for(flags) end,
+    refresh = function() tools_for(flags, body.session) end,
     on_event = function(event)
       -- 终端那份由 cli.run 内部渲染，这里只推给浏览器：两处都调会让每行打两遍。
       local emit_ok, emit_err = pcall(host.emit, host.json_encode(event))
