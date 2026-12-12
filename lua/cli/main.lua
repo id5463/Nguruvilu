@@ -218,12 +218,6 @@ local NUMERIC = {
   tool_timeout_secs = true,
 }
 
-local EDITABLE = {
-  "model", "base_url", "api_key", "proxy",
-  "context_window", "max_output_tokens", "compact_percent",
-  "reasoning_effort", "tool_timeout_secs",
-}
-
 --- 把生效中的设置推给 HTTP 线程（界面读它）。
 ---
 --- api_key 只报"有没有"和一个掩码：界面不需要真值，而把它发到浏览器就等于
@@ -365,12 +359,11 @@ function M.apply_pack_toggle(text)
   local name = patch.name
   if type(name) ~= "string" or name == "" then return false, "缺 name" end
 
+  -- 目录**不再是前提**：账本里的目录常常和磁盘对不上（账本 browser-use-1.1.0，
+  -- 磁盘 1.0.0）。停用按包名记名单，目录有就顺手维护标记，没有也照样停得掉。
   local called, entries = pcall(ledger.entries, {})
   local entry = called and type(entries) == "table" and entries[name] or nil
   local dir = type(entry) == "table" and entry.dir or nil
-  if type(dir) ~= "string" or dir == "" then
-    return false, ("账本里没有 %q 的目录"):format(name)
-  end
 
   -- 用**停用名单**（按包名），不是往包目录里写标记：服务器上账本的目录常常和磁盘
   -- 对不上，写标记会写进不存在的路径 —— 那就是"包停不掉"的真正原因。
@@ -437,13 +430,70 @@ local EDITABLE = {
   download_timeout_secs = true, pack_copy_timeout_secs = true,
   stream_idle_secs = true, network = true, search = true,
   session_list_count = true, session_open_radius = true,
+  -- 提供方目录与路由：形状是表，界面要能整块写
+  providers = true, route = true,
 }
+
+--- 会话级覆盖允许写的键。
+---
+--- 一个对话能改的是"它自己怎么跑"：走哪家 API、用哪个模型、上下文多大。
+--- 全局的默认值它不该能改 —— 那会变成一个对话偷偷改了所有人的配置。
+local SESSION_EDITABLE = {
+  route = true, model = true, base_url = true, proxy = true,
+  reasoning_effort = true, context_window = true, max_output_tokens = true,
+  delivery = true, packs = true,
+}
+
+--- 把一次改动写进某个会话自己的设置文件。返回写入条数、失败原因。
+function M.apply_session_settings(session, patch)
+  if type(session) ~= "string" or session == "" then return 0, "缺会话 id" end
+  local dir = (host.home or ".") .. "/sessions/" .. session
+  local made, mkdir_err = host.fs.mkdirp(dir)
+  if not made then return 0, ("建不了 %s：%s"):format(dir, tostring(mkdir_err)) end
+
+  local path = dir .. "/settings.json"
+  local current = {}
+  local text = host.fs.read(path)
+  if type(text) == "string" then
+    local ok, decoded = pcall(host.json_decode, text:gsub("^\239\187\191", ""))
+    if ok and type(decoded) == "table" then current = decoded end
+  end
+
+  local wrote, failed = 0, {}
+  for key, value in pairs(patch) do
+    local top = tostring(key):match("^([%w_%-]+)")
+    if not SESSION_EDITABLE[top] then
+      failed[#failed + 1] = ("%s: 不能只对这一个对话生效"):format(tostring(key))
+    else
+      current[key] = value
+      wrote = wrote + 1
+    end
+  end
+  local ok, encoded = pcall(host.json_encode, current)
+  if not ok then return 0, "编码失败" end
+  local saved, save_err = host.fs.write(path, encoded)
+  if not saved then return 0, ("写不了 %s：%s"):format(path, tostring(save_err)) end
+  M.last_apply = { wrote = wrote, error = #failed > 0 and table.concat(failed, "; ") or nil, scope = session }
+  return wrote, #failed > 0 and table.concat(failed, "; ") or nil
+end
 
 function M.apply_settings(text)
   local store = package.loaded["settings"]
   if type(store) ~= "table" or type(store.write) ~= "function" then return 0, "没有 settings 模块" end
   local ok, patch = pcall(host.json_decode, text)
   if not ok or type(patch) ~= "table" then return 0, "设置不是 JSON 对象" end
+
+  -- 界面可以指定"这次改的是哪个作用域"：不带就是全局。
+  -- 带 session 时只写这个对话自己的覆盖文件（sessions/<id>/settings.json）。
+  local scope_session = type(patch.scope) == "table" and patch.scope.session or nil
+  local scope_kind = type(patch.scope) == "table" and patch.scope.kind or "global"
+  if scope_kind == "session" then
+    local fields = patch.patch
+    if type(fields) ~= "table" then return 0, "缺 patch" end
+    return M.apply_session_settings(scope_session, fields)
+  end
+  patch.scope = nil
+  patch.patch = nil
 
   -- 先读盘。没有这一步，`settings.write` 拿到的是空表，一次保存就能把整份
   -- 设置压成一条（实测真的发生了）。

@@ -189,7 +189,7 @@ function Row({ label, hint, extra, children }: {
   );
 }
 
-export function Settings({ open, onClose }: { open: boolean; onClose: () => void }) {
+export function Settings({ open, onClose, session = '' }: { open: boolean; onClose: () => void; session?: string }) {
   const [active, setActive] = useState<string>(SECTIONS[0].id);
   const [payload, setPayload] = useState<Payload | null>(null);
   const [draft, setDraft] = useState<Record<string, string>>({});
@@ -205,6 +205,11 @@ export function Settings({ open, onClose }: { open: boolean; onClose: () => void
   // 生成一个导航项 —— 这样"包里能配的东西"不必长在设置页的某一个角落里。
   const [packSections, setPackSections] = useState<string[]>(() => labelsOf('settings.section'));
   const closeRef = useRef<HTMLButtonElement | null>(null);
+  // 这次保存写给谁：全局，还是"只对这个对话"。
+  //
+  // 每个对话可以有自己的 API / 模型 —— 但那必须是**显式选的**，不能靠猜：
+  // 在全局页改的东西会改到所有人。
+  const [scope, setScope] = useState<'global' | 'session'>('global');
 
   const fields = useMemo(() => SECTIONS.flatMap((one) => one.fields ?? []), []);
 
@@ -295,10 +300,15 @@ export function Settings({ open, onClose }: { open: boolean; onClose: () => void
       if (searchKey.trim() !== '') patch['search.apiKey'] = searchKey.trim();
       if (Object.keys(patch).length === 0) { setNote({ ok: true, text: '没有改动' }); return; }
 
+      // 选"仅本对话"时，包成作用域信封：后端只写 sessions/<id>/settings.json，
+    // 不碰全局那份。
+      const outgoing: unknown = scope === 'session'
+        ? { scope: { kind: 'session', session }, patch }
+        : patch;
       const response = await fetch('/api/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(patch),
+        body: JSON.stringify(outgoing),
       });
       const body = (await response.json().catch(() => ({}))) as { error?: string };
       if (!response.ok) throw new Error(body.error ?? `HTTP ${response.status}`);
@@ -545,6 +555,21 @@ export function Settings({ open, onClose }: { open: boolean; onClose: () => void
               <div style={S.headTitle}>{section.label}</div>
               {section.about && <div style={S.headAbout}>{section.about}</div>}
             </div>
+            {session !== '' && (
+              <div style={S.scope}>
+                {(['global', 'session'] as const).map((one) => (
+                  <button
+                    key={one}
+                    type="button"
+                    style={scope === one ? { ...S.chip, ...S.chipOn } : S.chip}
+                    onClick={() => setScope(one)}
+                    title={one === 'global' ? '改所有对话的默认值' : '只改这一个对话'}
+                  >
+                    {one === 'global' ? '所有对话' : '仅本对话'}
+                  </button>
+                ))}
+              </div>
+            )}
             <button ref={closeRef} type="button" style={S.close} onClick={onClose} aria-label="关闭">✕</button>
           </div>
 
@@ -714,6 +739,7 @@ const S: Record<string, CSSProperties> = {
   headText: { flex: 1, minWidth: 0 },
   headTitle: { fontSize: 15, fontWeight: 600 },
   headAbout: { marginTop: 2, fontSize: 12, lineHeight: 1.6, color: 'var(--muted, #6b7280)' },
+  scope: { display: 'flex', gap: 6, alignItems: 'center' },
   close: {
     flex: 'none', width: 28, height: 28, border: 0, borderRadius: 8, cursor: 'pointer',
     background: 'transparent', color: 'var(--muted, #6b7280)', fontSize: 13,

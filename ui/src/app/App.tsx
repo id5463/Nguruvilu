@@ -312,7 +312,7 @@ export function App() {
           <span aria-hidden="true">⚙</span> 设置
         </button>
       }
-      overlay={<Settings open={settingsOpen} onClose={() => setSettingsOpen(false)} />}
+      overlay={<Settings open={settingsOpen} onClose={() => setSettingsOpen(false)} session={state.session || ''} />}
       main={
         <>
           <Slot name="main.above" />
