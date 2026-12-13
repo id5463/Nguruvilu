@@ -322,18 +322,18 @@ export function App() {
       title={title}
       sidebar={
         <>
-          <Slot name="sidebar.header" />
+          <Slot name="sidebar.header" ctx={{ session: state.session ?? undefined }} />
           <Sidebar
             sessions={list}
             active={state.session || null}
             onOpen={open}
             onNew={fresh}
           />
-          <Slot name="sidebar.footer" />
+          <Slot name="sidebar.footer" ctx={{ session: state.session ?? undefined }} />
           <Build />
         </>
       }
-      details={panelFilled ? <Slot name="panel" style={{ height: '100%' }} /> : undefined}
+      details={panelFilled ? <Slot name="panel" ctx={{ session: state.session ?? undefined }} style={{ height: '100%' }} /> : undefined}
       actions={
         <button type="button" style={S.action} title="设置（模型、密钥、压缩、主题）" onClick={() => setSettingsOpen(true)}>
           <span aria-hidden="true">⚙</span> 设置
@@ -342,9 +342,10 @@ export function App() {
       overlay={<Settings open={settingsOpen} onClose={() => setSettingsOpen(false)} session={state.session || ''} />}
       main={
         <>
-          <Slot name="main.above" />
+          <Slot name="main.above" ctx={{ session: state.session ?? undefined }} />
           {hint !== '' && <div role="status" style={S.banner}>{hint}</div>}
           <ChatStream
+          session={state.session}
             messages={visible(state.messages)}
             running={state.running}
             onBranch={cut}
@@ -354,13 +355,13 @@ export function App() {
           />
           {state.error !== undefined && <div role="alert" style={S.error}>{state.error}</div>}
           <div style={S.composer}>
-            <Slot name="composer.above" />
+            <Slot name="composer.above" ctx={{ session: state.session ?? undefined }} />
             <Composer
               onSend={send}
               onCancel={stop}
               running={state.running}
             />
-            <Slot name="composer.below" />
+            <Slot name="composer.below" ctx={{ session: state.session ?? undefined }} />
           </div>
         </>
       }

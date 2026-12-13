@@ -7,6 +7,8 @@ import { Slot } from './Slot';
 export type ChatStreamProps = {
   messages: Message[];
   running: boolean;
+  /** 当前会话 id：消息级插槽要把它交给包（包可以用 scope 只给某个对话挂东西）。 */
+  session?: string | null;
   onBranch?: (messageId: string) => void;
   /** 这个会话一共多少条、已加载多少条。两者不等就在顶部提示"还能往上看"。 */
   total?: number;
@@ -88,6 +90,7 @@ function EmptyNote({ running }: { running: boolean }) {
 export default function ChatStream({
   messages,
   running,
+  session,
   onBranch,
   total = 0,
   loaded = 0,
@@ -201,6 +204,8 @@ export default function ChatStream({
                 <Slot
                   name="message.actions"
                   ctx={{
+                    // 会话也带过去：包可以用 scope 只给某个对话挂东西。
+                    session: session ?? undefined,
                     message: {
                       id: message.id,
                       role: message.role,

@@ -134,5 +134,7 @@ export async function openSession(id: string, tail?: number): Promise<SessionRea
 /** 让这一回合停下来。停一个已经停了的会话不算错，服务端自己判定。 */
 export async function cancel(session: string): Promise<void> {
   requiredId('cancel', session)
-  await post(CANCEL_PATH, { session })
+  // 会话 id 也放进查询串：后端靠它找到"正在跑这一轮的那份进程"并把停止送过去。
+  // 只放在请求体里的话，转发那一层看不到（它按路径分派）。
+  await post(`${CANCEL_PATH}?session=${encodeURIComponent(session)}`, { session })
 }

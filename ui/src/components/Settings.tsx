@@ -244,7 +244,7 @@ export function Settings({ open, onClose, session = '' }: { open: boolean; onClo
   }, []);
 
   useEffect(() => onSlot((name) => {
-    if (name === 'settings.section') setPackSections(labelsOf('settings.section'));
+    if (name === 'settings.section') setPackSections(labelsOf('settings.section', session));
   }), []);
 
   useEffect(() => {
@@ -420,7 +420,7 @@ export function Settings({ open, onClose, session = '' }: { open: boolean; onClo
     if (packIndex >= 0) {
       return (
         <div style={S.packSection}>
-          <Slot name="settings.section" only={packIndex} />
+          <Slot name="settings.section" only={packIndex} ctx={{ session }} />
         </div>
       );
     }
@@ -575,7 +575,7 @@ export function Settings({ open, onClose, session = '' }: { open: boolean; onClo
 
           <div style={S.options}>
             {body()}
-            {section.id === 'about' && <Slot name="settings.extra" />}
+            {section.id === 'about' && <Slot name="settings.extra" ctx={{ session }} />}
             {note && <div style={note.ok ? S.ok : S.bad}>{note.text}</div>}
             {/* 包往设置页里加自己的分区：没有包注册时什么都不画 */}
             {section.id === 'packs' && packNote && <div style={S.ok}>{packNote}</div>}

@@ -29,6 +29,16 @@ interface Entry {
   /** 是谁挂的。卸载时按它整批撤（一个包 / `kernel`）。 */
   owner: string
   /**
+   * 这份贡献是给谁的。
+   *
+   * `undefined` / `global`：所有对话都看得见（主题、通用按钮）。
+   * `session:<id>`：只有那个对话看得见（它自己的面板、自己的设置分区）。
+   *
+   * 为什么不换插槽而是过滤：插槽是一张**贡献表**，替换会连别人的一起拆掉，
+   * 而且切换对话要重建整套 UI。过滤只是"画不画"，切对话几乎零成本。
+   */
+  scope?: string
+  /**
    * 显示名。只有"壳要拿它当标题用"的插槽需要（比如设置页给包加的分区）：
    * 那种地方壳得先知道叫什么，才能把它做成导航项。
    */
@@ -39,6 +49,29 @@ interface Entry {
 export type RegisterOptions = {
   /** 壳要拿它当标题时用（`settings.section`）。 */
   label?: string
+  /**
+   * 作用域。缺省 `global`（所有对话可见）。
+   *
+   * 想让"这个对话的面板只在这个对话出现"，就传 `session:<会话 id>`。
+   */
+  scope?: string
+}
+
+/** `scope` 说的是不是"这个对话"。`global`/缺省 对所有对话都成立。 */
+export function scoped(entry: Entry, session: string | undefined): boolean {
+  const scope = entry.scope
+  if (scope === undefined || scope === '' || scope === 'global') return true
+  if (scope.startsWith('session:')) {
+    if (session === undefined || session === '') return false
+    return scope.slice("session:".length) === session
+  }
+  // 不认识的写法当全局：宁可多显示，也不要让包的 UI 凭空消失。
+  return true
+}
+
+/** 某个插槽里**对这个对话**可见的贡献。 */
+export function visible(name: string, session: string | undefined): Entry[] {
+  return (registry.get(name) ?? []).filter((entry) => scoped(entry, session))
 }
 
 const registry = new Map<string, Entry[]>()
@@ -89,7 +122,9 @@ export function mountInto(
   const set = hosts.get(name) ?? new Set<HTMLElement>()
   set.add(host)
   hosts.set(name, set)
-  const all = registry.get(name) ?? []
+  // 只挂"对这个对话可见"的贡献；`only` 的序号也按过滤后的顺序算，
+  // 这样设置页给每个包开的分区仍然一一对应。
+  const all = visible(name, ctx?.session)
   const picked = typeof only === 'number' ? all.slice(only, only + 1) : all
   for (const entry of picked) attach(host, entry, ctx)
   return () => {
@@ -120,7 +155,7 @@ export function register(
   if (typeof mount !== 'function') {
     throw new Error(`slots.register: ${name} 的挂载函数必须是函数`)
   }
-  const entry: Entry = { mount, owner, label: options.label }
+  const entry: Entry = { mount, owner, label: options.label, scope: options.scope }
   const list = registry.get(name) ?? []
   list.push(entry)
   registry.set(name, list)
@@ -167,17 +202,17 @@ export const NAMES = [
   'settings.section',
 ] as const
 
-/** 某个插槽里每一条的显示名（没有名字的跳过）。设置页拿它造导航项。 */
-export function labelsOf(name: string): string[] {
+/** 某个插槽里每一条的显示名（没有名字的跳过，且只看对这个对话可见的）。 */
+export function labelsOf(name: string, session?: string): string[] {
   const out: string[] = []
-  for (const entry of registry.get(name) ?? []) {
+  for (const entry of visible(name, session)) {
     if (typeof entry.label === 'string' && entry.label !== '') out.push(entry.label)
   }
   return out
 }
 
-export function has(name: string): boolean {
-  return (registry.get(name)?.length ?? 0) > 0
+export function has(name: string, session?: string): boolean {
+  return visible(name, session).length > 0
 }
 
 /** 每个插槽现在挂了几样东西。给设置面板和排错用。 */
