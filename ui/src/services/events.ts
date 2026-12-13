@@ -98,6 +98,17 @@ function appendText(message: ChatMessage, delta: string): ChatMessage {
   return { ...message, parts };
 }
 
+/** 末尾是思考片段就并进去，否则新起一段。 */
+function appendThinking(message: ChatMessage, delta: string): ChatMessage {
+  const parts = message.parts ? message.parts.slice() : [];
+  const last = parts[parts.length - 1];
+  if (last && last.kind === 'thinking') {
+    parts[parts.length - 1] = { kind: 'thinking', text: last.text + delta };
+  } else {
+    parts.push({ kind: 'thinking', text: delta });
+  }
+  return { ...message, parts };
+}
 /** 往最后一条助手消息的片段序列里追加一项（没有助手消息就先造一条）。 */
 function appendPart(state: ChatState, part: ChatMessage['parts'] extends (infer _P)[] | undefined ? { kind: 'text'; text: string } | { kind: 'tool'; id: string } : never): ChatState {
   return grow(state, (message) => ({
@@ -125,10 +136,15 @@ export function reduce(state: ChatState, ev: Ev): ChatState {
     case 'thinking': {
       const delta = str(ev.delta);
       if (delta === '') return state;
-      return grow(state, (message) => ({
+      // 思考也要按顺序落进片段里。
+      //
+      // 以前只往 message.thinking 这个字符串上叠，于是"说一句 → 想一下 → 调工具 →
+      // 再想一下"的所有思考被并成**一整块**，永远显示在最上面（用户说的
+      // "所有思考都在一起"）。
+      return grow(state, (message) => appendThinking({
         ...message,
         thinking: (message.thinking ?? '') + delta,
-      }));
+      }, delta));
     }
 
     case 'tool.start': {

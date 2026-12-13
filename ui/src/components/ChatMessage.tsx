@@ -12,6 +12,35 @@ export type ChatMessageProps = {
 };
 
 /**
+ * 一段思考：可折叠。
+ *
+ * 抽出来是因为思考现在也是**片段**（按到达顺序），一条消息里可能有好几段；
+ * 全部塞进一个字符串的话，它们会被并成一整块显示在最上面。
+ */
+function Think({ text }: { text: string }) {
+  const [open, setOpen] = useState(false);
+  if (text === '') return null;
+  return (
+    <div style={S.think}>
+      <button
+        type="button"
+        style={S.thinkHead}
+        aria-expanded={open}
+        aria-label={`思考内容，${text.length} 字，${open ? '收起' : '展开'}`}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <span style={{ ...S.chev, transform: open ? 'rotate(90deg)' : 'none' }} aria-hidden="true">
+          ▶
+        </span>
+        <span>思考</span>
+        <span>{k(text.length)} 字</span>
+        <span style={S.hint}>{open ? '收起' : '展开'}</span>
+      </button>
+      {open ? <div style={S.thinkBody}>{text}</div> : null}
+    </div>
+  );
+}
+/**
  * 按 id 从这条消息的工具表里取一条渲染。
  *
  * 片段里只存 id（工具的结果是后到的，靠 id 回到最新状态），所以渲染时才去查 ——
@@ -73,7 +102,6 @@ const usageLabel = (u: Usage): string => {
 
 export const ChatMessage = memo(function ChatMessage({ message, onBranch }: ChatMessageProps) {
   // 流式思考时正文还没开始，默认展开更好读；历史消息（已有正文）默认折叠。
-  const [openThink, setOpenThink] = useState(() => !message.text);
   const user = message.role === 'user';
   const thinking = typeof message.thinking === 'string' ? message.thinking : '';
   const tools = message.tools ?? [];
@@ -113,24 +141,10 @@ export const ChatMessage = memo(function ChatMessage({ message, onBranch }: Chat
 
   return (
     <div className="ngu-msg" data-role={message.role} style={S.wrap}>
-      {thinking !== '' ? (
-        <div style={S.think}>
-          <button
-            type="button"
-            style={S.thinkHead}
-            aria-expanded={openThink}
-            aria-label={`思考内容，${thinking.length} 字，${openThink ? '收起' : '展开'}`}
-            onClick={() => setOpenThink((v) => !v)}
-          >
-            <span style={{ ...S.chev, transform: openThink ? 'rotate(90deg)' : 'none' }} aria-hidden="true">
-              ▶
-            </span>
-            <span>思考</span>
-            <span>{k(thinking.length)} 字</span>
-            <span style={S.hint}>{openThink ? '收起' : '展开'}</span>
-          </button>
-          {openThink ? <div style={S.thinkBody}>{thinking}</div> : null}
-        </div>
+      {/* 老会话（没有片段）的思考还在这一个字符串里：只有这时才画在顶部。
+          新消息的思考是片段，按到达顺序画在中间。 */}
+      {thinking !== '' && !(message.parts && message.parts.length > 0) ? (
+        <Think text={thinking} />
       ) : null}
       {/* 按**事件到达顺序**渲染片段。
           模型经常"说一句 → 调工具 → 再说一句"，而消息以前只有 text + tools[]
@@ -143,6 +157,8 @@ export const ChatMessage = memo(function ChatMessage({ message, onBranch }: Chat
               <div key={`t${index}`} style={S.body}>
                 <Markdown text={part.text} />
               </div>
+            ) : part.kind === 'thinking' ? (
+              <Think key={`k${index}`} text={part.text} />
             ) : (
               <ToolRowById key={`c${index}-${part.id}`} id={part.id} tools={tools} />
             )

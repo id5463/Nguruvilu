@@ -176,6 +176,7 @@ export type ToolCall = {
  */
 export type Part =
   | { kind: 'text'; text: string }
+  | { kind: 'thinking'; text: string }
   | { kind: 'tool'; id: string }
 
 export type ChatMessage = {
