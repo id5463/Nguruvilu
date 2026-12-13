@@ -167,7 +167,20 @@ export type ToolCall = {
   ms?: number
 }
 
+/**
+ * 一条消息里的一个片段，**按事件到达顺序**。
+ *
+ * 为什么不能只有 `text` + `tools[]`：模型经常"说一句 → 调工具 → 再说一句"。
+ * 两个字段的模型会把所有正文并成一整块、所有工具排到最后，于是界面显示的是
+ * "对话在前、工具在后"，和实际发生的顺序对不上（用户点出来的问题）。
+ */
+export type Part =
+  | { kind: 'text'; text: string }
+  | { kind: 'tool'; id: string }
+
 export type ChatMessage = {
+  /** 按发生顺序的片段。历史消息可能没有（老会话），渲染时退回 text + tools。 */
+  parts?: Part[]
   id: string
   role: Role
   text: string

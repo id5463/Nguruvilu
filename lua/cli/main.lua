@@ -204,7 +204,21 @@ function M.window(flags)
   -- 和服务器端 `--serve :port --session <id>` 是同一件事，只是这里多开一个窗口。
   pinned_session = type(flags.session) == "string" and flags.session ~= "" and flags.session or nil
 
-  local port = host.serve { addr = "127.0.0.1:0", dist = flags.dist or "ui/dist" }
+  -- 端口必须稳定：界面的 localStorage / 地址栏 hash 是**按 origin** 存的。
+  -- 用 :0 让内核每次挑随机端口的话，每次开窗口都是新 origin —— "记住上次那个会话"
+  -- 永远失效，表现就是"一开就丢对话"。
+  local wanted = type(flags.port) == "number" and flags.port
+    or tonumber(flags.port or "") or 8765
+  local port = nil
+  for _, candidate in ipairs({ wanted, wanted + 1, wanted + 2, 0 }) do
+    port = host.serve { addr = ("127.0.0.1:%d"):format(candidate), dist = flags.dist or "ui/dist" }
+    if port then
+      if candidate ~= wanted then
+        io.stderr:write(("[ui] 端口 %d 被占用，改用 %d（换端口会让界面忘记上次的会话）\n"):format(wanted, port))
+      end
+      break
+    end
+  end
   if not port then
     io.stderr:write("cli.main: 起不了 HTTP 服务")
     io.stderr:write("\n")

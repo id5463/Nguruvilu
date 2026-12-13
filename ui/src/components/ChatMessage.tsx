@@ -11,6 +11,20 @@ export type ChatMessageProps = {
   onBranch: (id: string) => void;
 };
 
+/**
+ * 按 id 从这条消息的工具表里取一条渲染。
+ *
+ * 片段里只存 id（工具的结果是后到的，靠 id 回到最新状态），所以渲染时才去查 ——
+ * 这样 tool.end 更新工具对象时，片段那一格会自动跟着变，不用同步两份数据。
+ */
+function ToolRowById({ id, tools }: { id: string; tools: ToolCallLike[] }) {
+  const call = tools.find((one) => one.id === id);
+  if (!call) return null;
+  return <ToolRow call={call} />;
+}
+
+type ToolCallLike = NonNullable<Msg['tools']>[number];
+
 // 悬停才浮现动作，但纯行内样式写不出 :hover，所以挂一张样式表；
 // :focus-within 一并算上，否则键盘 Tab 进来的按钮是不可见的（透明）。
 const CSS = `
@@ -118,14 +132,33 @@ export const ChatMessage = memo(function ChatMessage({ message, onBranch }: Chat
           {openThink ? <div style={S.thinkBody}>{thinking}</div> : null}
         </div>
       ) : null}
-      {message.text !== '' ? (
-        <div style={S.body}>
-          <Markdown text={message.text} />
-        </div>
-      ) : null}
-      {tools.map((call) => (
-        <ToolRow key={call.id} call={call} />
-      ))}
+      {/* 按**事件到达顺序**渲染片段。
+          模型经常"说一句 → 调工具 → 再说一句"，而消息以前只有 text + tools[]
+          两个字段：正文被并成一整块、工具统一排到最后，于是界面上永远是
+          "对话在前、工具在后"，和真实发生顺序不符。
+          老会话没有 parts（历史记录里只有终态），退回 text + tools 的顺序。 */}
+      {(message.parts && message.parts.length > 0
+        ? message.parts.map((part, index) => (
+            part.kind === 'text' ? (
+              <div key={`t${index}`} style={S.body}>
+                <Markdown text={part.text} />
+              </div>
+            ) : (
+              <ToolRowById key={`c${index}-${part.id}`} id={part.id} tools={tools} />
+            )
+          ))
+        : (
+          <>
+            {message.text !== '' ? (
+              <div style={S.body}>
+                <Markdown text={message.text} />
+              </div>
+            ) : null}
+            {tools.map((call) => (
+              <ToolRow key={call.id} call={call} />
+            ))}
+          </>
+        ))}
       {message.usage ? (
         <div style={S.usage} aria-label={usageLabel(message.usage)}>
           {usageLine(message.usage)}

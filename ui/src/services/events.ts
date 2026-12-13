@@ -86,6 +86,26 @@ const say = (state: ChatState, role: ChatMessage['role'], text: string): ChatSta
   };
 };
 
+/** 末尾是正文片段就并进去，否则新起一个。 */
+function appendText(message: ChatMessage, delta: string): ChatMessage {
+  const parts = message.parts ? message.parts.slice() : [];
+  const last = parts[parts.length - 1];
+  if (last && last.kind === 'text') {
+    parts[parts.length - 1] = { kind: 'text', text: last.text + delta };
+  } else {
+    parts.push({ kind: 'text', text: delta });
+  }
+  return { ...message, parts };
+}
+
+/** 往最后一条助手消息的片段序列里追加一项（没有助手消息就先造一条）。 */
+function appendPart(state: ChatState, part: ChatMessage['parts'] extends (infer _P)[] | undefined ? { kind: 'text'; text: string } | { kind: 'tool'; id: string } : never): ChatState {
+  return grow(state, (message) => ({
+    ...message,
+    parts: [...(message.parts ?? []), part],
+  }));
+}
+
 export function reduce(state: ChatState, ev: Ev): ChatState {
   switch (ev.ev) {
     case 'session.start':
@@ -99,7 +119,7 @@ export function reduce(state: ChatState, ev: Ev): ChatState {
     case 'text': {
       const delta = str(ev.delta);
       if (delta === '') return state;
-      return grow(state, (message) => ({ ...message, text: message.text + delta }));
+      return grow(state, (message) => appendText({ ...message, text: message.text + delta }, delta));
     }
 
     case 'thinking': {
@@ -111,12 +131,16 @@ export function reduce(state: ChatState, ev: Ev): ChatState {
       }));
     }
 
-    case 'tool.start':
-      return startTool(state, {
-        id: str(ev.id),
+    case 'tool.start': {
+      const id = str(ev.id);
+      const next = startTool(state, {
+        id,
         name: str(ev.name),
         args: isRecord(ev.args) ? ev.args : {},
       });
+      // 工具在这一刻被调起：在片段序列里落一个位置，后面再来的正文排在它后面。
+      return appendPart(next, { kind: 'tool', id });
+    }
 
     case 'tool.end': {
       const patch: Partial<ToolCall> = { ok: ev.ok !== false, body: str(ev.body) };
