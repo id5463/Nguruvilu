@@ -147,7 +147,7 @@ end
 --- `text` 为 nil 表示"只有工具调用、没有话"。这里额外把"空字符串 + 有工具
 --- 调用"也收成 nil：有些 OpenAI 兼容端点在 `tool_calls` 存在时不接受
 --- `content = ""`，只接受 `null`，而流式响应很容易给出一个空文本。
-function M.assistant(text, tool_calls)
+function M.assistant(text, tool_calls, reasoning)
   local calls = normalize_tool_calls(tool_calls)
   local content = text
   if calls then
@@ -163,6 +163,11 @@ function M.assistant(text, tool_calls)
     content = content,
   }
   msg.tool_calls = calls
+  -- 思考也落盘：不存的话，重新打开老会话就看不到当时的思考块了。
+  -- 只当它是非空字符串时才写这个字段，历史文件的形状对老代码仍然兼容。
+  if type(reasoning) == "string" and reasoning ~= "" then
+    msg.reasoning = reasoning
+  end
   return msg
 end
 

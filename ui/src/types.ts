@@ -229,6 +229,8 @@ export type KernelMessage = {
   role: string
   content?: string | null
   tool_calls?: { id: string; name: string; arguments: string }[]
+  /** 这一轮模型输出的思考（内核落盘时写进 reasoning）。 */
+  reasoning?: string
   tool_call_id?: string
   name?: string
   images?: { url: string; detail?: string }[]

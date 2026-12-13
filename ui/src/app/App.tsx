@@ -1,3 +1,4 @@
+import type { Part } from '../types';
 import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import type { CSSProperties } from 'react';
 import type { ChatMessage, ChatState, Ev, Session, SessionRead } from '../types';
@@ -99,7 +100,16 @@ const hydrate = (read: SessionRead): ChatMessage[] => {
     const tools = (one.tool_calls ?? []).map((call) => ({ id: call.id, name: call.name,
       args: argsOf(call.arguments), ok: true, body: body.get(call.id) ?? '' }));
     const role = one.role === 'assistant' ? 'assistant' as const : one.role === 'user' ? 'user' as const : 'system' as const;
-    return [{ id: one.id || `hist-${(read.from ?? 1) + index}`, role, text: one.content ?? '', tools }];
+    // 历史里的思考（内核现在会存 reasoning）：按 [思考, 正文, 工具…] 还原成片段，
+    // 这样重新打开老会话也能看到当时的思考块。
+    const reasoning = typeof one.reasoning === 'string' ? one.reasoning : '';
+    const parts: Part[] = [];
+    if (reasoning !== '') parts.push({ kind: 'thinking', text: reasoning });
+    if ((one.content ?? '') !== '') parts.push({ kind: 'text', text: one.content ?? '' });
+    for (const call of tools) parts.push({ kind: 'tool', id: call.id });
+    return [{ id: one.id || `hist-${(read.from ?? 1) + index}`, role, text: one.content ?? '', tools,
+      parts: parts.length > 0 ? parts : undefined,
+      thinking: reasoning !== '' ? reasoning : undefined }];
   });
 };
 

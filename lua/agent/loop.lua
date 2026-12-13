@@ -83,6 +83,8 @@ local function request_step(opts, schemas)
       turn.parts[#turn.parts + 1] = event.delta
       emit(opts, { ev = "text", delta = event.delta })
     elseif kind == "thinking" then
+      -- 顺手攒起来：这一轮的思考要随这条助手消息一起落盘。
+      turn.thinking = (turn.thinking or "") .. (event.delta or "")
       emit(opts, { ev = "thinking", delta = event.delta })
     elseif kind == "tool_call" then
       turn.calls[#turn.calls + 1] = event
@@ -273,7 +275,7 @@ local function step(opts, schemas)
 
   local calls = turn.calls
   local batch = { message.assistant(turn.text ~= "" and turn.text or nil,
-    #calls > 0 and calls or nil) }
+    #calls > 0 and calls or nil, turn.thinking) }
   -- 停掉时给每个调用补一条"没跑"的结果，历史才闭合。
   if stop or #calls == 0 then
     for _, call in ipairs(stop and calls or {}) do
