@@ -74,6 +74,9 @@ pub fn ensure(home: &std::path::Path, session: &str) -> Result<u16, String> {
         .arg("--session")
         .arg(session)
         .env("NGU_HOME", home.to_string_lossy().to_string())
+        // 标记"我是给某个对话跑回合的工作进程"：它只该看到自己的那一条会话。
+        // 窗口模式不设这个 —— 窗口是给人用的，要点得了所有对话。
+        .env("NGU_WORKER", "1")
         .stdin(std::process::Stdio::null());
     if let Ok(file) = std::fs::File::create(&log) {
         if let Ok(err) = file.try_clone() {

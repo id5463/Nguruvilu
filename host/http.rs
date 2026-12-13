@@ -343,7 +343,13 @@ fn answer(
         // 那个对话的请求**留在这里跑**，不许再转给别的工作进程 —— 否则同一个对话
         // 会有两份进程同时写它，而这里这一份永远不跑回合。
         let pinned = std::env::var("NGU_PINNED").unwrap_or_default();
-        if !forwarded_here && !(route_session.as_ref().map(|(id, _)| *id == pinned).unwrap_or(false)) {
+        // 钉住的进程（窗口模式）= 自成一体：所有对话都在这份进程里跑。
+        //
+        // 之前只挡了"我自己那一条"，于是在窗口里切到别的对话再发消息，会去起一份
+        // 工作进程；而窗口不公布回灌地址，那份进程的事件回不来 —— 界面就永远不动
+        // （用户说的"连对话都没办法进行"）。
+        let self_contained = !pinned.is_empty();
+        if !forwarded_here && !self_contained {
         if let Some((session, rewritten)) = route_session {
             // 新对话的 id 是这里补的：请求体也要换成带 id 的那份，工作进程按它建会话。
             let body = match rewritten {

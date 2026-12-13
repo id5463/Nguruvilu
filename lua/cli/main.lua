@@ -720,7 +720,12 @@ function M.publish()
     --
     -- 不这么做的话：手机上打开某个对话的独立端口，侧栏里还是全部 269 个会话，
     -- 点任何一个都在这个进程里加载 —— 那"一个对话一个进程"就只剩口号了。
-    if pinned_session ~= nil and type(rows) == "table" then
+    -- 只有**工作进程**（入口为某个对话自动起的那份）才只报它自己那一条。
+    --
+    -- 原来这里按 pinned_session 判断，结果窗口模式也被过滤成一条：侧栏只剩一个
+    -- 对话，切都没法切（用户说的"连对话都切不了"）。窗口是给人用的，要看全部。
+    local worker = type(host.env) == "function" and host.env("NGU_WORKER") or nil
+    if worker ~= nil and worker ~= "" and pinned_session ~= nil and type(rows) == "table" then
       local only = {}
       for _, row in ipairs(rows) do
         if row.id == pinned_session then only[#only + 1] = row end
