@@ -13,6 +13,7 @@ pub mod lua;
 pub mod net;
 pub mod proc;
 pub mod relay;
+pub mod worker;
 pub mod session_read;
 pub mod sq;
 #[cfg(feature = "gui")]

@@ -340,8 +340,27 @@ fn answer(
         let home = crate::home_dir();
         let route_session = session_of_request(&method, &path, &body);
         if !forwarded_here {
-        if let Some(session) = route_session {
-            if let Some(port) = crate::forward::loopback_port(&home, &session) {
+        if let Some((session, rewritten)) = route_session {
+            // 新对话的 id 是这里补的：请求体也要换成带 id 的那份，工作进程按它建会话。
+            let body = match rewritten {
+                Some(bytes) => bytes,
+                None => body.clone(),
+            };
+            // 这个对话还没有自己的工作进程：给它起一份。
+            //
+            // 不起的话，两个对话都排在入口里跑 —— 入口一次只跑一个回合，
+            // 于是"同时开两个对话"变成排队（用户报的正是这个）。
+            let mut target = crate::forward::loopback_port(&home, &session);
+            if target.is_none() {
+                match crate::worker::ensure(&home, &session) {
+                    Ok(port) => {
+                        eprintln!("[worker] 会话 {session} 起了工作进程 127.0.0.1:{port}");
+                        target = Some(port);
+                    }
+                    Err(why) => eprintln!("[worker] 会话 {session} 起不来：{why}（这一轮留在这里跑）"),
+                }
+            }
+            if let Some(port) = target {
                 eprintln!("[forward] {method} {path} session={session} → 127.0.0.1:{port}");
                 match crate::forward::forward(stream, &method, &path, &body, port) {
                     Ok(()) => eprintln!("[forward] 完成"),
@@ -702,20 +721,47 @@ fn query_of(path: &str, key: &str) -> Option<String> {
 ///   * `POST /api/prompt` —— 请求体里的 `session`
 ///   * `GET /api/sessions/<id>` —— 路径里的 id
 ///   * `GET /api/poll` —— 查询串里的 `session`（界面轮询时带上，前端仍然不知道端口）
-fn session_of_request(method: &str, path: &str, body: &[u8]) -> Option<String> {
+// 新对话的 id：唯一、能放进路径、按时间能排序。
+//
+// 入口要抢先给 id：一条对话一个进程之后，"这一轮属于哪个对话"决定它去哪份进程里跑。
+// 新对话还没有 id —— 不给的话它只能留在入口进程里，而入口一次只跑一个回合，
+// 两个新对话就变成排队（用户报的正是这个）。
+fn new_session_id() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let secs = now.as_secs();
+    let rnd = (now.subsec_nanos() as u64) ^ ((std::process::id() as u64) << 17);
+    format!("s{secs}-{:06x}", rnd & 0xf_ffff)
+}
+
+/// 属于某个对话的请求 → 那个对话的 id。新对话的 id 会补进请求体一并返回。
+fn session_of_request(
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> Option<(String, Option<Vec<u8>>)> {
     let (route, query) = match path.split_once('?') {
         Some((head, rest)) => (head, rest),
         None => (path, ""),
     };
 
     if route == "/api/prompt" && method == "POST" {
-        let value: serde_json::Value = serde_json::from_slice(body).ok()?;
-        return value.get("session").and_then(|v| v.as_str()).map(str::to_string);
+        let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(body) else {
+            return None;
+        };
+        if let Some(id) = value.get("session").and_then(|v| v.as_str()) {
+            return Some((id.to_string(), None));
+        }
+        let id = new_session_id();
+        let object = value.as_object_mut()?;
+        object.insert("session".to_string(), serde_json::Value::String(id.clone()));
+        let rewritten = serde_json::to_vec(&value).ok();
+        return Some((id, rewritten));
     }
 
     if let Some(id) = route.strip_prefix("/api/sessions/") {
         if !id.is_empty() && !id.contains('/') {
-            return Some(id.to_string());
+            return Some((id.to_string(), None));
         }
     }
 
@@ -723,7 +769,7 @@ fn session_of_request(method: &str, path: &str, body: &[u8]) -> Option<String> {
         return query
             .split('&')
             .find_map(|pair| pair.strip_prefix("session="))
-            .map(|value| value.to_string());
+            .map(|value| (value.to_string(), None));
     }
 
     None

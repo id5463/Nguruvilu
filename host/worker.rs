@@ -1,0 +1,104 @@
+//! 每个对话一份内核进程。
+//!
+//! # 为什么
+//!
+//! 入口进程一次只能跑一个回合（`handle_prompt` 阻塞到这一轮结束）。两个对话都留在
+//! 入口里，第二个就只能等第一个跑完 —— 用户说的"没法同时运行两个对话"就是这个。
+//!
+//! 所以：某个对话第一次有请求时，入口给它起一份**独立进程**
+//! （`ngu --serve 127.0.0.1:<port> --session <id>`），把地址写进
+//! `sessions/<id>/endpoint`，之后的请求由 `forward` 转过去。两份进程各跑各的，
+//! 才是"平行"。
+//!
+//! # 进程的归属
+//!
+//! 起完之后就不管了：`setsid` 让它脱离本进程的会话组，入口退出它也不死（这正是
+//! "平级"的意思）。入口只负责"第一次把它叫起来"和记下端口。
+
+use std::io::Write;
+use std::net::{Shutdown, TcpListener, TcpStream};
+
+/// 这个会话的工作进程端口；没有 `endpoint` 就是 None。
+pub fn port_of(home: &std::path::Path, session: &str) -> Option<u16> {
+    crate::forward::loopback_port(home, session)
+}
+
+fn free_port() -> Option<u16> {
+    let listener = TcpListener::bind("127.0.0.1:0").ok()?;
+    let port = listener.local_addr().ok()?.port();
+    drop(listener);
+    Some(port)
+}
+
+fn can_connect(port: u16) -> bool {
+    TcpStream::connect(("127.0.0.1", port)).is_ok()
+}
+
+/// 给这个会话起一份进程，返回它的端口。
+///
+/// 已经有活着的进程就直接返回它（同一个会话只有一份进程：两个进程同时写一个会话
+/// 文件是要出事的）。
+pub fn ensure(home: &std::path::Path, session: &str) -> Result<u16, String> {
+    if session.is_empty() || session.contains('/') || session.contains('\\') || session.contains("..") {
+        return Err("会话 id 不合法".to_string());
+    }
+    if let Some(port) = port_of(home, session) {
+        if can_connect(port) {
+            return Ok(port);
+        }
+        // 记录在但进程没了：清掉旧账，下面重新起。
+        let _ = std::fs::remove_file(home.join("sessions").join(session).join("endpoint"));
+    }
+
+    let port = free_port().ok_or_else(|| "找不到空闲端口".to_string())?;
+    let exe = std::env::current_exe().map_err(|e| format!("取不到自己的路径：{e}"))?;
+
+    let log = home.join(format!("conversation-{session}.log"));
+    let mut command = std::process::Command::new(&exe);
+    command
+        .arg("--serve")
+        .arg(format!("127.0.0.1:{port}"))
+        .arg("--session")
+        .arg(session)
+        .env("NGU_HOME", home.to_string_lossy().to_string())
+        .stdin(std::process::Stdio::null());
+    if let Ok(file) = std::fs::File::create(&log) {
+        if let Ok(err) = file.try_clone() {
+            command.stdout(std::process::Stdio::from(file));
+            command.stderr(std::process::Stdio::from(err));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setsid 是 async-signal-safe 的，且只在 exec 之前调用。
+        unsafe {
+            command.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
+    command.spawn().map_err(|e| format!("起不来：{e}"))?;
+
+    // 等它开始监听（最多 3 秒）。等不到就报错，让调用方回退到本进程跑。
+    for _ in 0..60 {
+        if can_connect(port) {
+            let dir = home.join("sessions").join(session);
+            let _ = std::fs::create_dir_all(&dir);
+            let file = dir.join("endpoint");
+            let text = format!("http://127.0.0.1:{port}/\n");
+            if let Ok(mut handle) = std::fs::File::create(&file) {
+                let _ = handle.write_all(text.as_bytes());
+            }
+            return Ok(port);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    Err("工作进程没能在 3 秒内开始监听".to_string())
+}
+
+/// 只用于让编译器不抱怨未使用的导入。
+pub fn _shutdown(stream: TcpStream) {
+    let _ = stream.shutdown(Shutdown::Both);
+}
