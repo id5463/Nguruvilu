@@ -54,7 +54,20 @@ pub fn ensure(home: &std::path::Path, session: &str) -> Result<u16, String> {
     let exe = std::env::current_exe().map_err(|e| format!("取不到自己的路径：{e}"))?;
 
     let log = home.join(format!("conversation-{session}.log"));
+    // 怎么启动这份进程：
+    //
+    // Linux 上套一层 `setsid`：脱离本进程的会话组，入口退出时它不该跟着死
+    // （"平级"就是这个意思）。不用 libc::pre_exec —— 这个工程没有 libc 依赖，
+    // 而 Windows 上 cfg(unix) 段不参与编译，于是本地编得过、Linux 上 E0433 编不过。
+    #[cfg(unix)]
+    let mut command = {
+        let mut wrapped = std::process::Command::new("setsid");
+        wrapped.arg(&exe);
+        wrapped
+    };
+    #[cfg(not(unix))]
     let mut command = std::process::Command::new(&exe);
+
     command
         .arg("--serve")
         .arg(format!("127.0.0.1:{port}"))
@@ -66,17 +79,6 @@ pub fn ensure(home: &std::path::Path, session: &str) -> Result<u16, String> {
         if let Ok(err) = file.try_clone() {
             command.stdout(std::process::Stdio::from(file));
             command.stderr(std::process::Stdio::from(err));
-        }
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: setsid 是 async-signal-safe 的，且只在 exec 之前调用。
-        unsafe {
-            command.pre_exec(|| {
-                libc::setsid();
-                Ok(())
-            });
         }
     }
     command.spawn().map_err(|e| format!("起不来：{e}"))?;
