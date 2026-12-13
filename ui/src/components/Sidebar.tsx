@@ -76,9 +76,16 @@ function count(s: Session): number {
 }
 
 function stamp(s: Session): number {
+  // 排序用**文件最后写入时间**（内核给的 mtime，秒）。
+  //
+  // 这里以前只认 `updated_at`，而那是会话头里的**创建时间** —— 于是界面把内核
+  // 排好的"最近聊过"又按创建时间重排回去，刚聊的对话永远上不去（用户说的
+  // "近期对话没有置顶"）。
+  if (typeof s.mtime === "number" && s.mtime > 0) return s.mtime * 1000;
   const v: unknown = s.updated_at;
-  const ms = typeof v === 'number' ? v : Date.parse(String(v ?? ''));
-  return Number.isFinite(ms) ? ms : 0;
+  if (typeof v !== "string") return 0;
+  const at = Date.parse(v);
+  return Number.isFinite(at) ? at : 0;
 }
 
 // 按本地零点折算的天号：时钟是 UTC 字符串，分组却要按用户眼里的「今天」

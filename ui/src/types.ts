@@ -218,6 +218,8 @@ export type Session = {
   messages: number
   running: boolean
   updated_at: string
+  /** 会话文件的最后写入时间（秒）。"最后回复时间"就是它。 */
+  mtime?: number
 }
 
 /** 内核 JSONL 里的一条消息，session.read 原样带回来。 */
