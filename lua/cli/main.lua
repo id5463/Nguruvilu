@@ -10,6 +10,42 @@ local M = {}
 -- 放后面的话 publish 里读到的是 nil —— 实测"钉住的进程还是列出全部会话"。
 local pinned_session = nil
 
+-- 这两个函数必须定义在 handle_prompt **之前**：Lua 的 local 只对它之后定义的函数可见。
+-- 第一次写的时候它们落在 handle_prompt 后面，relay_to_front 在那处就是 nil ——
+-- 工作进程的事件一条也没送回前端，而表面上一切正常。
+--- 把"事件往哪儿送"公布出去：只有前端（没钉住会话的那个进程）写。
+---
+--- v1 只有一个进程，事件天然就在一条流里。现在跑回合的是工作进程，它的事件必须
+--- 回到前端那条事件流，浏览器才只连一个地址。这两个文件就是那条回路。
+local function announce_front(port)
+  local ok, err = pcall(function()
+    local token = ("%x%06x"):format(math.floor(os.time()), math.floor(os.clock() * 1e6) % 1000000)
+    host.fs.write(host.home .. "/internal.token", token)
+    host.fs.write(host.home .. "/front.addr", ("127.0.0.1:%d"):format(port))
+  end)
+  if not ok then
+    io.stderr:write("[serve] 公布回灌地址失败: " .. tostring(err) .. "\n")
+  end
+end
+
+--- 把这个事件送回前端那条流。工作进程每轮都调；前端自己不调。
+local function relay_to_front(line)
+  local addr = host.fs.read(host.home .. "/front.addr")
+  local token = host.fs.read(host.home .. "/internal.token")
+  if type(addr) ~= "string" or type(token) ~= "string" then return end
+  addr = addr:gsub("%s+$", "")
+  token = token:gsub("%s+$", "")
+  if addr == "" or token == "" then return end
+  pcall(host.net.request, {
+    method = "POST",
+    url = "http://" .. addr .. "/api/internal/emit",
+    -- headers 是**有序对列表**（host.net.request 的约定），不是映射表：
+    -- 传映射表会被静默忽略，然后 403 —— 事件就悄悄丢了。
+    headers = { { "x-ngu-token", token }, { "content-type", "application/x-ndjson" } },
+    body = line,
+  })
+end
+
 local function need(name)
   local module = package.loaded[name]
   if module == nil then
@@ -729,6 +765,19 @@ function M.handle_prompt(flags, wait_ms)
     refresh = function() tools_for(flags, body.session) end,
     on_event = function(event)
       -- 终端那份由 cli.run 内部渲染，这里只推给浏览器：两处都调会让每行打两遍。
+      -- 会话一开始就把清单推一次。
+      --
+      -- 不推的话，新对话在侧栏里迟迟不出现：handle_prompt 整轮阻塞着 serve 的循环，
+      -- 那个"每 20 圈重推清单"根本排不上队（实测：会话文件第 2 秒就写出来了，
+      -- 清单 8 秒后还是旧的条数）。用户"新开一个对话，几秒后切走"就找不到它了。
+      if type(event) == "table" and event.ev == "session.start" then
+        M.publish()
+      end
+      -- 工作进程：每一条事件都送回前端那条流（v1 里不需要，因为只有一个进程）。
+      if pinned_session ~= nil then
+        local line_ok, line = pcall(host.json_encode, event)
+        if line_ok and type(line) == "string" then relay_to_front(line) end
+      end
       local emit_ok, emit_err = pcall(host.emit, host.json_encode(event))
       if not emit_ok then
         io.stderr:write("[serve] emit 失败: " .. tostring(emit_err))
@@ -762,11 +811,14 @@ function M.serve(flags)
   pinned_session = type(flags.session) == "string" and flags.session ~= "" and flags.session or nil
   local addr = type(flags.serve) == "string" and flags.serve or "127.0.0.1:8765"
   local port = host.serve { addr = addr, dist = flags.dist or "ui/dist" }
+  -- 没钉住会话 = 这个进程是入口：把回灌地址与口令写给工作进程用。
   if not port then
     io.stderr:write("cli.main: 起不了 HTTP 服务 " .. addr)
     io.stderr:write("\n")
     return 1
   end
+  -- 没钉住会话 = 这个进程是入口：公布回灌地址与口令，工作进程照着把事件送回来。
+  if pinned_session == nil then announce_front(port) end
 
   print(("服务在 http://127.0.0.1:%d/"):format(port))
   print("Ctrl+C 结束")

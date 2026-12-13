@@ -242,6 +242,8 @@ pub struct Server {
 impl Server {
     pub fn bind(addr: &str) -> Result<Self> {
         let listener = TcpListener::bind(addr).with_context(|| format!("binding {addr}"))?;
+        // 谁写 front.addr / internal.token：由内核决定（见 cli/main.lua 的 M.serve）。
+        // 放在这里写是错的 —— 每个 `--serve` 进程都会覆盖，工作进程会把自己当地址写进去。
         Ok(Self {
             bus: Arc::new(Bus::default()),
             prompts: Arc::new(Queue::default()),
@@ -302,6 +304,8 @@ fn answer(
 
     let mut length = 0usize;
     let mut forwarded_here = false;
+    /// 原样收下的请求头。回灌端点要读 `x-ngu-token`。
+    let mut headers: Vec<String> = Vec::new();
     loop {
         let mut header = String::new();
         if reader.read_line(&mut header)? == 0 {
@@ -312,6 +316,7 @@ fn answer(
             break;
         }
         let lowered = header.to_ascii_lowercase();
+        headers.push(header.to_string());
         if lowered.starts_with("x-ngu-forwarded:") {
             // 已经是被转发过来的请求：这一层不能再转，否则会无限自转
             // （实测：工作进程读同一个 endpoint，把请求又发给自己，客户端一直等）。
@@ -416,6 +421,36 @@ fn answer(
     }
 
     // 装了哪些包（含启停）。设置页那一栏读它；POST 只排队，改磁盘标记由内核做。
+    // ---- 工作进程把事件回灌到这里 ----
+    //
+    // 一个对话一个进程之后，工作进程的事件必须进前端那一条 `/events` 流：
+    // v1 之所以不用管这件事，是因为它只有一个进程。地址与口令由前端启动时
+    // 写到 home 下（front.addr / internal.token），工作进程读文件拿。
+    if path.split('?').next() == Some("/api/internal/emit") {
+        if method != "POST" {
+            return write_response(stream, 405, "text/plain; charset=utf-8", b"use POST".to_vec());
+        }
+        let want = std::fs::read_to_string(crate::home_dir().join("internal.token")).unwrap_or_default();
+        let want = want.trim().to_string();
+        let got = headers
+            .iter()
+            .find_map(|h| {
+                let lowered = h.to_ascii_lowercase();
+                lowered.strip_prefix("x-ngu-token:").map(|v| v.trim().to_string())
+            })
+            .unwrap_or_default();
+        if want.is_empty() || got != want {
+            return write_response(stream, 403, "text/plain; charset=utf-8", b"no".to_vec());
+        }
+        let text = String::from_utf8_lossy(&body).to_string();
+        for line in text.lines() {
+            if !line.trim().is_empty() {
+                bus.push(line.to_string());
+            }
+        }
+        return write_response(stream, 200, "application/json; charset=utf-8", b"{\"ok\":true}".to_vec());
+    }
+
     if path.split('?').next() == Some("/api/installed") {
         return write_response(stream, 200, "application/json; charset=utf-8", bus.installed());
     }

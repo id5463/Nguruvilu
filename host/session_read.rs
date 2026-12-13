@@ -73,10 +73,32 @@ pub fn read(home: &str, id: &str, tail: Option<usize>) -> Option<SessionRead> {
     }
 
     let total = messages.len();
+    // 按**体积**取，不按条数。
+    //
+    // 按条数（之前是 40 条）会把一段 100 条的对话切成"只给你 40 条"——用户看到的是
+    // "我的对话丢了一大半"。而真正该防的是体积：几十 MB 的内联截图。那些图已经被
+    // 换成占位标记（见 drop_inline_images），所以现在一条消息通常只有几百字节。
+    //
+    // 规则：从最新往回取，直到累计字节到 BUDGET；至少给 MIN_MESSAGES 条。
+    // `tail = Some(0)` 仍然表示"全要"（导出/命令行用）。
+    const BUDGET: usize = 2_000_000;
+    const MIN_MESSAGES: usize = 60;
     let want = match tail {
-        None => DEFAULT_TAIL,
-        Some(0) => total, // 0 = 全要
-        Some(n) => n,
+        Some(0) => total,
+        Some(n) => n.min(total),
+        None => {
+            let mut taken = 0usize;
+            let mut bytes = 0usize;
+            while taken < total && (taken < MIN_MESSAGES || bytes < BUDGET) {
+                let size = messages[total - 1 - taken].to_string().len();
+                if taken >= MIN_MESSAGES && bytes + size > BUDGET {
+                    break;
+                }
+                bytes += size;
+                taken += 1;
+            }
+            taken
+        }
     };
     let start = total.saturating_sub(want);
     let has_more = start > 0;
