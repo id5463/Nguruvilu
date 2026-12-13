@@ -239,6 +239,15 @@ function M.window(flags)
   -- 窗口模式也钉住会话：`ngu --session <id>` 就是"这个对话一个进程 + 一个窗口"。
   -- 和服务器端 `--serve :port --session <id>` 是同一件事，只是这里多开一个窗口。
   pinned_session = type(flags.session) == "string" and flags.session ~= "" and flags.session or nil
+  -- 告诉宿主"这份进程自己就是那个对话"：宿主据此不再把这个对话的请求
+  -- 转给别的工作进程。
+  --
+  -- 不告诉的话：窗口模式（钉住 A）收到 A 的请求时，会再给 A 起一份工作进程，
+  -- 于是同一个对话有两个进程在写，而窗口自己的回合永远不跑（实测：8765 那份
+  -- 起了 63843 那份，然后把自己的请求转发过去）。
+  if pinned_session ~= nil and type(host.setenv) == "function" then
+    pcall(host.setenv, "NGU_PINNED", pinned_session)
+  end
 
   -- 端口必须稳定：界面的 localStorage / 地址栏 hash 是**按 origin** 存的。
   -- 用 :0 让内核每次挑随机端口的话，每次开窗口都是新 origin —— "记住上次那个会话"

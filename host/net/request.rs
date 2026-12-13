@@ -36,6 +36,16 @@ pub struct Response {
 }
 
 pub fn request(req: Request) -> Result<Response> {
+    // 当前线程已经在驱动一个运行时（窗口模式就是这样：tao/tokio 跑在主线程上），
+    // `block_on` 会直接 panic —— "Cannot start a runtime from within a runtime"。
+    //
+    // 实测：只有窗口模式会崩，`--serve` 不会。`net/stream.rs` 早就这样处理了，这里漏了。
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return match std::thread::spawn(move || request(req)).join() {
+            Ok(result) => result,
+            Err(_) => anyhow::bail!("the request thread panicked"),
+        };
+    }
     let runtime = runtime()?;
     let client = client(&req)?;
     let mut attempt = 0;

@@ -339,7 +339,11 @@ fn answer(
     {
         let home = crate::home_dir();
         let route_session = session_of_request(&method, &path, &body);
-        if !forwarded_here {
+        // 这份进程自己就是某个对话（`--serve :port --session <id>` 或窗口模式）：
+        // 那个对话的请求**留在这里跑**，不许再转给别的工作进程 —— 否则同一个对话
+        // 会有两份进程同时写它，而这里这一份永远不跑回合。
+        let pinned = std::env::var("NGU_PINNED").unwrap_or_default();
+        if !forwarded_here && !(route_session.as_ref().map(|(id, _)| *id == pinned).unwrap_or(false)) {
         if let Some((session, rewritten)) = route_session {
             // 新对话的 id 是这里补的：请求体也要换成带 id 的那份，工作进程按它建会话。
             let body = match rewritten {
