@@ -1,6 +1,7 @@
 //! `host.net.stream` — one SSE request, events handed out as they arrive.
 
-use std::sync::OnceLock;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -38,7 +39,105 @@ pub fn stream(
     // callers that build the request themselves set it there, and the ones that
     // pass it separately keep working.
     let idle = idle_timeout.or(req.idle_timeout).unwrap_or(IDLE_SECS);
-    block(run(req, idle, on_event))
+
+    // 事件**不在 HTTP 线程上调回调**，而是先入队、由调用方（Lua 线程）自己取。
+    //
+    // 为什么必须这样：回调要进 Lua，而 Lua 锁正被"正在等这条流"的调用线程握着。
+    // 窗口模式下多一个 WebView2 线程参与调度，谁先抢到锁就变成随机的 —— 一旦
+    // 回调线程先到，它就永久阻塞在 on_event 里，读循环停住，连空闲超时都不可能
+    // 触发（实测：窗口模式两次一次卡死在 thinking×9，什么错都不报）。
+    //
+    // 现在：tokio 线程只管收字节、把事件塞进队列；本线程取出来再调回调 ——
+    // 回调永远在 Lua 线程上，锁竞争消失，空闲超时也照常生效。
+    let shared = Arc::new(Slot::default());
+    let worker = std::thread::Builder::new()
+        .name("ngu-stream".to_string())
+        .spawn({
+            let shared = Arc::clone(&shared);
+            move || {
+                let push = {
+                    let shared = Arc::clone(&shared);
+                    move |event: Event| -> bool {
+                        let mut state = shared.lock();
+                        if state.stopped {
+                            return false;
+                        }
+                        state.queue.push_back(event);
+                        true
+                    }
+                };
+                // 这条线程是新的，没有"当前运行时"，可以安全地 block_on。
+                let result = match runtime() {
+                    Ok(rt) => rt.block_on(run(req, idle, Box::new(push))),
+                    Err(error) => Err(error),
+                };
+                let mut state = shared.lock();
+                state.result = Some(result);
+                state.done = true;
+            }
+        })
+        .context("spawning the stream thread")?;
+
+    // 取事件、在**本线程**上回调。
+    loop {
+        let batch: Vec<Event> = {
+            let mut state = shared.lock();
+            let batch: Vec<Event> = state.queue.drain(..).collect();
+            batch
+        };
+        let mut stop = false;
+        for event in batch {
+            if !on_event(event) {
+                stop = true;
+                break;
+            }
+        }
+        if stop {
+            shared.lock().stopped = true;
+            break;
+        }
+        // 结束条件有两个：流线程正常收尾（done），或者它自己没了（panic）。
+        //
+        // 只看 done 会死循环：线程 panic 时没人置这个标志，调用线程就永远空转 ——
+        // 那正是"卡在 thinking×9、什么错都不报"的第二种形态（实测 4 次里 1 次）。
+        let finished = {
+            let state = shared.lock();
+            (state.done || worker.is_finished()) && state.queue.is_empty()
+        };
+        if finished {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+
+    // 流线程结束（或我们叫它停）之后再取结果：停的时候它会因为 push 返回 false 收尾。
+    if worker.join().is_err() {
+        bail!("the stream thread panicked");
+    }
+    let mut state = shared.lock();
+    match state.result.take() {
+        Some(result) => result,
+        None => bail!("the stream thread ended without a result"),
+    }
+}
+
+#[derive(Default)]
+struct SlotInner {
+    queue: VecDeque<Event>,
+    done: bool,
+    stopped: bool,
+    result: Option<Result<u16>>,
+}
+
+#[derive(Default)]
+struct Slot {
+    inner: Mutex<SlotInner>,
+}
+
+impl Slot {
+    fn lock(&self) -> std::sync::MutexGuard<'_, SlotInner> {
+        self.inner.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
 }
 
 fn block<T: Send + 'static>(
