@@ -61,7 +61,7 @@ local DEFAULTS = {
   -- 查不到模型时假设的窗口。
   fallback_context_window = 32768,
   -- 会话列表取多少条 / 打开会话时前后各取几条。
-  session_list_count = 20,
+  session_list_count = 500,
   session_open_radius = 3,
   -- 下载与装包的超时（秒）。
   download_timeout_secs = 600,

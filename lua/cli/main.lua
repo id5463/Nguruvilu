@@ -245,18 +245,24 @@ function M.window(flags)
   -- 永远失效，表现就是"一开就丢对话"。
   local wanted = type(flags.port) == "number" and flags.port
     or tonumber(flags.port or "") or 8765
+  -- 端口顺延：**必须 pcall**。host.serve 在端口被占用时是抛错（os error 10048），
+  -- 不是返回 nil —— 之前这里没包 pcall，于是"开第二个对话"直接把进程崩掉
+  -- （实测：第二份窗口 stderr = binding 127.0.0.1:8765 ... 10048）。
   local port = nil
-  for _, candidate in ipairs({ wanted, wanted + 1, wanted + 2, 0 }) do
-    port = host.serve { addr = ("127.0.0.1:%d"):format(candidate), dist = flags.dist or "ui/dist" }
-    if port then
+  local last_error = nil
+  for _, candidate in ipairs({ wanted, wanted + 1, wanted + 2, wanted + 3, 0 }) do
+    local ok, got = pcall(host.serve, { addr = ("127.0.0.1:%d"):format(candidate), dist = flags.dist or "ui/dist" })
+    if ok and got then
+      port = got
       if candidate ~= wanted then
-        io.stderr:write(("[ui] 端口 %d 被占用，改用 %d（换端口会让界面忘记上次的会话）\n"):format(wanted, port))
+        io.stderr:write(("[ui] 端口 %d 被占用，改用 %d\n"):format(wanted, port))
       end
       break
     end
+    last_error = got
   end
   if not port then
-    io.stderr:write("cli.main: 起不了 HTTP 服务")
+    io.stderr:write("cli.main: 起不了 HTTP 服务：" .. tostring(last_error))
     io.stderr:write("\n")
     return 1
   end
@@ -273,7 +279,13 @@ function M.window(flags)
   -- 调到过 —— 表现是窗口能打开、界面能点，但发出去的消息永远停在队列里。现在
   -- 主线程自己取消息、跑一轮，和 --serve 那条验过的路一模一样；窗口关掉时
   -- host.window_alive() 变假，循环收摊。
-  host.window(("http://127.0.0.1:%d/"):format(port), "Nguruvilu v2")
+  local target = ("http://127.0.0.1:%d/"):format(port)
+  if type(flags.session) == "string" and flags.session ~= "" then
+    -- 会话 id 写进 URL：多个窗口各开各的端口，origin 不同；只靠 localStorage 会互相
+    -- 覆盖。地址里带 #s=<id> 之后，每个窗口都记得自己那一条对话。
+    target = target .. "#s=" .. flags.session
+  end
+  host.window(target, "Nguruvilu v2")
 
   while host.window_alive and host.window_alive() do
     M.drain_settings(0)
@@ -770,8 +782,12 @@ function M.handle_prompt(flags, wait_ms)
       -- 不推的话，新对话在侧栏里迟迟不出现：handle_prompt 整轮阻塞着 serve 的循环，
       -- 那个"每 20 圈重推清单"根本排不上队（实测：会话文件第 2 秒就写出来了，
       -- 清单 8 秒后还是旧的条数）。用户"新开一个对话，几秒后切走"就找不到它了。
-      if type(event) == "table" and event.ev == "session.start" then
-        M.publish()
+      -- 会话开始**和**结束都推一次清单：侧栏的标题、时间、"最近聊过"都要立刻动，
+      -- 之前只在开始时推，回合结束后那个对话仍停在旧位置（用户说"刷新不及时"）。
+      if type(event) == "table" then
+        if event.ev == "session.start" or event.ev == "session.end" or event.ev == "turn.end" then
+          M.publish()
+        end
       end
       -- 工作进程：每一条事件都送回前端那条流（v1 里不需要，因为只有一个进程）。
       if pinned_session ~= nil then

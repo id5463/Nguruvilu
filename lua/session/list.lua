@@ -125,14 +125,19 @@ function M.list(home)
         title = title_of(lines),
         messages = entry.size > 0 and math.max(1, math.floor(entry.size / 320)) or 0,
         running = host.fs.exists(root .. "/" .. id .. ".lock"),
+        -- 排序按**文件最后写入时间**：那才是"最后回复的时间"。
+        -- 以前用 header.updated_at，而 header 只在建会话时写一次，于是一条刚聊过的
+        -- 会话会被排到很早的位置（用户说的"排序有问题"就是这个）。
+        mtime = entry.mtime or 0,
         updated_at = stamp(header.updated_at or header.created_at),
       }
     end
   end
 
   table.sort(sessions, function(a, b)
-    if a.updated_at ~= b.updated_at then
-      return a.updated_at > b.updated_at
+    -- 最后写入时间优先；同一秒内再按 id 兜底，保证两次读的顺序一样。
+    if (a.mtime or 0) ~= (b.mtime or 0) then
+      return (a.mtime or 0) > (b.mtime or 0)
     end
     return a.id > b.id
   end)
