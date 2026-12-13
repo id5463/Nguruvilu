@@ -37,6 +37,20 @@ pub fn loopback_port(home: &Path, session: &str) -> Option<u16> {
     if port == 0 {
         return None;
     }
+    // 这个端口还活着吗？
+    //
+    // `endpoint` 是"谁在服务这个对话"的便条，进程死了便条不会自己消失。之前不查
+    // 活不活：转发到一个死端口 → 客户端拿到空响应（浏览器 "Failed to fetch"），
+    // 整个对话打不开。实测就是这么坏的（几个测试留下的死端口）。
+    let ok = std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        std::time::Duration::from_millis(120),
+    )
+    .is_ok();
+    if !ok {
+        let _ = std::fs::remove_file(home.join("sessions").join(session).join("endpoint"));
+        return None;
+    }
     Some(port)
 }
 

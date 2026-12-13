@@ -839,6 +839,11 @@ local publish_tick = 0
 
 function M.serve(flags)
   pinned_session = type(flags.session) == "string" and flags.session ~= "" and flags.session or nil
+  -- 钉住的 serve 进程（工作进程自己）也告诉宿主"我就是那个对话"：
+  -- 不告诉的话，它收到自己会话的请求会再起一份工作进程 —— 能无限套。
+  if pinned_session ~= nil and type(host.setenv) == "function" then
+    pcall(host.setenv, "NGU_PINNED", pinned_session)
+  end
   local addr = type(flags.serve) == "string" and flags.serve or "127.0.0.1:8765"
   local port = host.serve { addr = addr, dist = flags.dist or "ui/dist" }
   -- 没钉住会话 = 这个进程是入口：把回灌地址与口令写给工作进程用。
