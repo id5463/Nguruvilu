@@ -181,6 +181,9 @@ export function App() {
             if (ev.ev !== 'session.start' || !waiting.current) return;
             active.current = ev.session;
             dispatch({ t: 'session', session: ev.session });
+            // 新对话一开就刷侧栏：后端在 session.start 时会重推清单，这里立刻取一次，
+            // 否则"刚开的对话"要等回合结束才出现在列表里。
+            void refresh();
           } else if (ev.session !== active.current) {
             return;
           }

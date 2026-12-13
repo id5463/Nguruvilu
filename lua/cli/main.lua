@@ -818,7 +818,15 @@ function M.serve(flags)
     return 1
   end
   -- 没钉住会话 = 这个进程是入口：公布回灌地址与口令，工作进程照着把事件送回来。
-  if pinned_session == nil then announce_front(port) end
+  if pinned_session == nil then
+    announce_front(port)
+    -- 告诉宿主"我就是入口"：relay 用它挡掉"入口把自己的事件 POST 给自己"。
+    if type(host.setenv) == "function" then
+      pcall(host.setenv, "NGU_FRONT_ADDR", ("127.0.0.1:%d"):format(port))
+    end
+  end
+  -- 工作进程不再自己发：事件回灌由宿主（host/relay.rs）在 emit 处入队，
+  -- 后台线程批量发 —— 文本增量发生在模型流式回调里，那里不能做阻塞请求。
 
   print(("服务在 http://127.0.0.1:%d/"):format(port))
   print("Ctrl+C 结束")

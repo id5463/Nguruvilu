@@ -65,7 +65,18 @@ local function session_of(opts, get)
   if type(given) ~= "string" or given == "" then
     error(("cli.run: session 要么是会话 id，要么是会话表，收到 %s"):format(type(given)), 3)
   end
-  return module.load(given)
+    local found, loaded_session = pcall(module.load, given)
+    if found and type(loaded_session) == "table" then return loaded_session end
+    -- 这个 id 还没有会话文件：建一个用这个 id 的会话。
+    --
+    -- 一条对话一个进程之后，入口会把"这条对话的请求"转给它自己的进程；如果这是
+    -- 一条新对话，那个进程手里只有一个 id，文件还不存在。这里直接报错的话，新对话
+    -- 在它自己的进程里永远开不起来（实测：`session.load: 没有会话 relay-test-2`）。
+    local made, err = module.new { model = get("model"), id = given }
+    if not made then
+      error(("cli.run: 建不了会话 %s：%s"):format(given, tostring(err)), 3)
+    end
+    return made
 end
 
 -- 宿主没有 isatty。Windows 上管道和重定向都是可 seek 的文件，"seek 到末尾拿到长度"

@@ -45,7 +45,12 @@ function M.new(opts)
   -- 只取一次时钟：id 的时间戳和 created_at 差一秒，会话就会显得"创建于上一秒"。
   local ms = now_ms()
   local created_at = iso(ms)
-  local id = new_id(ms)
+  -- 调用方可以指定 id：一条对话一个进程时，入口转过来的请求里带的就是那个 id
+  -- （seed 生成、界面已经在用的那个），必须沿用它，否则界面找不到自己刚开的对话。
+  local id = opts.id
+  if type(id) ~= "string" or id == "" or id:find("[/\\]") or id:find("%.%.") then
+    id = new_id(ms)
+  end
   local cwd = opts.cwd
 
   local dir = sessions_dir()
