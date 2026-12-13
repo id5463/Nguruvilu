@@ -294,6 +294,13 @@ function M.window(flags)
     -- 覆盖。地址里带 #s=<id> 之后，每个窗口都记得自己那一条对话。
     target = target .. "#s=" .. flags.session
   end
+  -- 窗口模式 = 自成一体：所有对话都在这份进程里跑，不再给每个对话派生进程。
+  --
+  -- 不标记的话，宿主会给"每打开的一个对话"起一份工作进程（那是给服务器入口用的
+  -- 逻辑）—— 实测用户双击打开后，每点一个对话就多一个 ngu.exe，"桌面特别乱"。
+  if type(host.setenv) == "function" then
+    pcall(host.setenv, "NGU_SELF_CONTAINED", "1")
+  end
   host.window(target, "Nguruvilu v2")
 
   while host.window_alive and host.window_alive() do
