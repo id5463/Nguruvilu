@@ -144,9 +144,7 @@ export function App() {
   const active = useRef('');
   // 当前清单的引用：认领 session.start 时要排除"清单里已有的会话"（那是别人的）。
   const listRef = useRef<Session[]>([]);
-  // 每个会话最近一次的界面状态（含正在流式的那条）。切回来时用它，
-  // 否则要等会话文件落盘 —— 而文件是每一步结束才写的，正在流式的正文会"消失"。
-  const stateCache = useRef(new Map<string, { messages: ChatMessage[]; running: boolean }>());
+
   listRef.current = list;
   // 只有我们自己发过消息时才认领 session.start：子代理也在同一路事件流上跑
   const waiting = useRef(false);
@@ -242,12 +240,6 @@ export function App() {
     const timer = setInterval(() => { void refresh() }, 2000);
     return () => clearInterval(timer);
   }, [refresh]);
-  // 每次界面状态变化都记一份（按会话 id）。
-  useEffect(() => {
-    if (state.session) {
-      stateCache.current.set(state.session, { messages: state.messages, running: state.running });
-    }
-  }, [state.session, state.messages, state.running]);
 
   const fail = useCallback((e: unknown) => {
     waiting.current = false;
@@ -278,13 +270,13 @@ export function App() {
       .then((read) => {
         active.current = id;
         const listed = listRef.current.find((one) => one.id === id);
-        const cached = stateCache.current.get(id);
-        // 正在跑 + 有缓存 → 用缓存：文件里没有正在流式的正文，切回来会被"清空"。
-        const live = listed?.running === true && cached !== undefined && cached.messages.length >= (read.messages?.length ?? 0);
+        // 一律用文件读回来的（`session.read` 现在会把 sessions/<id>/partial.json
+        // 里那条"正在流式"的消息合并进来）—— 单一真相，切走再切回来、刷新、
+        // 换一台设备读到的都一样，不靠界面内存。
         dispatch({
           t: 'load',
           session: id,
-          messages: live ? cached.messages : hydrate(read),
+          messages: hydrate(read),
           running: listed?.running === true,
         });
         setWindow({ total: read.total ?? read.messages.length, loaded: read.messages.length });

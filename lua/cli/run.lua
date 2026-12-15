@@ -146,7 +146,50 @@ local function execute(opts)
   -- `quiet` 是给 `--json` 用的：stdout 已经被事件流占满，再往里写一行给人看的
   -- 排版，就把那行 JSON 劈成两半了。
   local given = opts.on_event
+
+  -- 正在流式的内容也落盘：sessions/<id>/partial.json。
+  --
+  -- 会话文件是"每一步结束"才追加的，所以正在吐出来的那段只活在内存里 ——
+  -- 切走再切回来（或刷新、或换一台设备看）就没了，看着像"工作被终止"。
+  -- 界面以前靠内存缓存补这段，那是权宜之计：换个客户端就没有。写进文件，
+  -- 谁读都对。每 ~400ms 落一次，别为了流式把磁盘打满。
+  local live_text, live_thinking = "", ""
+  local live_at = 0
+  local partial_path = host.home .. "/sessions/" .. session.id .. "/partial.json"
+  local partial_dir = host.home .. "/sessions/" .. session.id
+  local dir_ready = false
+  local function flush_partial()
+    if live_text == "" and live_thinking == "" then return end
+    -- 新会话的 sessions/<id>/ 目录可能还不存在（只有写设置或 endpoint 时才建），
+    -- 直接写会静默失败 —— 实测服务器上 partial.json 一直不出现，本地因为目录早就有。
+    if not dir_ready and type(host.fs.mkdirp) == "function" then
+      pcall(host.fs.mkdirp, partial_dir)
+      dir_ready = true
+    end
+    local ok, text = pcall(host.json_encode, {
+      text = live_text, thinking = live_thinking, at = os.time(),
+    })
+    if ok and type(text) == "string" then pcall(host.fs.write, partial_path, text) end
+  end
+  local function clear_partial()
+    if host.fs.exists(partial_path) then pcall(host.fs.remove, partial_path) end
+  end
+
   local events = function(ev)
+    if type(ev) == "table" then
+      if ev.ev == "text" and type(ev.delta) == "string" then
+        live_text = live_text .. ev.delta
+      elseif ev.ev == "thinking" and type(ev.delta) == "string" then
+        live_thinking = live_thinking .. ev.delta
+      elseif ev.ev == "session.end" then
+        clear_partial()
+      end
+      local now = os.clock()
+      if now - live_at > 0.4 then
+        live_at = now
+        flush_partial()
+      end
+    end
     if type(given) == "function" then
       given(ev)
     end
@@ -170,6 +213,7 @@ local function execute(opts)
   events { ev = "session.start", session = session.id, model = session.model }
   local code = turns(session, prompt, opts, get, events)
   events { ev = "session.end", session = session.id }
+  clear_partial()
   return code
 end
 

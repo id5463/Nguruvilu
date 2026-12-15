@@ -72,6 +72,29 @@ pub fn read(home: &str, id: &str, tail: Option<usize>) -> Option<SessionRead> {
         messages.push(record);
     }
 
+    // 正在流式的那一条：内核每 ~400ms 把它写到 sessions/<id>/partial.json。
+    //
+    // 会话文件是"每一步结束"才追加的，所以不合并这个的话，切走再切回来（或刷新、
+    // 换设备）就看不到正在输出的正文 —— 看着像"工作被终止"。写进文件是单一真相：
+    // 任何客户端读到的都一样，不靠界面内存缓存。
+    if let Ok(text) = std::fs::read_to_string(Path::new(home).join("sessions").join(id).join("partial.json")) {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+            let body = value.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            let thinking = value.get("thinking").and_then(|v| v.as_str()).unwrap_or("");
+            if !body.is_empty() || !thinking.is_empty() {
+                let mut live = serde_json::Map::new();
+                live.insert("id".to_string(), serde_json::Value::String("live".to_string()));
+                live.insert("role".to_string(), serde_json::Value::String("assistant".to_string()));
+                live.insert("content".to_string(), serde_json::Value::String(body.to_string()));
+                if !thinking.is_empty() {
+                    live.insert("reasoning".to_string(), serde_json::Value::String(thinking.to_string()));
+                }
+                live.insert("live".to_string(), serde_json::Value::Bool(true));
+                messages.push(serde_json::Value::Object(live));
+            }
+        }
+    }
+
     let total = messages.len();
     // 按**体积**取，不按条数。
     //
