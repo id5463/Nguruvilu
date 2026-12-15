@@ -69,8 +69,14 @@ pub fn forward(
 
     // 请求头只给最小的那几个：Host 换成工作进程，Connection: close 让对面读全就关，
     // 这样我们这边 copy 到 EOF 就是完整回应，不需要解析分块。
+    // `x-ngu-front` 告诉对端"这份请求是谁转的" —— 它的事件要回给这一份，
+    // 不是回给 home 下那个会被后起程序覆盖的 front.addr。
+    let front = client
+        .local_addr()
+        .map(|a| format!("127.0.0.1:{}", a.port()))
+        .unwrap_or_default();
     let head = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Ngu-Forwarded: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Ngu-Forwarded: 1\r\nX-Ngu-Front: {front}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     upstream.write_all(head.as_bytes())?;

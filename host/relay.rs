@@ -37,15 +37,38 @@ fn cell() -> &'static Mutex<Option<Relay>> {
     RELAY.get_or_init(|| Mutex::new(None))
 }
 
+/// 最近一次"谁把请求转过来的"。
+///
+/// 一个 home 只有一个 `front.addr` 文件 —— 开两份程序（两个窗口/两个地址）时，
+/// 后起的那份会把它覆盖掉，于是前一份的界面永远收不到事件（实测：从第一份发消息，
+/// 第一份流里 0 条，第二份收到全部）。所以回灌地址要**跟着请求走**：
+/// 转发时带上 `x-ngu-front`，收到谁转的，就回给谁。
+static FRONT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+/// 记下"这份请求是哪个入口转过来的"。
+pub fn set_front(addr: &str) {
+    let cell = FRONT.get_or_init(|| Mutex::new(None));
+    let mut slot = cell.lock().unwrap_or_else(|p| p.into_inner());
+    *slot = Some(addr.trim().to_string());
+}
+
+fn dynamic_front() -> Option<String> {
+    let cell = FRONT.get_or_init(|| Mutex::new(None));
+    cell.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
 fn home() -> PathBuf {
     crate::home_dir()
 }
 
 /// 本进程是不是"入口"。入口不写 front.addr 给自己，这里再挡一次自指。
 fn target() -> Option<(String, String)> {
-    let addr = std::fs::read_to_string(home().join("front.addr")).ok()?;
+    // 优先用"谁转的请求"（多窗口时按窗口回），没有才退回 front.addr 文件。
+    let addr = match dynamic_front() {
+        Some(addr) if !addr.is_empty() => addr,
+        _ => std::fs::read_to_string(home().join("front.addr")).ok()?.trim().to_string(),
+    };
     let token = std::fs::read_to_string(home().join("internal.token")).ok()?;
-    let addr = addr.trim().to_string();
     let token = token.trim().to_string();
     if addr.is_empty() || token.is_empty() {
         return None;
@@ -61,7 +84,7 @@ fn target() -> Option<(String, String)> {
 fn ensure() -> Option<&'static Mutex<Option<Relay>>> {
     let mut slot = cell().lock().unwrap_or_else(|p| p.into_inner());
     if slot.is_none() {
-        let (addr, token) = target()?;
+        // 地址和口令**不在这里捕获**：可能随时换（多窗口时按请求来源回）。
         let (tx, rx) = mpsc::channel::<String>();
         std::thread::Builder::new()
             .name("ngu-relay".to_string())
@@ -86,6 +109,10 @@ fn ensure() -> Option<&'static Mutex<Option<Relay>>> {
                     // 之前这里 `let _ = post(...)`：一次失败整批（往往是一整段流式增量）
                     // 就没了。实测入口流里只有 session.start/tool/turn.end 这些稀疏事件，
                     // 所有 text/thinking 全丢 —— 界面看起来"必须刷新才有新消息"。
+                    let Some((addr, token)) = target() else {
+                        eprintln!("[relay] 这一批 {} 条没有可用的入口", body.lines().count());
+                        continue;
+                    };
                     let mut ok = false;
                     for attempt in 0..4 {
                         if post(&addr, &token, &body).is_ok() {

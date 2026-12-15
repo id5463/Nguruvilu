@@ -317,6 +317,11 @@ fn answer(
         }
         let lowered = header.to_ascii_lowercase();
         headers.push(header.to_string());
+        // 这份请求是谁转来的（哪个入口/窗口）→ 事件就回给它。
+        // 多窗口时 home 下那个 front.addr 会被后起的程序覆盖，不能只信它。
+        if let Some(value) = lowered.strip_prefix("x-ngu-front:") {
+            crate::relay::set_front(value.trim());
+        }
         if lowered.starts_with("x-ngu-forwarded:") {
             // 已经是被转发过来的请求：这一层不能再转，否则会无限自转
             // （实测：工作进程读同一个 endpoint，把请求又发给自己，客户端一直等）。
