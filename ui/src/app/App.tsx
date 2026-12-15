@@ -20,7 +20,7 @@ import { apply as applyTheme } from './theme';
 /** 内核事件之外，界面自己要做的事：放一条用户消息、换会话、截断重写。 */
 type Action =
   | { t: 'ev'; ev: Ev } | { t: 'say'; id: string; text: string }
-  | { t: 'session'; session: string } | { t: 'load'; session: string; messages: ChatMessage[] }
+  | { t: 'session'; session: string } | { t: 'load'; session: string; messages: ChatMessage[]; running?: boolean }
   | { t: 'cut'; id: string } | { t: 'fail'; message: string }
   | { t: 'idle' } | { t: 'reset' };
 
@@ -122,7 +122,9 @@ const run = (state: ChatState, action: Action): ChatState => {
         messages: [...state.messages, { id: action.id, role: 'user', text: action.text }] };
     case 'session':
       return state.session === action.session ? state : { ...state, session: action.session };
-    case 'load': return { session: action.session, messages: action.messages, running: false };
+    // 切回一个还在跑的对话时，界面要知道它还在跑 —— 以前 load 无条件把 running
+    // 设成 false，于是「切一下再切回来」看着就像工作被终止了（用户报的正是这个）。
+    case 'load': return { session: action.session, messages: action.messages, running: action.running === true };
     case 'cut': {
       const at = state.messages.findIndex((message) => message.id === action.id);
       if (at < 0) return state;
@@ -142,6 +144,9 @@ export function App() {
   const active = useRef('');
   // 当前清单的引用：认领 session.start 时要排除"清单里已有的会话"（那是别人的）。
   const listRef = useRef<Session[]>([]);
+  // 每个会话最近一次的界面状态（含正在流式的那条）。切回来时用它，
+  // 否则要等会话文件落盘 —— 而文件是每一步结束才写的，正在流式的正文会"消失"。
+  const stateCache = useRef(new Map<string, { messages: ChatMessage[]; running: boolean }>());
   listRef.current = list;
   // 只有我们自己发过消息时才认领 session.start：子代理也在同一路事件流上跑
   const waiting = useRef(false);
@@ -237,6 +242,13 @@ export function App() {
     const timer = setInterval(() => { void refresh() }, 2000);
     return () => clearInterval(timer);
   }, [refresh]);
+  // 每次界面状态变化都记一份（按会话 id）。
+  useEffect(() => {
+    if (state.session) {
+      stateCache.current.set(state.session, { messages: state.messages, running: state.running });
+    }
+  }, [state.session, state.messages, state.running]);
+
   const fail = useCallback((e: unknown) => {
     waiting.current = false;
     dispatch({ t: 'fail', message: reasonOf(e) });
@@ -265,7 +277,16 @@ export function App() {
     openSession(id, tail)
       .then((read) => {
         active.current = id;
-        dispatch({ t: 'load', session: id, messages: hydrate(read) });
+        const listed = listRef.current.find((one) => one.id === id);
+        const cached = stateCache.current.get(id);
+        // 正在跑 + 有缓存 → 用缓存：文件里没有正在流式的正文，切回来会被"清空"。
+        const live = listed?.running === true && cached !== undefined && cached.messages.length >= (read.messages?.length ?? 0);
+        dispatch({
+          t: 'load',
+          session: id,
+          messages: live ? cached.messages : hydrate(read),
+          running: listed?.running === true,
+        });
         setWindow({ total: read.total ?? read.messages.length, loaded: read.messages.length });
         // 刷新后要能回到这个会话：存 id，也写进地址栏（方便收藏/分享）。
         try {
