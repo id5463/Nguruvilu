@@ -9,6 +9,8 @@ export type ChatStreamProps = {
   running: boolean;
   /** 当前会话 id：消息级插槽要把它交给包（包可以用 scope 只给某个对话挂东西）。 */
   session?: string | null;
+  /** 当前会话启用了哪些包（消息级插槽也按它过滤）。 */
+  packs?: string[];
   onBranch?: (messageId: string) => void;
   /** 这个会话一共多少条、已加载多少条。两者不等就在顶部提示"还能往上看"。 */
   total?: number;
@@ -91,6 +93,7 @@ export default function ChatStream({
   messages,
   running,
   session,
+  packs,
   onBranch,
   total = 0,
   loaded = 0,
@@ -206,6 +209,7 @@ export default function ChatStream({
                   ctx={{
                     // 会话也带过去：包可以用 scope 只给某个对话挂东西。
                     session: session ?? undefined,
+                    packs: packs,
                     message: {
                       id: message.id,
                       role: message.role,

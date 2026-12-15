@@ -221,6 +221,8 @@ export type Session = {
   updated_at: string
   /** 会话文件的最后写入时间（秒）。"最后回复时间"就是它。 */
   mtime?: number
+  /** 这个对话自己点名的包；没有就是"按全局"。 */
+  packs?: string[]
 }
 
 /** 内核 JSONL 里的一条消息，session.read 原样带回来。 */

@@ -30,7 +30,8 @@ export function Slot({ name, style, className, ctx, only }: {
   // 插件会把用户正在点的东西反复拆掉。
   // 参与判断的还有**会话**：插槽里哪些东西可见是按会话过滤的（`scope`），
   // 切对话就得重挂一次 —— 这是"每对话一套控制面板"的实现方式，不是换插槽。
-  const key = `${ctx?.session ?? ''}|${ctx?.message?.id ?? ''}|${typeof only === 'number' ? only : 'all'}`;
+  const packKey = (ctx?.packs ?? []).join(',')
+  const key = `${ctx?.session ?? ''}|${packKey}|${ctx?.message?.id ?? ''}|${typeof only === 'number' ? only : 'all'}`;
 
   useEffect(() => {
     const host = ref.current;

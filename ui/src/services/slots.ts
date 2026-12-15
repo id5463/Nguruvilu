@@ -20,6 +20,8 @@ export type SlotContext = {
   message?: { id: string; role: string; text?: string; name?: string }
   /** 当前会话 id，消息级插槽里通常也要它。 */
   session?: string
+  /** 当前会话启用了哪些包（会话自己点名的）；没有就是"按全局"。 */
+  packs?: string[]
 }
 
 export type Mount = (host: HTMLElement, ctx?: SlotContext) => void | (() => void)
@@ -57,21 +59,32 @@ export type RegisterOptions = {
   scope?: string
 }
 
-/** `scope` 说的是不是"这个对话"。`global`/缺省 对所有对话都成立。 */
-export function scoped(entry: Entry, session: string | undefined): boolean {
+/**
+ * 这份贡献在这个对话里该不该画。
+ *
+ * 规则（按顺序）：
+ *   1. 显式 `scope: 'session:<id>'` —— 只给那个对话（逃生口，一般不用写）
+ *   2. `owner` 是包（`pack:<包名>`）—— 看**这个对话启用了哪些包**
+ *   3. 其它（壳自己的、没点名的）—— 一律画
+ *
+ * 注意包**不需要知道会话 id**：它照常 register，作用域由"会话点名了哪些包"决定。
+ */
+export function scoped(entry: Entry, session: string | undefined, packs?: string[]): boolean {
   const scope = entry.scope
-  if (scope === undefined || scope === '' || scope === 'global') return true
-  if (scope.startsWith('session:')) {
+  if (scope !== undefined && scope !== '' && scope !== 'global' && scope.startsWith('session:')) {
     if (session === undefined || session === '') return false
     return scope.slice("session:".length) === session
   }
-  // 不认识的写法当全局：宁可多显示，也不要让包的 UI 凭空消失。
+  // 包的贡献：会话点名的包列表里没有它，就不画。
+  if (entry.owner.startsWith('pack:') && Array.isArray(packs)) {
+    const name = entry.owner.slice('pack:'.length)
+    return packs.indexOf(name) >= 0
+  }
   return true
 }
-
 /** 某个插槽里**对这个对话**可见的贡献。 */
-export function visible(name: string, session: string | undefined): Entry[] {
-  return (registry.get(name) ?? []).filter((entry) => scoped(entry, session))
+export function visible(name: string, session: string | undefined, packs?: string[]): Entry[] {
+  return (registry.get(name) ?? []).filter((entry) => scoped(entry, session, packs))
 }
 
 const registry = new Map<string, Entry[]>()
@@ -90,6 +103,9 @@ function announce(name: string): void {
   }
 }
 const hosts = new Map<string, Set<HTMLElement>>()
+// 每个容器挂进来时用的 ctx（会话 / 点名了哪些包）。后到的注册要靠它判断该不该补挂 ——
+// 不记的话，register 里的"给已有容器补挂"会绕过 visible()，过滤等于没做。
+const hostCtx = new WeakMap<HTMLElement, SlotContext | undefined>()
 // 每个容器里已经挂了哪些，卸载时按容器清。WeakMap 而不是 Map：容器被丢掉时
 // 这份记录也该一起走。
 const mounted = new WeakMap<HTMLElement, Array<() => void>>()
@@ -122,13 +138,15 @@ export function mountInto(
   const set = hosts.get(name) ?? new Set<HTMLElement>()
   set.add(host)
   hosts.set(name, set)
+  hostCtx.set(host, ctx)
   // 只挂"对这个对话可见"的贡献；`only` 的序号也按过滤后的顺序算，
   // 这样设置页给每个包开的分区仍然一一对应。
-  const all = visible(name, ctx?.session)
+  const all = visible(name, ctx?.session, ctx?.packs)
   const picked = typeof only === 'number' ? all.slice(only, only + 1) : all
   for (const entry of picked) attach(host, entry, ctx)
   return () => {
     set.delete(host)
+    hostCtx.delete(host)
     for (const cleanup of mounted.get(host) ?? []) {
       try { cleanup() } catch { /* 卸载失败不该挡住别的 */ }
     }
@@ -160,9 +178,14 @@ export function register(
   list.push(entry)
   registry.set(name, list)
   announce(name)
-  // 已经挂着的容器补挂上这一条。带 only 的容器按序号挑，补挂会按新序号重算，
-  // 所以这里交给调用方（Slot 用 key 重挂）而不是猜。
-  for (const host of hosts.get(name) ?? []) attach(host, entry)
+  // 已经挂着的容器补挂上这一条 —— 但**只挂给看得见它的容器**。
+  //
+  // 这里以前无条件 attach，绕过了按会话/包的过滤：先挂容器、后注册包时，
+  // "这个对话没启用这个包"就拦不住了（实测就是这样漏的）。
+  for (const host of hosts.get(name) ?? []) {
+    const ctx = hostCtx.get(host)
+    if (scoped(entry, ctx?.session, ctx?.packs)) attach(host, entry, ctx)
+  }
   return () => {
     const current = registry.get(name) ?? []
     const at = current.indexOf(entry)

@@ -310,6 +310,11 @@ export function App() {
     openRef.current(id, Math.min(window_.loaded + 40, window_.total || window_.loaded + 40));
   }, [window_]);
 
+  // 当前对话自己点名的包（没有就是 undefined → 按全局，不做过滤）。
+  // 插槽靠它决定"哪些包的 UI 该在这个对话出现" —— 包不用知道会话 id。
+  const activePacks = state.session
+    ? list.find((one) => one.id === state.session)?.packs
+    : undefined;
   const title = state.session
     ? list.find((one) => one.id === state.session)?.title || state.session
     : '新对话';
@@ -322,18 +327,18 @@ export function App() {
       title={title}
       sidebar={
         <>
-          <Slot name="sidebar.header" ctx={{ session: state.session ?? undefined }} />
+          <Slot name="sidebar.header" ctx={{ session: state.session ?? undefined, packs: activePacks }} />
           <Sidebar
             sessions={list}
             active={state.session || null}
             onOpen={open}
             onNew={fresh}
           />
-          <Slot name="sidebar.footer" ctx={{ session: state.session ?? undefined }} />
+          <Slot name="sidebar.footer" ctx={{ session: state.session ?? undefined, packs: activePacks }} />
           <Build />
         </>
       }
-      details={panelFilled ? <Slot name="panel" ctx={{ session: state.session ?? undefined }} style={{ height: '100%' }} /> : undefined}
+      details={panelFilled ? <Slot name="panel" ctx={{ session: state.session ?? undefined, packs: activePacks }} style={{ height: '100%' }} /> : undefined}
       actions={
         <button type="button" style={S.action} title="设置（模型、密钥、压缩、主题）" onClick={() => setSettingsOpen(true)}>
           <span aria-hidden="true">⚙</span> 设置
@@ -342,10 +347,11 @@ export function App() {
       overlay={<Settings open={settingsOpen} onClose={() => setSettingsOpen(false)} session={state.session || ''} />}
       main={
         <>
-          <Slot name="main.above" ctx={{ session: state.session ?? undefined }} />
+          <Slot name="main.above" ctx={{ session: state.session ?? undefined, packs: activePacks }} />
           {hint !== '' && <div role="status" style={S.banner}>{hint}</div>}
           <ChatStream
           session={state.session}
+          packs={activePacks}
             messages={visible(state.messages)}
             running={state.running}
             onBranch={cut}
@@ -355,13 +361,13 @@ export function App() {
           />
           {state.error !== undefined && <div role="alert" style={S.error}>{state.error}</div>}
           <div style={S.composer}>
-            <Slot name="composer.above" ctx={{ session: state.session ?? undefined }} />
+            <Slot name="composer.above" ctx={{ session: state.session ?? undefined, packs: activePacks }} />
             <Composer
               onSend={send}
               onCancel={stop}
               running={state.running}
             />
-            <Slot name="composer.below" ctx={{ session: state.session ?? undefined }} />
+            <Slot name="composer.below" ctx={{ session: state.session ?? undefined, packs: activePacks }} />
           </div>
         </>
       }

@@ -94,6 +94,17 @@ local function header_of(lines)
   end
 end
 
+-- 这个会话自己点名的包列表；没有覆盖文件返回 nil。
+local function session_packs(root, id)
+  local ok, text = pcall(host.fs.read, root .. "/" .. id .. "/settings.json")
+  if not ok or type(text) ~= "string" or text == "" then return nil end
+  local decoded, value = pcall(host.json_decode, text)
+  if not decoded or type(value) ~= "table" then return nil end
+  if type(value.packs) ~= "table" then return nil end
+  local out = {}
+  for _, name in ipairs(value.packs) do out[#out + 1] = tostring(name) end
+  return out
+end
 function M.list(home)
   local base = home or host.home
   if type(base) ~= "string" or base == "" then
@@ -129,6 +140,10 @@ function M.list(home)
         -- 以前用 header.updated_at，而 header 只在建会话时写一次，于是一条刚聊过的
         -- 会话会被排到很早的位置（用户说的"排序有问题"就是这个）。
         mtime = entry.mtime or 0,
+        -- 这个对话自己点名的包（sessions/<id>/settings.json 的 packs）。
+        -- 界面靠它决定"哪些包的 UI 该在这个对话显示" —— 包不用自己写会话 id。
+        -- 没有覆盖文件时是 nil，表示"按全局"，界面这时不做过滤。
+        packs = session_packs(root, id),
         updated_at = stamp(header.updated_at or header.created_at),
       }
     end

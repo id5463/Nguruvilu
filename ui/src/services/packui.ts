@@ -61,7 +61,8 @@ function addPanel(pack: PackUi): void {
     frame.style.cssText = 'width:100%;height:100%;border:0;background:transparent;display:block';
     host.appendChild(frame);
     return () => frame.remove();
-  }, `pack:${pack.dir ?? pack.id}`);
+  // owner 用**包名**（不是目录名）：目录带版本号，而"会话点名了哪些包"用的是包名。
+  }, `pack:${pack.id}`);
 }
 
 /**
