@@ -12,6 +12,7 @@ pub mod http;
 pub mod lua;
 pub mod net;
 pub mod proc;
+pub mod procs;
 pub mod relay;
 pub mod worker;
 pub mod session_read;

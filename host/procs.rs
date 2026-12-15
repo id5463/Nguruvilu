@@ -1,0 +1,111 @@
+//! 管理端的数据面：谁在跑、在哪个端口、能不能停。
+//!
+//! # 为什么要有它
+//!
+//! 一个对话一个进程之后，"哪个进程在服务哪个对话"这件事散在三处：内核推的会话清单
+//! （sessions）、`sessions/<id>/endpoint`（那张便条）、以及真正在监听的端口。界面不该
+//! 去拼这三样，所以在这里合成一张表给 `/api/procs`。
+//!
+//! # 只信现场
+//!
+//! 便条会过期（进程死了它还在，我们在这上面栽过）。所以 `alive` 是**真的连一下**，
+//! 不是"文件存在就算活着"。
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::Path;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+fn connectable(port: u16) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok()
+}
+
+/// 进程表：会话 / 标题 / 端口 / 存活 / 运行中 / 点名的包。
+pub fn list(home: &Path, sessions_json: &[u8]) -> Vec<u8> {
+    let mut rows: Vec<Value> = serde_json::from_slice::<Vec<Value>>(sessions_json).unwrap_or_default();
+    // 最近活动的排前面：管理端第一眼要看的正是"刚才在干的那些"。
+    rows.sort_by(|a, b| {
+        let am = a.get("mtime").and_then(|v| v.as_i64()).unwrap_or(0);
+        let bm = b.get("mtime").and_then(|v| v.as_i64()).unwrap_or(0);
+        bm.cmp(&am)
+    });
+
+    let mut out: Vec<Value> = Vec::new();
+    for row in rows {
+        let id = row.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if id.is_empty() {
+            continue;
+        }
+        let port = crate::forward::loopback_port(home, &id);
+        let alive = port.map(connectable).unwrap_or(false);
+        out.push(json!({
+            "session": id,
+            "title": row.get("title").cloned().unwrap_or(Value::Null),
+            "port": port,
+            "alive": alive,
+            "running": row.get("running").cloned().unwrap_or(json!(false)),
+            "packs": row.get("packs").cloned().unwrap_or(Value::Null),
+            "mtime": row.get("mtime").cloned().unwrap_or(Value::Null),
+        }));
+    }
+    serde_json::to_vec(&out).unwrap_or_else(|_| b"[]".to_vec())
+}
+
+/// 起一份进程（已经有就是复用）。
+pub fn start(home: &Path, session: &str) -> Result<u16, String> {
+    crate::worker::ensure(home, session)
+}
+
+/// 清掉指向死端口的便条。返回清了几条。
+pub fn prune(home: &Path) -> usize {
+    let dir = home.join("sessions");
+    let Ok(entries) = std::fs::read_dir(&dir) else { return 0 };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path().join("endpoint");
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let port = crate::forward::loopback_port(home, &name);
+        if port.map(connectable).unwrap_or(false) {
+            continue;
+        }
+        // `loopback_port` 探活失败时已经删过一次；这里兜住"端口解析不出来"的情况。
+        if std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// 一个最小的本机 POST：给工作进程送 `/api/cancel`。
+fn post(port: u16, path: &str, body: &str) -> std::io::Result<()> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+    stream.set_read_timeout(Some(Duration::from_secs(4)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(4)))?;
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(body.as_bytes())?;
+    stream.flush()?;
+    let mut sink = [0u8; 256];
+    let _ = stream.read(&mut sink);
+    Ok(())
+}
+
+/// 停止这个对话正在跑的那一轮（送到真正在跑的那份进程）。
+pub fn stop(home: &Path, session: &str) -> bool {
+    let Some(port) = crate::forward::loopback_port(home, session) else {
+        // 没有自己的进程：这一轮可能就跑在入口里。
+        crate::cancel::shared().request();
+        return true;
+    };
+    let body = json!({ "session": session }).to_string();
+    post(port, &format!("/api/cancel?session={session}"), &body).is_ok()
+}

@@ -171,6 +171,18 @@ export function Layout({ sidebar, main, details, title, drawer, onDrawerChange, 
           {/* 包往顶栏里放东西的地方。这个插槽名以前只在清单里写着、没人渲染 ——
               包注册进去什么都不会出现。 */}
           <Slot name="header.actions" />
+          {/* 管理端入口：一个独立页面（不受任何包影响），看所有对话的进程并起停。 */}
+          <a
+            className="nv-icon"
+            href="/console"
+            target="_blank"
+            rel="noreferrer"
+            title="管理端：进程表 / 起停 / 清理"
+            aria-label="管理端"
+            style={{ textDecoration: 'none', color: 'inherit', fontSize: '13px', padding: '0 6px', lineHeight: '28px' }}
+          >
+            管理
+          </a>
           {actions}
         </div>
       </header>

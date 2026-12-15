@@ -19,6 +19,11 @@ export const NAMES = [
   '--radius-sm',
   '--radius-md',
   '--radius-lg',
+  // 字体与动效（参考 dsh 的 ui-theme：字体栈里显式带中文，代码字体不写裸 monospace）
+  '--font-text',
+  '--font-code',
+  '--ease',
+  '--dur',
 ] as const;
 
 export type TokenName = (typeof NAMES)[number];
@@ -44,6 +49,10 @@ const BASE: Theme = {
     '--radius-sm': '8px',
     '--radius-md': '12px',
     '--radius-lg': '20px',
+    '--font-text': "-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Helvetica Neue', Helvetica, Arial, sans-serif",
+    '--font-code': "'SF Mono', 'JetBrains Mono', 'Fira Code', Consolas, 'Liberation Mono', Menlo, Courier, 'PingFang SC', 'Microsoft YaHei'",
+    '--ease': 'cubic-bezier(0.4, 0, 0.2, 1)',
+    '--dur': '0.2s',
   },
   dark: {
     '--bg': '#16181c',
@@ -62,6 +71,10 @@ const BASE: Theme = {
     '--radius-sm': '8px',
     '--radius-md': '12px',
     '--radius-lg': '20px',
+    '--font-text': "-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Helvetica Neue', Helvetica, Arial, sans-serif",
+    '--font-code': "'SF Mono', 'JetBrains Mono', 'Fira Code', Consolas, 'Liberation Mono', Menlo, Courier, 'PingFang SC', 'Microsoft YaHei'",
+    '--ease': 'cubic-bezier(0.4, 0, 0.2, 1)',
+    '--dur': '0.2s',
   },
 };
 
@@ -162,7 +175,11 @@ export function apply(first?: Choice | Theme, supplied?: Theme): Mode {
       document.head.prepend(sheet);
     }
     const vars = NAMES.map((name) => `${name}:${set[name]};`).join('');
-    sheet.textContent = `:root{color-scheme:${mode};${vars}}`;
+    sheet.textContent = `:root{color-scheme:${mode};${vars}}`
+      + `body{font-family:var(--font-text);}`
+      + `code,pre,kbd,samp{font-family:var(--font-code);}`
+      + `button,a{transition:color var(--dur) var(--ease),background var(--dur) var(--ease),border-color var(--dur) var(--ease),opacity var(--dur) var(--ease);}`
+      + `@media (prefers-reduced-motion: reduce){*{animation-duration:.001ms !important;transition-duration:.001ms !important;}}`;
     root.dataset.theme = mode;
     root.style.colorScheme = mode; // 让原生滚动条、控件跟着变
   };

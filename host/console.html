@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nguruvilu 管理端</title>
+<style>
+  :root {
+    --bg: #fbfbfc; --panel: #ffffff; --fg: #18181b; --dim: #6b7280;
+    --border: #e4e4e7; --accent: #4c8dff; --ok: #22a06b; --warn: #d97706; --bad: #dc2626;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #141417; --panel: #1c1c21; --fg: #ececf1; --dim: #9aa0a6;
+            --border: #2a2a31; }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--fg);
+    font: 14px/1.55 ui-sans-serif, system-ui, "Segoe UI", "Microsoft YaHei", sans-serif;
+  }
+  header {
+    display: flex; align-items: baseline; gap: 12px; padding: 18px 24px 10px;
+    border-bottom: 1px solid var(--border);
+  }
+  header h1 { font-size: 16px; margin: 0; font-weight: 600; letter-spacing: .01em; }
+  header .sub { color: var(--dim); font-size: 12.5px; }
+  header .spacer { flex: 1; }
+  main { padding: 16px 24px 40px; max-width: 1180px; }
+  .bar { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; }
+  button {
+    font: inherit; padding: 5px 11px; border-radius: 7px; cursor: pointer;
+    border: 1px solid var(--border); background: var(--panel); color: var(--fg);
+  }
+  button:hover { border-color: var(--accent); }
+  button:disabled { opacity: .45; cursor: default; }
+  button.ghost { background: transparent; color: var(--dim); }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+  th { font-weight: 500; color: var(--dim); font-size: 12.5px; }
+  td.title { max-width: 380px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  td.num { font-variant-numeric: tabular-nums; color: var(--dim); }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+         background: var(--border); margin-right: 6px; vertical-align: middle; }
+  .dot.alive { background: var(--ok); }
+  .dot.run { background: var(--ok); animation: pulse 1.4s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity: .4; } }
+  @media (prefers-reduced-motion: reduce) { .dot.run { animation: none; } }
+  .muted { color: var(--dim); }
+  .empty { color: var(--dim); padding: 28px 10px; }
+  .packs { font-size: 12px; color: var(--dim); }
+  .err { color: var(--bad); font-size: 12.5px; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Nguruvilu 管理端</h1>
+  <span class="sub">一个对话一份进程 · 这里看见它们</span>
+  <span class="spacer"></span>
+  <span class="sub" id="stamp"></span>
+</header>
+<main>
+  <div class="bar">
+    <button id="refresh">刷新</button>
+    <button id="prune" class="ghost" title="清掉指向死端口的便条">清理死条目</button>
+    <span class="spacer"></span>
+    <span class="muted" id="summary"></span>
+  </div>
+  <table>
+    <thead>
+      <tr>
+        <th style="width:74px">状态</th>
+        <th>对话</th>
+        <th style="width:78px">端口</th>
+        <th style="width:120px">点名的包</th>
+        <th style="width:190px">动作</th>
+      </tr>
+    </thead>
+    <tbody id="rows">
+      <tr><td colspan="5" class="empty">正在读进程表…</td></tr>
+    </tbody>
+  </table>
+  <p class="err" id="err"></p>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+
+function ago(ms) {
+  if (!ms) return '';
+  const sec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (sec < 60) return sec + ' 秒前';
+  if (sec < 3600) return Math.floor(sec / 60) + ' 分钟前';
+  if (sec < 86400) return Math.floor(sec / 3600) + ' 小时前';
+  return Math.floor(sec / 86400) + ' 天前';
+}
+
+function status(p) {
+  if (p.running) return { cls: 'run', text: '运行中' };
+  if (p.alive) return { cls: 'alive', text: '待命' };
+  return { cls: '', text: '无进程' };
+}
+
+async function act(path, session, btn) {
+  if (btn) btn.disabled = true;
+  try {
+    const r = await fetch(path, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ session }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (j && j.ok === false) $('err').textContent = j.error || '操作失败';
+    else $('err').textContent = '';
+  } catch (e) {
+    $('err').textContent = '请求失败：' + e.message;
+  }
+  if (btn) btn.disabled = false;
+  await load();
+}
+
+function row(p) {
+  const { cls, text } = status(p);
+  const tr = document.createElement('tr');
+  const packs = Array.isArray(p.packs) ? p.packs.join(', ') : '';
+  tr.innerHTML =
+    '<td><span class="dot ' + cls + '"></span>' + text + '</td>' +
+    '<td class="title" title="' + (p.session || '') + '">' +
+      '<a href="/?s=' + encodeURIComponent(p.session) + '">' +
+      (p.title ? p.title.replace(/[<>&]/g, '') : p.session) + '</a>' +
+      ' <span class="muted">· ' + ago(p.mtime ? p.mtime * 1000 : 0) + '</span>' +
+    '</td>' +
+    '<td class="num">' + (p.port ? p.port : '—') + '</td>' +
+    '<td class="packs">' + (packs || '<span class="muted">全部</span>') + '</td>' +
+    '<td></td>';
+  const cell = tr.lastElementChild;
+  const open = document.createElement('a');
+  open.href = '/?s=' + encodeURIComponent(p.session);
+  open.textContent = '打开';
+  open.style.marginRight = '8px';
+  cell.appendChild(open);
+  if (!p.alive) {
+    const start = document.createElement('button');
+    start.textContent = '起进程';
+    start.onclick = () => act('/api/procs/start', p.session, start);
+    cell.appendChild(start);
+  }
+  if (p.running) {
+    const stop = document.createElement('button');
+    stop.textContent = '停止';
+    stop.onclick = () => act('/api/procs/stop', p.session, stop);
+    cell.appendChild(stop);
+  }
+  return tr;
+}
+
+async function load() {
+  try {
+    const r = await fetch('/api/procs', { cache: 'no-store' });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const rows = await r.json();
+    const body = $('rows');
+    body.replaceChildren();
+    if (!Array.isArray(rows) || rows.length === 0) {
+      const tr = document.createElement('tr');
+      tr.innerHTML = '<td colspan="5" class="empty">还没有对话</td>';
+      body.appendChild(tr);
+    } else {
+      for (const p of rows) body.appendChild(row(p));
+    }
+    const running = rows.filter((p) => p.running).length;
+    const alive = rows.filter((p) => p.alive).length;
+    $('summary').textContent = rows.length + ' 个对话 · ' + alive + ' 份进程在跑 · ' + running + ' 个正在输出';
+    $('stamp').textContent = new Date().toLocaleTimeString();
+    $('err').textContent = '';
+  } catch (e) {
+    $('err').textContent = '读不到进程表：' + e.message;
+  }
+}
+
+$('refresh').onclick = load;
+$('prune').onclick = async (e) => {
+  e.target.disabled = true;
+  try {
+    const r = await fetch('/api/procs/prune', { method: 'POST' });
+    const j = await r.json();
+    $('err').textContent = j.removed ? ('清掉 ' + j.removed + ' 条死条目') : '';
+  } finally {
+    e.target.disabled = false;
+  }
+  await load();
+};
+
+load();
+setInterval(load, 3000);
+</script>
+</body>
+</html>

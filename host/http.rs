@@ -571,6 +571,48 @@ fn answer(
     // Session list is answered from the bus rather than queued: it is a read of
     // something the kernel already published on `session.list`, and a round trip
     // through the prompt queue would serialise it behind a running conversation.
+    // ---- 管理端：进程表与三个动作 ----
+    // 管理端页面：**不受任何包影响**（它不走壳的插槽/主题），因为它要是能被
+    // 包的 CSS 或面板顶掉，控制面就被数据面接管了。
+    if path == "/console" || path == "/console/" {
+        return write_response(stream, 200, "text/html; charset=utf-8",
+            include_str!("console.html").as_bytes().to_vec());
+    }
+
+    if path == "/api/procs" {
+        let body = crate::procs::list(&crate::home_dir(), &bus.sessions());
+        return write_response(stream, 200, "application/json; charset=utf-8", body);
+    }
+    if path.split('?').next() == Some("/api/procs/start") {
+        let text = String::from_utf8_lossy(&body).to_string();
+        let session = serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|v| v.get("session").and_then(|s| s.as_str()).map(str::to_string))
+            .unwrap_or_default();
+        let home = crate::home_dir();
+        let reply = match crate::procs::start(&home, &session) {
+            Ok(port) => serde_json::json!({ "ok": true, "port": port }).to_string(),
+            Err(why) => serde_json::json!({ "ok": false, "error": why }).to_string(),
+        };
+        return write_response(stream, 200, "application/json; charset=utf-8", reply.into_bytes());
+    }
+    if path.split('?').next() == Some("/api/procs/stop") {
+        let text = String::from_utf8_lossy(&body).to_string();
+        let session = serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|v| v.get("session").and_then(|s| s.as_str()).map(str::to_string))
+            .unwrap_or_default();
+        let home = crate::home_dir();
+        let stopped = crate::procs::stop(&home, &session);
+        return write_response(stream, 200, "application/json; charset=utf-8",
+            serde_json::json!({ "ok": stopped }).to_string().into_bytes());
+    }
+    if path.split('?').next() == Some("/api/procs/prune") {
+        let removed = crate::procs::prune(&crate::home_dir());
+        return write_response(stream, 200, "application/json; charset=utf-8",
+            serde_json::json!({ "ok": true, "removed": removed }).to_string().into_bytes());
+    }
+
     if path == "/api/sessions" {
         return write_response(
             stream,
