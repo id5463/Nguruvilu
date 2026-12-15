@@ -81,7 +81,13 @@ pub fn read(home: &str, id: &str, tail: Option<usize>) -> Option<SessionRead> {
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
             let body = value.get("text").and_then(|v| v.as_str()).unwrap_or("");
             let thinking = value.get("thinking").and_then(|v| v.as_str()).unwrap_or("");
-            if !body.is_empty() || !thinking.is_empty() {
+            // 只把"还没收尾 + 锁还在"的那份当 live 消息。
+            //
+            // partial.json 现在**留在磁盘上**（用户要"永久保留"）：收尾后 done=true，
+            // 那时它只是记录，不能再合并进来 —— 否则每次读会话都会多一条重复消息。
+            let done = value.get("done").and_then(|v| v.as_bool()).unwrap_or(false);
+            let locked = Path::new(home).join("sessions").join(format!("{id}.lock")).exists();
+            if !done && locked && (!body.is_empty() || !thinking.is_empty()) {
                 let mut live = serde_json::Map::new();
                 live.insert("id".to_string(), serde_json::Value::String("live".to_string()));
                 live.insert("role".to_string(), serde_json::Value::String("assistant".to_string()));

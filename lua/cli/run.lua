@@ -171,8 +171,18 @@ local function execute(opts)
     })
     if ok and type(text) == "string" then pcall(host.fs.write, partial_path, text) end
   end
-  local function clear_partial()
-    if host.fs.exists(partial_path) then pcall(host.fs.remove, partial_path) end
+  -- 会话结束：把 partial.json 标成 done 并**留在磁盘上**（用户要的是"永久"）。
+  --
+  -- 读的人靠 done 判断"这条只是正在流式的草稿"还是"已经收尾的记录"；
+  -- 不收尾的话每次读会话都会多出一条重复的 live 消息。
+  local function close_partial()
+    if not host.fs.exists(partial_path) then return end
+    if type(host.fs.mkdirp) == "function" then pcall(host.fs.mkdirp, partial_dir) end
+    local ok, text = pcall(host.json_encode, {
+      text = live_text, thinking = live_thinking,
+      at = os.time(), done = true,
+    })
+    if ok and type(text) == "string" then pcall(host.fs.write, partial_path, text) end
   end
 
   local events = function(ev)
@@ -182,7 +192,7 @@ local function execute(opts)
       elseif ev.ev == "thinking" and type(ev.delta) == "string" then
         live_thinking = live_thinking .. ev.delta
       elseif ev.ev == "session.end" then
-        clear_partial()
+        close_partial()
       end
       local now = os.clock()
       if now - live_at > 0.4 then
@@ -213,7 +223,7 @@ local function execute(opts)
   events { ev = "session.start", session = session.id, model = session.model }
   local code = turns(session, prompt, opts, get, events)
   events { ev = "session.end", session = session.id }
-  clear_partial()
+  close_partial()
   return code
 end
 
