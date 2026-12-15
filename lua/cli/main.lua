@@ -919,7 +919,7 @@ function M.serve(flags)
     publish_tick = publish_tick + 1
     -- 每 2 圈（约 1 秒）推一次：回合跑在别的工作进程里时，这边只能靠定时推送
     -- 把 running / 标题 / 次序更新给界面，20 圈（约 10 秒）太慢。
-    if publish_tick % 2 == 0 then
+    if publish_tick % 10 == 0 then
       M.publish()
     end
 

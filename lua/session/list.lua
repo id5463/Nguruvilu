@@ -105,6 +105,12 @@ local function session_packs(root, id)
   for _, name in ipairs(value.packs) do out[#out + 1] = tostring(name) end
   return out
 end
+-- 标题/header 的缓存，键是文件名，值是上次读到的 (mtime, size) 与结果。
+--
+-- 清单每隔几秒重推一次，而"读 40 行 × 289 个文件"实测 0.09 秒（一次），
+-- 每秒来一遍就是常驻 9% CPU —— 用户会直接感到卡。文件没变就别再读。
+local cache = {}
+
 function M.list(home)
   local base = home or host.home
   if type(base) ~= "string" or base == "" then
@@ -126,14 +132,29 @@ function M.list(home)
     -- 只读前 40 行：标题和 header 都在开头，而把整条会话读进来数行会让清单
     -- 慢到不可用（实测 189 个会话 76 MB，一次 1~6 秒）。消息数按文件大小估，
     -- 界面只需要一个量级，不需要精确值。
-    local lines = stem and not entry.is_dir
-      and host.fs.read_lines(root .. "/" .. entry.name, 1, 40)
-    local header = lines and header_of(lines)
+    --
+    -- 但"每几秒重推一次"意味着这些读每秒都要来一遍。所以**文件没变就不读**：
+    -- entry.mtime / entry.size 都没变时直接复用上次的标题，省掉 289 次开文件。
+    local cached = cache[entry.name]
+    local fresh = cached ~= nil and cached.mtime == entry.mtime and cached.size == entry.size
+    local lines = nil
+    local header = fresh and cached.header or nil
+    if not fresh and stem and not entry.is_dir then
+      lines = host.fs.read_lines(root .. "/" .. entry.name, 1, 40)
+      header = lines and header_of(lines)
+    end
+    if header and not fresh then
+      cache[entry.name] = { mtime = entry.mtime, size = entry.size, header = header,
+        title = title_of(lines), id = header.id or stem }
+    end
+    if fresh then
+      lines = nil
+    end
     if header then
       local id = header.id or stem
       sessions[#sessions + 1] = {
         id = id,
-        title = title_of(lines),
+        title = fresh and cached.title or title_of(lines),
         messages = entry.size > 0 and math.max(1, math.floor(entry.size / 320)) or 0,
         running = host.fs.exists(root .. "/" .. id .. ".lock"),
         -- 排序按**文件最后写入时间**：那才是"最后回复的时间"。
