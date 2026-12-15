@@ -430,13 +430,31 @@ fn answer(
         }
         // Queued, not run: this thread must stay free to answer the poll that
         // carries the progress of what it just queued.
-        prompts.push(text);
-        return write_response(
-            stream,
-            200,
-            "application/json; charset=utf-8",
-            "{\"ok\":true,\"queued\":true}".as_bytes().to_vec(),
-        );
+        //
+        // 回应里带上**这条消息属于哪个会话**。界面以前只能靠"第一个到达的
+        // session.start"来认新对话 —— 上一个对话还在跑时，它的 session.start
+        // 先到就会被误认，于是新建的对话里出现别人的思考和工具记录。
+        let session = parsed
+            .get("session")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .or_else(|| {
+                let pinned = std::env::var("NGU_PINNED").unwrap_or_default();
+                if pinned.is_empty() { None } else { Some(pinned) }
+            })
+            .unwrap_or_else(new_session_id);
+        // 体里没有 session 就补一个：内核按它建会话，界面也拿到同一个 id。
+        let mut queued = parsed.clone();
+        if queued.get("session").and_then(|v| v.as_str()).is_none() {
+            if let Some(object) = queued.as_object_mut() {
+                object.insert("session".to_string(), serde_json::Value::String(session.clone()));
+            }
+            prompts.push(queued.to_string());
+        } else {
+            prompts.push(text);
+        }
+        let ack = serde_json::json!({ "ok": true, "queued": true, "session": session });
+        return write_response(stream, 200, "application/json; charset=utf-8", ack.to_string().into_bytes());
     }
 
     // 这一份到底是哪个程序、什么时候编的、home 在哪。

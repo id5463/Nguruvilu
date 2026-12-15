@@ -140,6 +140,9 @@ export function App() {
   const [link, setLink] = useState<LinkState>('open');
   // SSE 回调读不到下一帧的 state，当前会话 id 必须同步可见
   const active = useRef('');
+  // 当前清单的引用：认领 session.start 时要排除"清单里已有的会话"（那是别人的）。
+  const listRef = useRef<Session[]>([]);
+  listRef.current = list;
   // 只有我们自己发过消息时才认领 session.start：子代理也在同一路事件流上跑
   const waiting = useRef(false);
   // 当前会话的"窗口"：服务端默认只回最近 40 条，更早的按需再要。
@@ -189,6 +192,12 @@ export function App() {
         onEvent: (ev) => {
           if (active.current === '') {
             if (ev.ev !== 'session.start' || !waiting.current) return;
+            // 只认领"清单里还没有"的会话。
+            //
+            // 以前无条件认领：上一个对话还在跑时，它的 session.start 先到就会被
+            // 当成新建的那个对话 —— 于是刚点"新建对话"什么都没做，里面就出现了
+            // 别人的思考和工具记录。
+            if (listRef.current.some((one) => one.id === ev.session)) return;
             active.current = ev.session;
             dispatch({ t: 'session', session: ev.session });
             // 新对话一开就刷侧栏：后端在 session.start 时会重推清单，这里立刻取一次，
