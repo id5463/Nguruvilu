@@ -818,11 +818,16 @@ function M.handle_prompt(flags, wait_ms)
         -- "不点开也要能看出它在不在运行"）。
         if event.ev == "session.start" and type(event.session) == "string" then
           running_lock = host.home .. "/sessions/" .. event.session .. ".lock"
-          pcall(host.fs.write, running_lock, tostring(event.session))
-        elseif event.ev == "session.end" or event.ev == "turn.end" or event.ev == "error" then
+          -- 锁里写**自己的 pid**：进程被杀时没人来删这个文件，读的人要靠它判断
+          -- "这份锁还作不作数"（僵死的锁会让没在跑的对话一直亮绿灯）。
+          local me = type(host.proc) == "table" and type(host.proc.pid) == "function" and host.proc.pid() or 0
+          pcall(host.fs.write, running_lock, tostring(me))
+        elseif event.ev == "session.end" or event.ev == "error" then
+          -- 只在整段会话结束时删。`turn.end` 是**一步**结束（一次模型调用），
+          -- 多步的回合里它每步都发 —— 以前按它删锁，工具一调灯就灭了。
           if running_lock ~= nil then
             pcall(host.fs.remove, running_lock)
-            if event.ev ~= "turn.end" then running_lock = nil end
+            running_lock = nil
           end
         end
         if event.ev == "session.start" or event.ev == "session.end" or event.ev == "turn.end" then
