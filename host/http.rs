@@ -362,8 +362,14 @@ fn answer(
             //
             // 不起的话，两个对话都排在入口里跑 —— 入口一次只跑一个回合，
             // 于是"同时开两个对话"变成排队（用户报的正是这个）。
+            // 只在**发消息**时给它起工作进程。
+            //
+            // 以前"任何属于这个对话的请求"都会起 —— 于是"点开一个对话"（一次 GET）
+            // 就多一个 ngu.exe，桌面上堆一片（用户说的"桌面特别乱"）。
+            // 读会话、轮询这些没有进程就本地处理，不派生。
+            let is_prompt = method == "POST" && path.split('?').next() == Some("/api/prompt");
             let mut target = crate::forward::loopback_port(&home, &session);
-            if target.is_none() {
+            if target.is_none() && is_prompt {
                 match crate::worker::ensure(&home, &session) {
                     Ok(port) => {
                         eprintln!("[worker] 会话 {session} 起了工作进程 127.0.0.1:{port}");
@@ -649,7 +655,35 @@ fn answer(
     // 不看 method、不看 body：前端发的是 `POST` 带 `{session}`，但标识是进程级
     // 的一块内存，服务的是整个进程，所以一条命令行列也一样能用。
     if path.split('?').next() == Some("/api/cancel") {
+        // 先翻本进程的停止标志：这一轮可能就跑在这里。
         crate::cancel::shared().request();
+
+        // 再把它送到"真正在跑这一轮"的那份进程去。
+        //
+        // 一条对话一个进程之后，回合常常跑在它自己的工作进程里；只翻本进程的标志
+        // 等于按了没反应 —— 用户那边就是"强烈要求停止、它绝对不停"（实测：
+        // 会话 s1797189731-0fc366 在 127.0.0.1:33427 里跑到 250 行还在继续）。
+        let session = query_value(&path, "session")
+            .or_else(|| {
+                serde_json::from_slice::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|value| value.get("session").and_then(|v| v.as_str()).map(str::to_string))
+            })
+            .unwrap_or_default();
+        if !session.is_empty() {
+            if let Some(port) = crate::forward::loopback_port(&crate::home_dir(), &session) {
+                let path_with_session = format!("/api/cancel?session={session}");
+                // forward 把 stream 交出去；失败时连接已经被它带走，不能再写响应。
+                // 停止已经在本进程翻过了，所以"转发失败"不等于没生效。
+                return match crate::forward::forward(stream, "POST", &path_with_session, &body, port) {
+                    Ok(()) => Ok(()),
+                    Err(error) => {
+                        eprintln!("[cancel] 转发停止失败：{error}");
+                        Ok(())
+                    }
+                };
+            }
+        }
         return write_response(
             stream,
             200,
@@ -747,6 +781,18 @@ fn new_session_id() -> String {
 }
 
 /// 属于某个对话的请求 → 那个对话的 id。新对话的 id 会补进请求体一并返回。
+/// 从 `?a=1&b=2` 里取一个值。
+fn query_value(path: &str, key: &str) -> Option<String> {
+    let (_, query) = path.split_once('?')?;
+    query.split('&').find_map(|pair| {
+        let (name, value) = pair.split_once('=')?;
+        if name == key {
+            Some(value.to_string())
+        } else {
+            None
+        }
+    })
+}
 fn session_of_request(
     method: &str,
     path: &str,

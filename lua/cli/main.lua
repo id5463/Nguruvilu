@@ -294,12 +294,15 @@ function M.window(flags)
     -- 覆盖。地址里带 #s=<id> 之后，每个窗口都记得自己那一条对话。
     target = target .. "#s=" .. flags.session
   end
-  -- 窗口模式 = 自成一体：所有对话都在这份进程里跑，不再给每个对话派生进程。
+  -- 窗口模式是**入口**，不是"自成一体"：
   --
-  -- 不标记的话，宿主会给"每打开的一个对话"起一份工作进程（那是给服务器入口用的
-  -- 逻辑）—— 实测用户双击打开后，每点一个对话就多一个 ngu.exe，"桌面特别乱"。
+  -- 之前这里设了 NGU_SELF_CONTAINED=1，想让桌面别派生进程 —— 结果每个对话的回合
+  -- 都排队在这一个进程里：并发没了、每个对话点名的包也不生效（装载只在进程
+  -- 启动时做一次）。而真正的病根是"打开一个对话就派生一个进程"（那是 opens，
+  -- 不是 send），已改成只在**发消息**时起。
+  announce_front(port)
   if type(host.setenv) == "function" then
-    pcall(host.setenv, "NGU_SELF_CONTAINED", "1")
+    pcall(host.setenv, "NGU_FRONT_ADDR", ("127.0.0.1:%d"):format(port))
   end
   host.window(target, "Nguruvilu v2")
 

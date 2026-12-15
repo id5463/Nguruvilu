@@ -77,6 +77,13 @@ pub fn ensure(home: &std::path::Path, session: &str) -> Result<u16, String> {
         // 标记"我是给某个对话跑回合的工作进程"：它只该看到自己的那一条会话。
         // 窗口模式不设这个 —— 窗口是给人用的，要点得了所有对话。
         .env("NGU_WORKER", "1")
+        // 关键：把"我是入口"的环境变量摘掉。
+        //
+        // 入口进程会设 NGU_FRONT_ADDR，而子进程**继承环境**；回灌的自指防护
+        // （relay.rs::target）看到它就以为"我就是入口"，于是工作进程从不回灌。
+        // 实测：手工 POST /api/internal/emit 能进流，但工作进程一条都不发。
+        .env_remove("NGU_FRONT_ADDR")
+        .env_remove("NGU_PINNED")
         .stdin(std::process::Stdio::null());
     if let Ok(file) = std::fs::File::create(&log) {
         if let Ok(err) = file.try_clone() {

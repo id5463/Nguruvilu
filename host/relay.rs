@@ -81,7 +81,22 @@ fn ensure() -> Option<&'static Mutex<Option<Relay>>> {
                     }
                     let body = batch.join("\n");
                     batch.clear();
-                    let _ = post(&addr, &token, &body);
+                    // 发不出去就重试。
+                    //
+                    // 之前这里 `let _ = post(...)`：一次失败整批（往往是一整段流式增量）
+                    // 就没了。实测入口流里只有 session.start/tool/turn.end 这些稀疏事件，
+                    // 所有 text/thinking 全丢 —— 界面看起来"必须刷新才有新消息"。
+                    let mut ok = false;
+                    for attempt in 0..4 {
+                        if post(&addr, &token, &body).is_ok() {
+                            ok = true;
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(40 * (attempt + 1)));
+                    }
+                    if !ok {
+                        eprintln!("[relay] 一批事件没能送回入口（{} 条）", body.lines().count());
+                    }
                 }
             })
             .ok()?;
