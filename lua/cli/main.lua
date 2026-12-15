@@ -762,6 +762,8 @@ end
 --- 变量上而不是 Lua 的空转上 —— 以前这里恒为 0，于是服务一启动就把一整颗 CPU
 --- 烧在"没有活"这件事上（实测空闲 101% 单核）。
 function M.handle_prompt(flags, wait_ms)
+  -- 这一轮挂着的锁文件路径（写出来给侧栏看"运行中"）。
+  local running_lock = nil
   local runner = need("cli.run")
   local get = settings_for(flags)
 
@@ -809,15 +811,29 @@ function M.handle_prompt(flags, wait_ms)
       -- 会话开始**和**结束都推一次清单：侧栏的标题、时间、"最近聊过"都要立刻动，
       -- 之前只在开始时推，回合结束后那个对话仍停在旧位置（用户说"刷新不及时"）。
       if type(event) == "table" then
+        -- 回合期间挂一个锁文件：<sessions>/<id>.lock。
+        --
+        -- `session.list` 的 running 就是看这个文件在不在，侧栏那个绿点也是它 ——
+        -- 以前**没有任何地方创建它**，所以"这个对话是不是在跑"永远是 false（用户说的
+        -- "不点开也要能看出它在不在运行"）。
+        if event.ev == "session.start" and type(event.session) == "string" then
+          running_lock = host.home .. "/sessions/" .. event.session .. ".lock"
+          pcall(host.fs.write, running_lock, tostring(event.session))
+        elseif event.ev == "session.end" or event.ev == "turn.end" or event.ev == "error" then
+          if running_lock ~= nil then
+            pcall(host.fs.remove, running_lock)
+            if event.ev ~= "turn.end" then running_lock = nil end
+          end
+        end
         if event.ev == "session.start" or event.ev == "session.end" or event.ev == "turn.end" then
           M.publish()
         end
       end
-      -- 工作进程：每一条事件都送回前端那条流（v1 里不需要，因为只有一个进程）。
-      if pinned_session ~= nil then
-        local line_ok, line = pcall(host.json_encode, event)
-        if line_ok and type(line) == "string" then relay_to_front(line) end
-      end
+      -- 回灌事件由宿主做（host/relay.rs，在 host.emit 里入队）。
+      --
+      -- 这里以前还留着一份 Lua 版的 relay_to_front：它在模型流式回调里发阻塞请求，
+      -- 大多数发不出去被吞掉，只有 session.start / turn.end / session.end 这几条稀疏
+      -- 的事件能成功 —— 于是它们和宿主那条路各送一次，入口流里每个都出现 2 次。
       local emit_ok, emit_err = pcall(host.emit, host.json_encode(event))
       if not emit_ok then
         io.stderr:write("[serve] emit 失败: " .. tostring(emit_err))
@@ -828,6 +844,12 @@ function M.handle_prompt(flags, wait_ms)
   if not run_ok then
     host.emit(host.json_encode({ ev = "error", message = tostring(run_err) }))
   end
+
+    -- 兜底：这一轮不管怎么结束（正常、报错、被停止），锁都要摘掉，否则侧栏会一直转圈。
+    if running_lock ~= nil then
+      pcall(host.fs.remove, running_lock)
+      running_lock = nil
+    end
 
   -- 每轮之后刷新：新会话要出现在列表里，包集合也可能变了（对话中途换包）。
   M.publish()
@@ -895,7 +917,9 @@ function M.serve(flags)
     -- 界面要等到某个回合结束才看见"这个对话已经有自己的端口了"。
     -- 每 20 圈推一次（默认一圈 500ms 等待，约 10 秒），开销是读一遍清单。
     publish_tick = publish_tick + 1
-    if publish_tick % 20 == 0 then
+    -- 每 2 圈（约 1 秒）推一次：回合跑在别的工作进程里时，这边只能靠定时推送
+    -- 把 running / 标题 / 次序更新给界面，20 圈（约 10 秒）太慢。
+    if publish_tick % 2 == 0 then
       M.publish()
     end
 
