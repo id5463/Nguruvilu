@@ -206,6 +206,10 @@ export function App() {
           } else if (ev.session !== active.current) {
             return;
           }
+          // 回合一开始就刷一次侧栏 —— 绿点（running）是这个清单里的字段，
+          // 而以前只有 turn.end / session.end 才刷新，于是"在跑的时候不亮灯、
+          // 做完了才亮"（用户报的正是这个）。
+          if (ev.ev === 'session.start') void refresh();
           dispatch({ t: 'ev', ev });
           if (ev.ev === 'turn.end' || ev.ev === 'session.end') {
             waiting.current = false;
@@ -224,6 +228,15 @@ export function App() {
     [refresh],
   );
 
+  // 清单每 2 秒拉一次（而不是只在事件时拉）。
+  //
+  // 为什么：`session.start` 是**工作进程**发的，而清单快照由**入口进程**每秒重推。
+  // 事件到达时立刻 refresh，拿到的往往还是上一秒的快照（running=false）——
+  // 于是"在跑的时候绿点不亮、结束了才亮"（用户报的正是这个）。定时拉一次就稳了。
+  useEffect(() => {
+    const timer = setInterval(() => { void refresh() }, 2000);
+    return () => clearInterval(timer);
+  }, [refresh]);
   const fail = useCallback((e: unknown) => {
     waiting.current = false;
     dispatch({ t: 'fail', message: reasonOf(e) });
