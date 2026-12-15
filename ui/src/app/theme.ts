@@ -179,6 +179,13 @@ export function apply(first?: Choice | Theme, supplied?: Theme): Mode {
       + `body{font-family:var(--font-text);}`
       + `code,pre,kbd,samp{font-family:var(--font-code);}`
       + `button,a{transition:color var(--dur) var(--ease),background var(--dur) var(--ease),border-color var(--dur) var(--ease),opacity var(--dur) var(--ease);}`
+      // 细滚动条：颜色跟主题走，不抢注意力；Firefox 走 scrollbar-color，
+      // WebKit 走 ::-webkit-scrollbar。
+      + `*{scrollbar-width:thin;scrollbar-color:var(--border) transparent;}`
+      + `::-webkit-scrollbar{width:10px;height:10px;}`
+      + `::-webkit-scrollbar-thumb{background:var(--border);border-radius:6px;border:3px solid transparent;background-clip:content-box;}`
+      + `::-webkit-scrollbar-thumb:hover{background:var(--muted);background-clip:content-box;}`
+      + `::-webkit-scrollbar-track{background:transparent;}`
       + `@media (prefers-reduced-motion: reduce){*{animation-duration:.001ms !important;transition-duration:.001ms !important;}}`;
     root.dataset.theme = mode;
     root.style.colorScheme = mode; // 让原生滚动条、控件跟着变

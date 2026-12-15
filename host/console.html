@@ -73,7 +73,7 @@
       <tr>
         <th style="width:74px">状态</th>
         <th>对话</th>
-        <th style="width:78px">端口</th>
+        <th style="width:118px">端口 / pid</th>
         <th style="width:120px">点名的包</th>
         <th style="width:190px">动作</th>
       </tr>
@@ -131,7 +131,7 @@ function row(p) {
       (p.title ? p.title.replace(/[<>&]/g, '') : p.session) + '</a>' +
       ' <span class="muted">· ' + ago(p.mtime ? p.mtime * 1000 : 0) + '</span>' +
     '</td>' +
-    '<td class="num">' + (p.port ? p.port : '—') + '</td>' +
+    '<td class="num">' + (p.port ? p.port : '—') + (p.pid ? ' <span class="muted">#' + p.pid + '</span>' : '') + '</td>' +
     '<td class="packs">' + (packs || '<span class="muted">全部</span>') + '</td>' +
     '<td></td>';
   const cell = tr.lastElementChild;

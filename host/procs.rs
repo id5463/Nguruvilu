@@ -23,6 +23,46 @@ fn connectable(port: u16) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok()
 }
 
+/// 监听这个端口的那份进程的 pid。
+///
+/// 两种来源，先便宜后精确：
+///   1. `peers.tsv`（server-ops 包写的登记表）—— 有就用，不扫 /proc
+///   2. Linux 上扫 `/proc/*/cmdline` 找 `--serve 127.0.0.1:<port>`
+///
+/// 拿不到就返回 None：管理端显示成 "—"，不影响别的列。
+fn pid_of_port(home: &Path, port: u16) -> Option<u32> {
+    let needle = format!("127.0.0.1:{port}");
+    // 1. 登记表
+    if let Ok(text) = std::fs::read_to_string(home.join("peers.tsv")) {
+        for line in text.lines() {
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() >= 3 && cols[1] == port.to_string() {
+                if let Ok(pid) = cols[2].trim().parse::<u32>() {
+                    return Some(pid);
+                }
+            }
+        }
+    }
+    // 2. /proc 扫描（只在 unix 上有）
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(dir) = std::fs::read_dir("/proc") else { return None };
+        for entry in dir.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let Ok(pid) = name.parse::<u32>() else { continue };
+            let Ok(raw) = std::fs::read(entry.path().join("cmdline")) else { continue };
+            if raw.is_empty() { continue }
+            let text = String::from_utf8_lossy(&raw);
+            if text.contains("--serve") && text.contains(&needle) {
+                return Some(pid);
+            }
+        }
+    }
+    let _ = needle;
+    None
+}
+
 /// 进程表：会话 / 标题 / 端口 / 存活 / 运行中 / 点名的包。
 pub fn list(home: &Path, sessions_json: &[u8]) -> Vec<u8> {
     let mut rows: Vec<Value> = serde_json::from_slice::<Vec<Value>>(sessions_json).unwrap_or_default();
@@ -45,6 +85,7 @@ pub fn list(home: &Path, sessions_json: &[u8]) -> Vec<u8> {
             "session": id,
             "title": row.get("title").cloned().unwrap_or(Value::Null),
             "port": port,
+            "pid": port.and_then(|p| pid_of_port(home, p)),
             "alive": alive,
             "running": row.get("running").cloned().unwrap_or(json!(false)),
             "packs": row.get("packs").cloned().unwrap_or(Value::Null),

@@ -32,6 +32,10 @@ const CSS = `
 .ngu-sidebar-group{display:flex;flex-direction:column;gap:2px}
 .ngu-sidebar-label{margin:0 0 2px;padding:0 4px;font-size:12px;font-weight:600;letter-spacing:.04em;
   color:var(--muted,#8a8a8a)}
+/* 分组标签吸顶：对话多了滚下去，仍知道自己在"今天/昨天/更早"哪一组。 */
+.ngu-sidebar .ngu-sidebar-group{position:relative}
+.ngu-sidebar .ngu-sidebar-label{position:sticky;top:0;z-index:1;
+  background:var(--bg,#fff);padding-top:4px;padding-bottom:4px}
 .ngu-sidebar-item{display:flex;align-items:center;gap:8px;width:100%;min-width:0;padding:8px 10px;
   border:1px solid transparent;border-radius:8px;background:none;color:inherit;font:inherit;
   text-align:left;cursor:pointer;transition:background-color .12s ease}
