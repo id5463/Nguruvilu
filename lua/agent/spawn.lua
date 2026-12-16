@@ -113,6 +113,15 @@ local function env_list()
   set("NGU_LUA", getenv("NGU_LUA"))
   -- 深度只能从环境带下去：一个包能派出的层级数不写在这里就是无界的。
   set("NGU_DEPTH", tostring((tonumber(getenv("NGU_DEPTH") or "") or 0) + 1))
+  -- 身份变量**不许继承**。子进程继承环境 → 会带着父的 NGU_PINNED / NGU_SESSION /
+  -- NGU_WORKER / NGU_FRONT_ADDR —— 那等于"父对话的另一份进程"，不是干净的 agent。
+  -- 直接往表里加空值：`set()` 会跳过空串，那反而清不掉。
+  for _, name in ipairs { "NGU_PINNED", "NGU_SESSION", "NGU_WORKER", "NGU_FRONT_ADDR" } do
+    env[#env + 1] = { name, "" }
+  end
+  -- 告诉它"你是子代理"：session.new 会把 delegate:true 写进 header，
+  -- 于是它不会出现在人的对话列表里。
+  set("NGU_SUBAGENT", "1")
   return env
 end
 

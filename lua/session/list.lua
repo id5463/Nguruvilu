@@ -151,7 +151,9 @@ function M.list(home)
     if fresh then
       lines = nil
     end
-    if header then
+    -- 子代理的会话（header.delegate）不进人的对话清单：它们属于那个对话，
+    -- 要看看它自己的日志（delegate 的 .log）。以前它们直接冒在列表里。
+    if header and header.delegate ~= true then
       local id = header.id or stem
       sessions[#sessions + 1] = {
         id = id,

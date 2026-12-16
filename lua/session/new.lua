@@ -54,6 +54,8 @@ function M.new(opts)
   local cwd = opts.cwd
 
   local dir = sessions_dir()
+  -- 子代理的会话：打上标记，清单（session.list）会跳过 —— 它们不是"人的对话"。
+  local subagent = os.getenv("NGU_SUBAGENT") == "1"
   local header = {
     type = "header",
     id = id,
@@ -62,6 +64,7 @@ function M.new(opts)
     updated_at = created_at,
     cwd = cwd,
     model = model,
+    delegate = subagent or nil,
   }
 
   local line, encode_err = host.json_encode(header)

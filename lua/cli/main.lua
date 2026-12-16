@@ -13,39 +13,6 @@ local pinned_session = nil
 -- 这两个函数必须定义在 handle_prompt **之前**：Lua 的 local 只对它之后定义的函数可见。
 -- 第一次写的时候它们落在 handle_prompt 后面，relay_to_front 在那处就是 nil ——
 -- 工作进程的事件一条也没送回前端，而表面上一切正常。
---- 把"事件往哪儿送"公布出去：只有前端（没钉住会话的那个进程）写。
----
---- v1 只有一个进程，事件天然就在一条流里。现在跑回合的是工作进程，它的事件必须
---- 回到前端那条事件流，浏览器才只连一个地址。这两个文件就是那条回路。
-local function announce_front(port)
-  -- 回灌层已拆：小前端（iframe）直连自己那份 worker 的 /events；不再写回灌文件。
-  local ok, err = pcall(function() return end)
-  local token = ""
-  local _ = token
-  local _ = port
-  if not ok then
-    io.stderr:write("[serve] 公布回灌地址失败: " .. tostring(err) .. "\n")
-  end
-end
-
---- 把这个事件送回前端那条流。工作进程每轮都调；前端自己不调。
-local function relay_to_front(line)
-  local addr = host.fs.read(host.home .. "/front.addr")
-  local token = host.fs.read(host.home .. "/internal.token")
-  if type(addr) ~= "string" or type(token) ~= "string" then return end
-  addr = addr:gsub("%s+$", "")
-  token = token:gsub("%s+$", "")
-  if addr == "" or token == "" then return end
-  pcall(host.net.request, {
-    method = "POST",
-    url = "http://" .. addr .. "/api/internal/emit",
-    -- headers 是**有序对列表**（host.net.request 的约定），不是映射表：
-    -- 传映射表会被静默忽略，然后 403 —— 事件就悄悄丢了。
-    headers = { { "x-ngu-token", token }, { "content-type", "application/x-ndjson" } },
-    body = line,
-  })
-end
-
 local function need(name)
   local module = package.loaded[name]
   if module == nil then
@@ -296,10 +263,6 @@ function M.window(flags)
   -- 都排队在这一个进程里：并发没了、每个对话点名的包也不生效（装载只在进程
   -- 启动时做一次）。而真正的病根是"打开一个对话就派生一个进程"（那是 opens，
   -- 不是 send），已改成只在**发消息**时起。
-  announce_front(port)
-  if type(host.setenv) == "function" then
-    pcall(host.setenv, "NGU_FRONT_ADDR", ("127.0.0.1:%d"):format(port))
-  end
   host.window(target, "Nguruvilu v2")
 
   while host.window_alive and host.window_alive() do
@@ -877,16 +840,8 @@ function M.serve(flags)
     io.stderr:write("\n")
     return 1
   end
-  -- 没钉住会话 = 这个进程是入口：公布回灌地址与口令，工作进程照着把事件送回来。
-  if pinned_session == nil then
-    announce_front(port)
-    -- 告诉宿主"我就是入口"：relay 用它挡掉"入口把自己的事件 POST 给自己"。
-    if type(host.setenv) == "function" then
-      pcall(host.setenv, "NGU_FRONT_ADDR", ("127.0.0.1:%d"):format(port))
-    end
-  end
-  -- 工作进程不再自己发：事件回灌由宿主（host/relay.rs）在 emit 处入队，
-  -- 后台线程批量发 —— 文本增量发生在模型流式回调里，那里不能做阻塞请求。
+
+  -- 事件只进本进程的 bus；小前端（iframe）直连它的 /events。
 
   print(("服务在 http://127.0.0.1:%d/"):format(port))
   print("Ctrl+C 结束")
