@@ -68,6 +68,20 @@ pub fn install(lua: &Lua, host: &Table) -> Result<()> {
         })?,
     )?;
     table.set("pid", lua.create_function(|_, ()| Ok(own_pid()))?)?;
+    // 自己这份 exe 的路径。
+    //
+    // 起子代理（agent.spawn / delegate）必须回到"自己这份可执行文件"。以前靠从内核目录
+    // 往上猜（package.path → lua/ → <hash>/ → target/release），在桌面安装形态下
+    // 内核被展开到 ~/.nguruvilu/kernel/<hash>/lua，那一带的候选路径**都不存在**，
+    // 于是报 "认不出自己的 exe"。这里直接问操作系统最稳。
+    table.set(
+        "exe",
+        lua.create_function(|_, ()| {
+            Ok(std::env::current_exe()
+                .map(|path| path.to_string_lossy().to_string())
+                .unwrap_or_default())
+        })?,
+    )?;
     table.set("parent", lua.create_function(|_, ()| Ok(parent_pid()))?)?;
     table.set(
         "spawn",

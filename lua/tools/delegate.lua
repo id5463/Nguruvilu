@@ -155,21 +155,31 @@ function M.delegate(args)
   end
 
   -- 先按"自己这份 exe"算（exe 不给 → agent.spawn 按当前进程找自己的 exe）。
-  local spec, err = spawn.spawn {
+  -- 用 pcall 包住：`agent.spawn` 找不到 exe 时是 **抛错** 不是返回 nil，
+  -- 不包的话兜底那段根本走不到（实测错误直接穿透成"工具 delegate 抛错"）。
+  local good, spec, err = pcall(spawn.spawn, {
     prompt = task,
     cwd = trim(args.cwd) ~= "" and trim(args.cwd) or nil,
     packs = args.packs,
     bare = false,
-  }
+  })
+  if not good then
+    spec, err = nil, spec
+  end
   if not spec and cli ~= nil then
     -- 自己这份认不出来时，才用设置里的 delegate_cli 兜底。
-    spec, err = spawn.spawn {
+    local ok2, made, why = pcall(spawn.spawn, {
       prompt = task,
       cwd = trim(args.cwd) ~= "" and trim(args.cwd) or nil,
       packs = args.packs,
       bare = false,
       exe = cli,
-    }
+    })
+    if ok2 then
+      spec, err = made, why
+    else
+      spec, err = nil, made
+    end
   end
   if not spec then return ("算不出启动命令：%s"):format(tostring(err)) end
 

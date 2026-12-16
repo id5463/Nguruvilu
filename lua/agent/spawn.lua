@@ -53,6 +53,15 @@ local function resolve_exe(opts, pid)
     end
     return given
   end
+  -- 宿主直接告诉我们自己这份 exe 在哪 —— 比从内核目录往上猜可靠得多
+  -- （桌面安装形态下内核在 ~/.nguruvilu/kernel/<hash>/lua，那一带没有 ngu.exe）。
+  if type(host.proc) == "table" and type(host.proc.exe) == "function" then
+    local own = host.proc.exe()
+    if type(own) == "string" and own ~= "" and host.fs.exists(own) then
+      return own
+    end
+  end
+
   local names = WIN and { "ngu.exe" } or { "ngu.exe", "ngu" }
   local tried = {}
   for _, dir in ipairs(exe_dirs(pid)) do
