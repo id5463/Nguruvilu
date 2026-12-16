@@ -1,4 +1,5 @@
 import type { Ev } from '../types'
+import { base } from './api'
 
 export type LinkState = 'open' | 'retrying' | 'closed'
 
@@ -79,7 +80,7 @@ export function connect(handlers: SseHandlers): Link {
   const open = () => {
     if (closed) return
     try {
-      source = new EventSource('/events')
+      source = new EventSource(base() + '/events')
     } catch (e) {
       try {
         handlers.onError?.(asError(e))

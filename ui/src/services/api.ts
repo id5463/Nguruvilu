@@ -7,6 +7,17 @@
 
 import type { Session, SessionRead } from '../types'
 
+/**
+ * 这个页面挂在哪个前缀下。
+ *
+ * 壳（大前端）里每个对话是一个 iframe，地址是 `/c/<会话>/`；这时所有请求都要
+ * 带上这个前缀，才会落到那个对话自己的进程上。直接打开（根路径）时是空串。
+ */
+export function base(): string {
+  const m = /^\/c\/([^/]+)/.exec(typeof location === 'undefined' ? '' : location.pathname)
+  return m ? `/c/${m[1]}` : ''
+}
+
 const PROMPT_PATH = '/api/prompt'
 const SESSIONS_PATH = '/api/sessions'
 const CANCEL_PATH = '/api/cancel'
@@ -60,7 +71,7 @@ const detailOf = (body: string): string => {
 const send = async (path: string, init: RequestInit): Promise<unknown> => {
   let response: Response
   try {
-    response = await fetch(path, init)
+    response = await fetch(base() + path, init)
   } catch (cause) {
     // fetch 只在请求没到达服务端时 reject；这句话要和"服务端说不"区分开。
     const detail = cause instanceof Error ? cause.message : String(cause)

@@ -757,6 +757,61 @@ fn answer(
         );
     }
 
+    // ---- 壳：每个对话一个页面（/c/<会话>/…）----
+    //
+    // 壳里每个标签是一个 iframe，地址 /c/<会话>/ —— 它连的是那个对话自己的进程。
+    // 这里只做字节转发：不解析、不缓存、不判活、不记状态。路径去掉 /c/<id> 前缀
+    // 交给那个会话的本机回环端口（127.0.0.1，公网碰不到）。
+    //
+    // 事件流（SSE）也是这条：边收边写，不能攒整包 —— 攒了流式就废了。
+    if let Some(tail) = path.strip_prefix("/c/") {
+        let (raw_id, rest) = match tail.split_once('/') {
+            Some((id, rest)) => (id, rest),
+            None => (tail, ""),
+        };
+        let id = raw_id.to_string();
+        if !safe_segment(&id) {
+            return write_response(stream, 404, "application/json; charset=utf-8",
+                format!(r#"{{"error":"会话 id 不合法：{raw_id}"}}"#).into_bytes());
+        }
+        let home = crate::home_dir();
+        // 这个对话还没有自己的进程：给它起一份（打开标签就起，和"发消息才起"不同——
+        // 页面本身要从它的进程里拿）。
+        let port = match crate::forward::loopback_port(&home, &id) {
+            Some(port) => Some(port),
+            None => crate::worker::ensure(&home, &id).ok(),
+        };
+        let Some(port) = port else {
+            return write_response(stream, 503, "text/plain; charset=utf-8",
+                b"this conversation has no process".to_vec());
+        };
+        let target_path = format!("/{rest}");
+        let _ = crate::forward::forward(stream, &method, &target_path, &body, port);
+        return Ok(());
+    }
+
+    // 壳页面：只要"有哪些对话、显示哪一个"。它不知道对话内容。
+    //
+    // 只有**入口**（没被钉住的那个进程）才给壳页。被钉住的进程（`--session`）
+    // 走的是同一份代码，但它的 `/` 必须给对话界面 —— 否则壳里的 iframe 加载
+    // `/c/<会话>/` 时又会拿回一张壳页（实测就是这样自嵌套了）。
+    let pinned_self = std::env::var("NGU_PINNED").map(|v| !v.is_empty()).unwrap_or(false);
+    if (path == "/" || path == "/shell") && method == "GET" && !pinned_self {
+        return write_response(stream, 200, "text/html; charset=utf-8",
+            include_str!("shell.html").as_bytes().to_vec());
+    }
+
+    // 新建一个对话：生成 id + 起它自己的进程，返回 id 给壳。
+    if path.split('?').next() == Some("/api/shell/new") && method == "POST" {
+        let home = crate::home_dir();
+        let id = new_session_id();
+        let reply = match crate::worker::ensure(&home, &id) {
+            Ok(port) => serde_json::json!({ "session": id, "port": port }).to_string(),
+            Err(why) => serde_json::json!({ "session": id, "error": why }).to_string(),
+        };
+        return write_response(stream, 200, "application/json; charset=utf-8", reply.into_bytes());
+    }
+
     if path.starts_with("/api/") {
         return write_response(
             stream,

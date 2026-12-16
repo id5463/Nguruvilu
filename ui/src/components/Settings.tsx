@@ -1,3 +1,4 @@
+import { base } from '../services/api'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, ReactNode } from 'react';
 import { apply as applyTheme, current as currentTheme } from '../app/theme';
@@ -216,7 +217,7 @@ export function Settings({ open, onClose, session = '' }: { open: boolean; onClo
   const load = useCallback(async () => {
     setNote(null);
     try {
-      const response = await fetch('/api/settings', { cache: 'no-store' });
+      const response = await fetch(base() + '/api/settings', { cache: 'no-store' });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const body = (await response.json()) as Payload;
       setPayload(body);
@@ -233,7 +234,7 @@ export function Settings({ open, onClose, session = '' }: { open: boolean; onClo
 
   const loadPacks = useCallback(async () => {
     try {
-      const response = await fetch('/api/installed', { cache: 'no-store' });
+      const response = await fetch(base() + '/api/installed', { cache: 'no-store' });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const body = (await response.json()) as { name: string; version?: string; enabled?: boolean }[];
       setPacks(Array.isArray(body) ? body : []);
@@ -305,7 +306,7 @@ export function Settings({ open, onClose, session = '' }: { open: boolean; onClo
       const outgoing: unknown = scope === 'session'
         ? { scope: { kind: 'session', session }, patch }
         : patch;
-      const response = await fetch('/api/settings', {
+      const response = await fetch(base() + '/api/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(outgoing),
@@ -326,7 +327,7 @@ export function Settings({ open, onClose, session = '' }: { open: boolean; onClo
   const togglePack = async (name: string, enabled: boolean) => {
     setPacks((list) => list.map((one) => (one.name === name ? { ...one, enabled } : one)));
     try {
-      const response = await fetch('/api/packs/toggle', {
+      const response = await fetch(base() + '/api/packs/toggle', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name, enabled }),

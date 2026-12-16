@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nguruvilu</title>
+<style>
+  :root { --bg:#fbfbfc; --panel:#fff; --fg:#18181b; --dim:#6b7280; --border:#e4e4e7; --accent:#2f6feb; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#141417; --panel:#1c1c21; --fg:#ececf1; --dim:#9aa0a6; --border:#2a2a31; }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: flex; background: var(--bg); color: var(--fg);
+    font: 14px/1.5 ui-sans-serif, system-ui, "Segoe UI", "Microsoft YaHei", sans-serif;
+  }
+  /* 壳只做三件事：列标签、切标签、起停。里面的一切都属于小前端（iframe）。 */
+  aside {
+    width: 232px; flex: none; display: flex; flex-direction: column;
+    border-right: 1px solid var(--border); background: var(--panel);
+  }
+  .top { padding: 10px 10px 8px; border-bottom: 1px solid var(--border); }
+  .brand { font-weight: 600; font-size: 13px; letter-spacing: .02em; color: var(--dim); margin-bottom: 8px; }
+  button.new {
+    width: 100%; padding: 8px 10px; font: inherit; cursor: pointer;
+    border: 1px solid var(--border); border-radius: 8px; background: var(--bg); color: var(--fg);
+  }
+  button.new:hover { border-color: var(--accent); }
+  .list { flex: 1; overflow: auto; padding: 6px; }
+  .item {
+    display: block; width: 100%; text-align: left; font: inherit; cursor: pointer;
+    padding: 7px 9px; margin-bottom: 2px; border: 0; border-radius: 7px;
+    background: transparent; color: var(--fg); overflow: hidden;
+    text-overflow: ellipsis; white-space: nowrap;
+  }
+  .item:hover { background: rgba(127,127,127,.12); }
+  .item.on { background: rgba(47,111,235,.14); }
+  .item .when { color: var(--dim); font-size: 11.5px; margin-left: 6px; }
+  main { flex: 1; min-width: 0; position: relative; }
+  iframe.frame {
+    position: absolute; inset: 0; width: 100%; height: 100%;
+    border: 0; background: var(--bg); display: none;
+  }
+  iframe.frame.on { display: block; }
+  .blank { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+           color: var(--dim); font-size: 13.5px; text-align: center; padding: 24px; }
+  .blank.on { display: flex; }
+  .blank.off { display: none; }
+</style>
+</head>
+<body>
+<aside>
+  <div class="top">
+    <div class="brand">Nguruvilu</div>
+    <button class="new" id="new">＋ 新对话</button>
+  </div>
+  <div class="list" id="list"></div>
+</aside>
+<main>
+  <div class="blank on" id="blank">左边选一个对话，或者新建一个。</div>
+</main>
+<script>
+// 壳：只认识"有哪些对话、显示哪一个"。
+//
+// 每个对话是一个 iframe，地址 /c/<会话 id>/ —— 它连的是那个对话自己的进程。
+// 切换只是显示/隐藏，iframe 不卸载，所以对话里的内容、流式输出、停止按钮都还在。
+// 壳不知道也不管对话内容，更不会因为切标签而碰到它。
+const frames = new Map();  // id -> iframe
+const shown = { id: '' };
+
+function item(id, title, when) {
+  const b = document.createElement('button');
+  b.className = 'item';
+  b.dataset.id = id;
+  b.title = title || id;
+  b.textContent = title || id;
+  if (when) {
+    const s = document.createElement('span');
+    s.className = 'when';
+    s.textContent = when;
+    b.appendChild(s);
+  }
+  b.onclick = () => show(id);
+  return b;
+}
+
+function frameOf(id) {
+  let f = frames.get(id);
+  if (f) return f;
+  f = document.createElement('iframe');
+  f.className = 'frame';
+  f.dataset.id = id;
+  f.src = '/c/' + encodeURIComponent(id) + '/#s=' + encodeURIComponent(id);
+  document.querySelector('main').appendChild(f);
+  frames.set(id, f);
+  return f;
+}
+
+function show(id) {
+  if (shown.id === id) return;
+  // 之前那个只是隐藏 —— 不销毁、不重载。
+  for (const [, f] of frames) f.classList.remove('on');
+  if (shown.id) history.replaceState(null, '', '#s=' + shown.id);
+  shown.id = id;
+  if (!id) {
+    document.getElementById('blank').classList.remove('off');
+    document.getElementById('blank').classList.add('on');
+    return;
+  }
+  document.getElementById('blank').classList.add('off');
+  document.getElementById('blank').classList.remove('on');
+  frameOf(id).classList.add('on');
+  history.replaceState(null, '', '#s=' + id);
+  for (const b of document.querySelectorAll('.item')) {
+    b.classList.toggle('on', b.dataset.id === id);
+  }
+}
+
+function ago(ms) {
+  if (!ms) return '';
+  const s = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (s < 60) return s + '秒';
+  if (s < 3600) return Math.floor(s / 60) + '分';
+  if (s < 86400) return Math.floor(s / 3600) + '时';
+  return Math.floor(s / 86400) + '天';
+}
+
+async function load() {
+  try {
+    const r = await fetch('/api/sessions', { cache: 'no-store' });
+    const rows = await r.json();
+    const list = document.getElementById('list');
+    list.replaceChildren();
+    for (const row of rows.slice(0, 200)) {
+      list.appendChild(item(row.id, row.title || row.id, ago(row.mtime ? row.mtime * 1000 : 0)));
+    }
+    if (shown.id) {
+      const cur = [...document.querySelectorAll('.item')].find((b) => b.dataset.id === shown.id);
+      if (cur) cur.classList.add('on');
+    }
+  } catch (e) {
+    /* 壳是哑的：读不到就空着，不重试、不记账 */
+  }
+}
+
+document.getElementById('new').onclick = async () => {
+  try {
+    const r = await fetch('/api/shell/new', { method: 'POST' });
+    const j = await r.json();
+    if (j && j.session) { show(j.session); await load(); }
+  } catch (e) {}
+};
+
+// 打开时：地址里带 #s=<会话> 就打开它；否则选最近一个。
+(async () => {
+  await load();
+  const m = /#s=([^&]+)/.exec(location.hash);
+  const want = m ? decodeURIComponent(m[1]) : '';
+  if (want) show(want);
+  else {
+    const first = document.querySelector('.item');
+    if (first) show(first.dataset.id);
+  }
+})();
+
+setInterval(load, 5000);
+</script>
+</body>
+</html>

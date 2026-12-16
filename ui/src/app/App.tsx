@@ -6,7 +6,7 @@ import Layout from '../components/Layout';
 import { Sidebar } from '../components/Sidebar';
 import ChatStream from '../components/ChatStream';
 import Composer from '../components/Composer';
-import { cancel, openSession, prompt, sessions as listSessions } from '../services/api';
+import { base, cancel, openSession, prompt, sessions as listSessions } from '../services/api';
 import { connect } from '../services/sse';
 import type { LinkState } from '../services/sse';
 import { initial, reduce as applyEvent } from '../services/events';
@@ -65,7 +65,7 @@ const reasonOf = (e: unknown): string => (e instanceof Error ? e.message : Strin
 function Build() {
   const [info, setInfo] = useState<string>('读取中…');
   useEffect(() => {
-    fetch('/api/version', { cache: 'no-store' })
+    fetch(base() + '/api/version', { cache: 'no-store' })
       .then((response) => response.json())
       .then((body: { version?: string; exe_built_unix?: number; home?: string; pid?: number }) => {
         const when = body.exe_built_unix

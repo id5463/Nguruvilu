@@ -5,6 +5,8 @@ import react from '@vitejs/plugin-react';
 // server owns the SSE stream, and an EventSource on another origin would need
 // CORS for a connection that is never going to leave this machine.
 export default defineConfig({
+  // 相对路径：这个页面可能挂在 /c/<会话>/ 下（壳里每个对话一个 iframe）。
+  base: './',
   plugins: [react()],
   server: {
     port: 5173,
