@@ -152,6 +152,19 @@ function M.all()
     })
   if check then out[#out + 1] = check end
 
+  -- 读图：把本机图片读进对话给模型看（默认开；大图自动压）。
+  local read_image = from("image", "read_image",
+    "读一张本机的图片给模型看（PNG/JPEG/GIF/WebP）。大图会自动压缩；detail=low 更省 token。",
+    {
+      type = "object",
+      properties = {
+        path = { type = "string", description = "图片路径" },
+        detail = { type = "string", enum = { "low", "high", "original", "auto" }, description = "low 更省 token；不给按原图" },
+      },
+      required = { "path" },
+    })
+  if read_image then out[#out + 1] = read_image end
+
   return out
 end
 

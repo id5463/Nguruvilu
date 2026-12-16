@@ -113,6 +113,21 @@ function M.read(args)
     return bad("read: path 必须是非空字符串")
   end
 
+  -- 图片文件走读图工具：`read` 走 UTF-8，在图片上会直接报"不是合法 UTF-8"。
+  do
+    local ext = tostring(path):lower():match("%.([a-z0-9]+)$")
+    if ext == "png" or ext == "jpg" or ext == "jpeg" or ext == "gif" or ext == "webp" then
+      local module = package.loaded["tools.image"]
+      if type(module) ~= "table" then
+        local ok, loaded = pcall(require, "tools.image")
+        module = ok and type(loaded) == "table" and loaded or nil
+      end
+      if type(module) == "table" and type(module.read_image) == "function" then
+        return module.read_image({ path = path, detail = args.detail })
+      end
+    end
+  end
+
   local from = args.from == nil and 1 or tonumber(args.from)
   local count = args.count == nil and 0 or tonumber(args.count)
   if not from or from < 1 or from ~= math.floor(from) then

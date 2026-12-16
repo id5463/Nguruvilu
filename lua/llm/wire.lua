@@ -13,11 +13,24 @@ local function image_part(img)
   if type(img) == "string" then
     img = { url = img }
   end
+  -- DeepSeek（以及收同一套的网关）除了 image_url 还收"文件块"：
+  --   {type="file", file_id="file-api-…"}              上传过一次、多次引用（≤64 MiB）
+  --   {type="file", file_data="data:…", filename="…"}   内联（算进 48 MiB 请求体上限）
+  -- 这两块在别的家没有对应物，所以只在这张表里长出来，别的协议走它们自己的形状。
+  if type(img.file_id) == "string" and img.file_id ~= "" then
+    return { type = "file", file_id = img.file_id }
+  end
+  if type(img.file_data) == "string" and img.file_data ~= "" then
+    local out = { type = "file", file_data = img.file_data }
+    if type(img.filename) == "string" and img.filename ~= "" then out.filename = img.filename end
+    return out
+  end
   if not img.url then
     -- 缺 url 的附件会让整个请求 400，而且它本身表达不了任何东西。
     return nil
   end
   local out = { type = "image_url", image_url = { url = img.url } }
+  -- detail：low 缩到 512×512、high/original 原图、auto 原图（DeepSeek 的四种取值）。
   if img.detail then
     out.image_url.detail = img.detail
   end
@@ -192,6 +205,14 @@ function M.build(req)
     messages = wire,
     stream = req.stream and true or false,
   }
+  -- reasoning_effort 一直是个"只写进设置、从没发出去"的键（全库没人用它）。
+  -- DeepSeek 官方文档里它是顶层参数（none/low/high/max），OpenAI 系同名。
+  if type(req.reasoning_effort) == "string" and req.reasoning_effort ~= "" then
+    body.reasoning_effort = req.reasoning_effort
+  end
+  if type(req.extra_body) == "table" then
+    for k, v in pairs(req.extra_body) do body[k] = v end
+  end
 
   local tools = tools_list(req.tools)
   if tools then

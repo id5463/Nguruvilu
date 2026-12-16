@@ -14,6 +14,12 @@ local APIS = {
     auth = BEARER, env = { "OPENAI_API_KEY" } },
   ["anthropic-messages"] = { module = "llm.api.anthropic-messages",
     auth = { header = "x-api-key" }, env = { "ANTHROPIC_API_KEY" } },
+  ["openai-responses"] = { module = "llm.api.openai-responses",
+    auth = BEARER, env = { "OPENAI_API_KEY" } },
+  -- Google 的原生协议用 x-goog-api-key（不是 Bearer），base_url 到 /v1beta 为止。
+  ["google-generative"] = { module = "llm.api.google-generative",
+    auth = { header = "x-goog-api-key" }, env = { "GEMINI_API_KEY", "GOOGLE_API_KEY" },
+    base_url = "https://generativelanguage.googleapis.com/v1beta" },
   ["azure/openai-completions"] = { module = "llm.api.openai-completions",
     auth = { header = "api-key", query = { ["api-version"] = "2024-10-21" } },
     env = { "AZURE_OPENAI_API_KEY", "AZURE_API_KEY" },
@@ -30,6 +36,9 @@ local ALIAS = {
   ["chat-completions"] = "openai-completions", completions = "openai-completions",
   anthropic = "anthropic-messages", claude = "anthropic-messages",
   messages = "anthropic-messages", azure = "azure/openai-completions",
+  responses = "openai-responses", ["openai-responses"] = "openai-responses",
+  gemini = "google-generative", google = "google-generative",
+  generativelanguage = "google-generative", ["google-generative"] = "google-generative",
 }
 
 local KNOWN = {}

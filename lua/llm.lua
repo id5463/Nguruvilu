@@ -18,6 +18,7 @@ local APIs = {
   ["openai-completions"] = "llm.api.openai-completions",
   ["openai-responses"] = "llm.api.openai-responses",
   ["anthropic-messages"] = "llm.api.anthropic-messages",
+  ["google-generative"] = "llm.api.google-generative",
 }
 
 --- 一个模型该走哪个实现。

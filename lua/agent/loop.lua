@@ -109,6 +109,11 @@ local function request_step(opts, schemas)
     model = opts.model or (route.model ~= "" and route.model) or get("model") or opts.session.model,
     messages = opts.session.messages, system = opts.system_text, tools = schemas,
     base_url = route.base_url or get("base_url"), key = route.key or get("api_key"),
+    -- 这一轮走哪种协议（llm.stream 按 api_name 选 llm.api/*）：
+    -- 以前没传，于是全都落回默认的 openai-completions —— Anthropic / Responses / Gemini 白写。
+    api_name = route.api,
+    reasoning_effort = get("reasoning_effort"),
+    extra_body = get("extra_body"),
     max_tokens = get("max_output_tokens"),
     timeout = get("llm_timeout_secs"), idle_timeout = get("stream_idle_secs"),
     proxy = get("proxy"),
@@ -437,10 +442,19 @@ local function compact_if_needed(opts)
     previous = previous,
     version = version,
     client = function(request, on_event)
+      -- 和主请求走同一条路：协议 / 地址 / key 都从 settings.route 拿，
+      -- 否则 Anthropic 那家压缩时会拿 openai 形状发过去直接 400。
+      local store = package.loaded["settings"]
+      local r = {}
+      if type(store) == "table" and type(store.route) == "function" then
+        local ok, got = pcall(store.route, opts.session and opts.session.id or nil)
+        if ok and type(got) == "table" then r = got end
+      end
       return opts.llm.stream {
         model = request.model, messages = request.messages,
         system = nil, tools = nil, on_event = on_event,
-        base_url = get("base_url"), key = get("api_key"),
+        api_name = r.api,
+        base_url = r.base_url or get("base_url"), key = r.key or get("api_key"),
         max_tokens = get("max_output_tokens"),
         timeout = get("llm_timeout_secs"), idle_timeout = get("stream_idle_secs"),
         proxy = get("proxy"),

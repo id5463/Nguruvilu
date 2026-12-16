@@ -77,8 +77,10 @@ local function normalize_images(images)
     -- 表只是噪音。
     if type(img) == "string" then
       out[#out + 1] = { url = img }
-    elseif type(img) == "table" and img.url then
-      out[#out + 1] = { url = img.url, detail = img.detail }
+    elseif type(img) == "table" and (img.url or img.file_id or img.file_data) then
+      -- 三种形态都留：url（image_url）、file_id（DeepSeek Files API）、file_data（内联文件块）。
+      out[#out + 1] = { url = img.url, detail = img.detail,
+        file_id = img.file_id, file_data = img.file_data, filename = img.filename }
     end
     -- 没有 url 的附件直接丢掉：一个缺 url 的 image_url 会让整个请求 400，
     -- 而它本来也表达不了任何东西。

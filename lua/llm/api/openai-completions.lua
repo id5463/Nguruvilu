@@ -189,6 +189,8 @@ function M.stream(opts)
     system = opts.system,
     tools = opts.tools,
     stream = true,
+    reasoning_effort = opts.reasoning_effort,
+    extra_body = opts.extra_body,
   })
   body.stream_options = STREAM_OPTIONS
 

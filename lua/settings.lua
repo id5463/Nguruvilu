@@ -36,6 +36,9 @@ local M = {}
 -- 自己决定上限，比内核替它挑一个数字安全。
 local DEFAULTS = {
   base_url = "",
+  -- 这一轮走哪种协议：openai-completions / openai-responses / anthropic-messages / google-generative。
+  -- 空 = 按模型名与厂商推断（route() 里那条规则）。
+  api = "",
   -- 走哪个代理连网关。空 = 直连。旧内核就有这个键，v2 一直没读它。
   proxy = "",
   api_key = "",
@@ -81,12 +84,18 @@ local DEFAULTS = {
     keep_recent = 8,
     keep_images = 2,
   },
+  -- 读图（read_image 工具）：超过 image_compress_over_kb 的大图先自动压。
+  image_auto_compress = true,
+  image_compress_over_kb = 200,
+  image_max_side = 1568,
+  image_jpeg_quality = 80,
   packs = {},
   extra_body = {},
 }
 
 -- 这些改了下一步就用，写它们不需要任何后续动作。
-local IMMEDIATE = { "model", "max_output_tokens", "base_url", "reasoning_effort" }
+local IMMEDIATE = { "model", "max_output_tokens", "base_url", "reasoning_effort", "api",
+    "image_auto_compress", "image_compress_over_kb", "image_max_side", "image_jpeg_quality" }
 
 -- 这些改了要 `agent.renew` 才生效（回合冻结）。
 local DEFERRED = { "tools", "skill_mode", "packs" }
@@ -365,7 +374,24 @@ function M.route(session)
     if type(from_env) == "string" and from_env ~= "" then key, key_from = from_env, "env" end
   end
 
+  -- 协议：会话覆盖 > 全局 route > provider 声明 > 按模型名猜 > 默认 openai-completions。
+  local api = (type(from_session.api) == "string" and from_session.api ~= "" and from_session.api)
+    or (type(route.api) == "string" and route.api ~= "" and route.api)
+    or (type(merged.api) == "string" and merged.api ~= "" and merged.api)
+    or (provider and type(provider.api) == "string" and provider.api ~= "" and provider.api)
+    or nil
+  if api == nil and type(model) == "string" and model ~= "" then
+    local lower = model:lower()
+    if lower:match("^claude") or lower:match("/claude") then
+      api = "anthropic-messages"
+    elseif lower:match("^gemini") or lower:match("/gemini") then
+      api = "google-generative"
+    end
+  end
+  if api == nil then api = "openai-completions" end
+
   return {
+    api = api,
     provider = provider_name ~= "" and provider_name or "legacy",
     model = model,
     base_url = base_url,

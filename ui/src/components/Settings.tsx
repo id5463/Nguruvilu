@@ -69,6 +69,17 @@ const SECTIONS: Section[] = [
     ],
   },
   {
+    id: 'image',
+    label: '读图',
+    about: 'read_image 工具：大图先自动压成 JPEG 再交给模型（默认开）。',
+    fields: [
+      { path: 'image_auto_compress', label: '自动压缩', kind: 'bool' },
+      { path: 'image_compress_over_kb', label: '超过多少 KB 才压', kind: 'number' },
+      { path: 'image_max_side', label: '压缩后长边上限', kind: 'number' },
+      { path: 'image_jpeg_quality', label: 'JPEG 质量', kind: 'number' },
+    ],
+  },
+  {
     id: 'net',
     label: '连接',
     about: '代理、超时、重试。走代理时填 http://127.0.0.1:端口。',

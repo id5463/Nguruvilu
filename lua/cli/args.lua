@@ -38,13 +38,15 @@ local VALUE = {
   -- `pack` 的两个层选择：`--scope global|session` 说动哪一层，`--session <id>` 说
   -- 是哪一段对话。后者是值（可重复出现，取最后一个），因为一段对话只有一个 id。
   scope = false, as = false,
+  -- routes 用：选哪个供应商；--refresh 是开关（下面 BOOL）。
+  provider = false,
 }
 
 local BOOL = {
   version = true, help = true, bare = true, new_session = true,
   json = true, quiet = true, git_snapshot = true, all = true,
   cost = true, pin = true, offline = true, delete = true,
-  windows = true, verbose = true,
+  windows = true, verbose = true, refresh = true,
   -- `--serve` 带值时是地址，不带值时是默认地址；两种都认，所以放在 VALUE
   -- 里，缺值时由 cli.main 补默认值。
 }

@@ -25,6 +25,7 @@ local ORDER = {
   "llm.provider",
   "llm.providers",
   "llm.models",
+  "llm.catalog",
   "tools.registry",
   "tools.builtin",
   "tools.read",

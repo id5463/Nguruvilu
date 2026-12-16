@@ -32,10 +32,11 @@ local ROWS = {
   },
   {
     id = "google", name = "Google",
-    -- Google 自己的兼容端点，不是原生 generateContent；原生协议没有实现。
-    base_url = "https://generativelanguage.googleapis.com/v1beta/openai",
+    -- 原生 generateContent（llm/api/google-generative.lua）；OpenAI 兼容端点仍能走，
+    -- 但那要显式把 api 改成 openai-completions + 那个 /openai 后缀的 base_url。
+    base_url = "https://generativelanguage.googleapis.com/v1beta",
     env_keys = { "GEMINI_API_KEY", "GOOGLE_API_KEY" },
-    api = "openai-completions",
+    api = "google-generative",
     models = { "gemini-3.1-pro-preview", "gemini-2.5-pro", "gemini-2.5-flash" },
   },
   {

@@ -370,6 +370,22 @@ function M.publish_settings()
     end
   end
 
+  -- /models 拉回来的清单也进候选（`ngu routes --refresh` 写进 models.json）。
+  do
+    local catalog = package.loaded["llm.catalog"] or (pcall(require, "llm.catalog") and package.loaded["llm.catalog"]) or nil
+    local base = type(layer.base_url) == "string" and layer.base_url or ""
+    local provider = type(layer.route) == "table" and layer.route.provider or ""
+    local identity = package.loaded["llm.providers"]
+    if base == "" and type(identity) == "table" and type(provider) == "string" and provider ~= "" then
+      local ok, row = pcall(identity.get, provider)
+      if ok and type(row) == "table" then base = row.base_url end
+    end
+    if type(catalog) == "table" and base ~= "" and type(catalog.list) == "function" then
+      local got = catalog.list(host.home, base)
+      for _, item in ipairs(type(got) == "table" and got or {}) do note(item.id) end
+    end
+  end
+
   local out = {
     layer = layer,
     model_options = options,
@@ -951,6 +967,11 @@ function M.run(argv)
   -- 排在窗口和 `-p` 之前，原因和 config/doctor 一样——掉的进去就是一句"没有问题可答"。
   if parsed.command == "pack" then
     return need("cli.pack").run(parsed.positionals or {}, parsed.flags)
+  end
+
+  -- `routes`：看/拉模型清单（模型名一直在变，能问 /models 就别手输）。
+  if parsed.command == "routes" then
+    return need("cli.routes").run(parsed.positionals or {}, parsed.flags)
   end
 
   -- `--serve` 是另一条路：不跑一轮对话，起服务让浏览器连上来。
