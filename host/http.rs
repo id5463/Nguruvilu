@@ -735,7 +735,10 @@ fn answer(
                     .and_then(|value| value.get("session").and_then(|v| v.as_str()).map(str::to_string))
             })
             .unwrap_or_default();
-        if !session.is_empty() {
+        // 已经是被转发过来的，就不要再转 —— 否则工作进程查到的是**自己的**
+        // 端口，会不停地把停止转发给自己（新的结构下 /c/<id>/api/cancel 直接落在
+        // 工作进程上，所以这一条现在真会被走到）。
+        if !forwarded_here && !session.is_empty() {
             if let Some(port) = crate::forward::loopback_port(&crate::home_dir(), &session) {
                 let path_with_session = format!("/api/cancel?session={session}");
                 // forward 把 stream 交出去；失败时连接已经被它带走，不能再写响应。
