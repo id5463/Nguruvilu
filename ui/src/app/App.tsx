@@ -60,6 +60,14 @@ const PANEL: Record<string, React.CSSProperties> = {
           gap: 6, padding: '10px 0', color: 'var(--fg,#18181b)', font: 'inherit' },
   railText: { writingMode: 'vertical-rl', fontSize: 12, letterSpacing: '.08em' },
   railBadge: { fontSize: 11, color: 'var(--muted,#6b7280)' },
+  rowBtn: { display: 'flex', gap: 6, alignItems: 'baseline', width: '100%', padding: '2px 0',
+            border: 'none', background: 'transparent', cursor: 'pointer', font: 'inherit',
+            color: 'var(--fg,#18181b)', textAlign: 'left' },
+  detail: { margin: '2px 0 6px 10px', padding: '4px 6px', borderLeft: '2px solid var(--border,#e4e4e7)' },
+  kv: { color: 'var(--muted,#6b7280)', fontSize: 11, marginTop: 2 },
+  pre: { margin: '2px 0 4px', padding: 6, borderRadius: 6, background: 'var(--code-bg,#f5f6f8)',
+         fontSize: 11, lineHeight: 1.45, maxHeight: 260, overflow: 'auto', whiteSpace: 'pre-wrap',
+         wordBreak: 'break-word' },
 };
 const S: Record<'banner' | 'error' | 'composer' | 'build' | 'tools' | 'gear' | 'action', CSSProperties> = {
   banner: {
@@ -196,6 +204,10 @@ export function App() {
     if (embedded) document.documentElement.dataset.embedded = '1';
   }, [embedded]);
   // 这个对话的所有工具调用（按到达顺序）—— 轨迹面板用。
+  // 展开着的调用（轨迹 / 子代理各一个）与它们拉到的日志。
+  const [openCall, setOpenCall] = useState('');
+  const [openAgent, setOpenAgent] = useState('');
+  const [logs, setLogs] = useState<Record<string, string>>({});
   const calls = useMemo(() => state.messages.flatMap((m) => m.tools ?? []), [state.messages]);
   // 子代理：名字里带 delegate / subagent / spawn 的调用。
   const agents = useMemo(
@@ -289,6 +301,21 @@ export function App() {
     },
     [refresh],
   );
+
+  // 展开一个子代理时拉它的日志（子代理自己的对话就在里面）。
+  useEffect(() => {
+    if (openAgent === '') return;
+    const call = agents.find((one) => one.id === openAgent);
+    const body = String(call?.body ?? '');
+    const matched = /日志：([^\n]+)/.exec(body);
+    if (matched === null) return;
+    const file = matched[1].trim().split(/[\\/]/).pop();
+    if (file === undefined || logs[openAgent] !== undefined) return;
+    void fetch(base() + '/api/log?name=' + encodeURIComponent(file))
+      .then((r) => r.text())
+      .then((text) => setLogs((old) => ({ ...old, [openAgent]: text })))
+      .catch(() => {});
+  }, [openAgent, agents, logs]);
 
   // 清单每 2 秒拉一次（而不是只在事件时拉）。
   //
@@ -474,13 +501,27 @@ export function App() {
                     {agents.length === 0 ? (
                       <div style={PANEL.empty}>还没有子代理</div>
                     ) : (
-                      agents.map((c) => (
-                        <div key={c.id} style={PANEL.row} title={String(c.args?.prompt ?? c.args?.task ?? '')}>
-                          <span style={{ color: c.ok === undefined ? 'var(--accent,#2f6feb)' : c.ok === false ? 'var(--danger,#d33a3a)' : 'var(--ok,#1f9254)' }}>●</span>
-                          <span style={PANEL.name}>{c.name}</span>
-                          <span style={PANEL.meta}>{c.ms !== undefined ? `${c.ms}ms` : c.ok === undefined ? '跑着' : ''}</span>
-                        </div>
-                      ))
+                        agents.map((c) => (
+                          <div key={c.id}>
+                            <button style={PANEL.rowBtn}
+                              onClick={() => setOpenAgent((cur) => (cur === c.id ? '' : c.id))}
+                              title={String(c.args?.prompt ?? c.args?.task ?? '')}>
+                              <span style={{ color: c.ok === undefined ? 'var(--accent,#2f6feb)' : c.ok === false ? 'var(--danger,#d33a3a)' : 'var(--ok,#1f9254)' }}>●</span>
+                              <span style={PANEL.name}>{c.name}</span>
+                              <span style={PANEL.meta}>{c.ms !== undefined ? `${c.ms}ms` : c.ok === undefined ? '跑着' : ''} {openAgent === c.id ? '▾' : '▸'}</span>
+                            </button>
+                            {openAgent === c.id && (
+                              <div style={PANEL.detail}>
+                                <div style={PANEL.kv}>任务：{String(c.args?.prompt ?? c.args?.task ?? '') || '（没写）'}</div>
+                                {(() => {
+                                  const m = /会话：([^\n]+)/.exec(String(c.body ?? ''));
+                                  return m !== null ? <div style={PANEL.kv}>会话：{m[1]}</div> : null;
+                                })()}
+                                <pre style={PANEL.pre}>{(logs[c.id] ?? '（还没有日志）').slice(-4000)}</pre>
+                              </div>
+                            )}
+                          </div>
+                        ))
                     )}
                   </div>
                 </>
@@ -501,10 +542,28 @@ export function App() {
                   </div>
                   <div style={PANEL.body}>
                     {calls.map((c) => (
-                      <div key={c.id} style={PANEL.row} title={String(c.args?.command ?? c.args?.path ?? '')}>
-                        <span>{c.ok === false ? '✗' : c.ok === undefined ? '●' : '✓'}</span>
-                        <span style={PANEL.name}>{c.name}</span>
-                        <span style={PANEL.meta}>{c.ms !== undefined ? `${c.ms}ms` : ''}</span>
+                      <div key={c.id}>
+                        <button
+                          style={PANEL.rowBtn}
+                          onClick={() => setOpenCall((cur) => (cur === c.id ? '' : c.id))}
+                          title={String(c.args?.command ?? c.args?.path ?? '')}
+                        >
+                          <span>{c.ok === false ? '✗' : c.ok === undefined ? '●' : '✓'}</span>
+                          <span style={PANEL.name}>{c.name}</span>
+                          <span style={PANEL.meta}>{c.ms !== undefined ? `${c.ms}ms` : ''} {openCall === c.id ? '▾' : '▸'}</span>
+                        </button>
+                        {openCall === c.id && (
+                          <div style={PANEL.detail}>
+                            <div style={PANEL.kv}>参数</div>
+                            <pre style={PANEL.pre}>{JSON.stringify(c.args ?? {}, null, 1).slice(0, 2000)}</pre>
+                            {c.body !== undefined && (
+                              <>
+                                <div style={PANEL.kv}>结果</div>
+                                <pre style={PANEL.pre}>{String(c.body).slice(0, 3000)}</pre>
+                              </>
+                            )}
+                          </div>
+                        )}
                       </div>
                     ))}
                   </div>

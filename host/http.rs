@@ -823,6 +823,27 @@ fn answer(
         return write_response(stream, 200, "application/json; charset=utf-8", reply.into_bytes());
     }
 
+    // 子代理的日志（delegate 写在 <home>/delegate/<name>.log）。
+    // 界面展开一个子代理时读它 —— 那就是那个子代理自己的对话。
+    if path.split('?').next() == Some("/api/log") {
+        let name = query_value(&path, "name").unwrap_or_default();
+        let safe = !name.is_empty()
+            && name.len() < 128
+            && !name.contains('/')
+            && !name.contains('\\')
+            && !name.contains("..");
+        if !safe {
+            return write_response(stream, 400, "text/plain; charset=utf-8",
+                b"bad name".to_vec());
+        }
+        let file = crate::home_dir().join("delegate").join(&name);
+        let text = match std::fs::read_to_string(&file) {
+            Ok(text) => text,
+            Err(_) => "（没找到这份日志）".to_string(),
+        };
+        return write_response(stream, 200, "text/plain; charset=utf-8", text.into_bytes());
+    }
+
     if path.starts_with("/api/") {
         return write_response(
             stream,
