@@ -13,6 +13,10 @@ local M = {}
 local function mod(name)
   local ok, module = pcall(require, "tools." .. name)
   if not ok then
+    -- 以前这里静默返回 nil：一个工具文件有语法错，模型就**看不到这个工具**，
+    -- 于是它只能绕道用 bash 去调 —— 而我们这边一个字都不会说。
+    -- 现在至少留一句到 stderr。
+    io.stderr:write("[tools] tools/" .. name .. ".lua 加载失败：" .. tostring(module) .. "\n")
     return nil
   end
   return module
