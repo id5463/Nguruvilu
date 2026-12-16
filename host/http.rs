@@ -768,6 +768,13 @@ fn answer(
     //
     // 事件流（SSE）也是这条：边收边写，不能攒整包 —— 攒了流式就废了。
     if let Some(tail) = path.strip_prefix("/c/") {
+        // 只有**入口**（没被转发过来、也没被钉住的进程）才代理 /c/ 路径。
+        // 被钉住的进程自己听到 /c/ 时，查到的 loopback_port 就是它自己 ——
+        // 不挡的话又是一次"转发给自己"的无限递归（和刚修的 /api/cancel 同类）。
+        if forwarded_here || std::env::var("NGU_PINNED").map(|v| !v.is_empty()).unwrap_or(false) {
+            return write_response(stream, 404, "application/json; charset=utf-8",
+                b"{\"error\":\"/c/ proxy is entry-only\"}".to_vec());
+        }
         let (raw_id, rest) = match tail.split_once('/') {
             Some((id, rest)) => (id, rest),
             None => (tail, ""),
@@ -805,7 +812,8 @@ fn answer(
     }
 
     // 新建一个对话：生成 id + 起它自己的进程，返回 id 给壳。
-    if path.split('?').next() == Some("/api/shell/new") && method == "POST" {
+    // 只有入口能建对话；被钉住的进程（一个对话一份）不该再派生。
+    if path.split('?').next() == Some("/api/shell/new") && method == "POST" && !pinned_self {
         let home = crate::home_dir();
         let id = new_session_id();
         let reply = match crate::worker::ensure(&home, &id) {
