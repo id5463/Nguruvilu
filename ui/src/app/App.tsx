@@ -1,5 +1,5 @@
 import type { Part } from '../types';
-import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
+import { useMemo, useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import type { CSSProperties } from 'react';
 import type { ChatMessage, ChatState, Ev, Session, SessionRead } from '../types';
 import Layout from '../components/Layout';
@@ -26,6 +26,25 @@ type Action =
 
 const COLUMN: CSSProperties = { width: '100%', maxWidth: 820, boxSizing: 'border-box', margin: '0 auto' };
 
+const EMBEDDED_CSS = `
+  html[data-embedded] .nv-layout { grid-template-columns: minmax(0,1fr); grid-template-areas: "bar" "main"; }
+  html[data-embedded] .nv-sidebar, html[data-embedded] .nv-details { display: none; }
+  html[data-embedded] .nv-bar .nv-toggle { display: none; }
+  html[data-embedded] .nv-main { padding: 0 172px; }
+`;
+const PANEL: Record<string, React.CSSProperties> = {
+  left: { position: 'fixed', left: 8, top: 56, width: 156, maxHeight: 'calc(100% - 120px)', overflowY: 'auto',
+          border: '1px solid var(--border,#e4e4e7)', borderRadius: 8, padding: 8,
+          background: 'color-mix(in srgb, var(--bg,#fff) 88%, transparent)', zIndex: 5, fontSize: 12 },
+  right: { position: 'fixed', right: 8, top: 56, width: 156, maxHeight: 'calc(100% - 120px)', overflowY: 'auto',
+           border: '1px solid var(--border,#e4e4e7)', borderRadius: 8, padding: 8,
+           background: 'color-mix(in srgb, var(--bg,#fff) 88%, transparent)', zIndex: 5, fontSize: 12 },
+  head: { fontWeight: 600, color: 'var(--fg,#18181b)', marginBottom: 6, fontSize: 12 },
+  row: { display: 'flex', gap: 6, alignItems: 'baseline', padding: '2px 0', color: 'var(--fg,#18181b)' },
+  name: { flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+  meta: { color: 'var(--muted,#6b7280)', fontSize: 11 },
+  empty: { color: 'var(--muted,#6b7280)' },
+};
 const S: Record<'banner' | 'error' | 'composer' | 'build' | 'tools' | 'gear' | 'action', CSSProperties> = {
   banner: {
     flex: 'none', padding: '6px 16px', fontSize: 12.5, textAlign: 'center', color: 'var(--muted,#6b7280)',
@@ -143,6 +162,20 @@ export function App() {
   // SSE 回调读不到下一帧的 state，当前会话 id 必须同步可见
   const active = useRef('');
   // 当前清单的引用：认领 session.start 时要排除"清单里已有的会话"（那是别人的）。
+  // 这个页面是壳里的 iframe（/c/<会话>/）吗？是的话：
+  //   · 会话列表归壳管 —— 这里那列隐藏（不然一个页面里有两列会话列表）
+  //   · 左右各开一个面板：左边子代理，右边轨迹
+  const embedded = typeof location !== 'undefined' && location.pathname.startsWith('/c/');
+  useEffect(() => {
+    if (embedded) document.documentElement.dataset.embedded = '1';
+  }, [embedded]);
+  // 这个对话的所有工具调用（按到达顺序）—— 轨迹面板用。
+  const calls = useMemo(() => state.messages.flatMap((m) => m.tools ?? []), [state.messages]);
+  // 子代理：名字里带 delegate / subagent / spawn 的调用。
+  const agents = useMemo(
+    () => calls.filter((c) => /delegate|subagent|agent\.spawn/i.test(c.name ?? '')),
+    [calls],
+  );
   const listRef = useRef<Session[]>([]);
 
   listRef.current = list;
@@ -382,6 +415,36 @@ export function App() {
       overlay={<Settings open={settingsOpen} onClose={() => setSettingsOpen(false)} session={state.session || ''} />}
       main={
         <>
+        {embedded && (
+          <>
+            <style>{EMBEDDED_CSS}</style>
+            <aside style={PANEL.left}>
+              <div style={PANEL.head}>子代理 {agents.length > 0 ? `· ${agents.length}` : ''}</div>
+              {agents.length === 0 ? (
+                <div style={PANEL.empty}>还没有子代理</div>
+              ) : (
+                agents.map((c) => (
+                  <div key={c.id} style={PANEL.row} title={String(c.args?.prompt ?? c.args?.task ?? '')}>
+                    <span style={{ color: c.ok === undefined ? 'var(--accent,#2f6feb)' : c.ok === false ? 'var(--danger,#d33a3a)' : 'var(--ok,#1f9254)' }}>●</span>
+                    <span style={PANEL.name}>{c.name}</span>
+                    <span style={PANEL.meta}>{c.ms !== undefined ? `${c.ms}ms` : c.ok === undefined ? '跑着' : ''}</span>
+                  </div>
+                ))
+              )}
+            </aside>
+            <aside style={PANEL.right}>
+              <div style={PANEL.head}>轨迹 · {calls.length} 次调用</div>
+              {calls.map((c) => (
+                <div key={c.id} style={PANEL.row} title={String(c.args?.command ?? c.args?.path ?? '')}>
+                  <span>{c.ok === false ? '✗' : c.ok === undefined ? '●' : '✓'}</span>
+                  <span style={PANEL.name}>{c.name}</span>
+                  <span style={PANEL.meta}>{c.ms !== undefined ? `${c.ms}ms` : ''}</span>
+                </div>
+              ))}
+            </aside>
+          </>
+        )}
+
           <Slot name="main.above" ctx={{ session: state.session ?? undefined, packs: activePacks }} />
           {hint !== '' && <div role="status" style={S.banner}>{hint}</div>}
           <ChatStream
