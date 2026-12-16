@@ -133,6 +133,7 @@ function M.all()
         task = { type = "string", description = "完整任务，自成一体" },
         cwd = { type = "string", description = "它在哪里跑" },
         packs = { type = "string", description = "它看得见哪些包：none / all / 逗号分隔（默认 none）" },
+        model = { type = "string", description = "这个子代理用哪个模型（不给就跟全局设置一样；不会动 settings.json）" },
         session = { type = "string", description = "续在已有会话上" },
       },
       required = { "task" },

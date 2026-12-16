@@ -20,7 +20,8 @@
 local M = {}
 
 -- 等第一帧的时间。实测 v2 从启动到 `session.start` 约 60ms，这里留一个数量级的余量。
-local FIRST_FRAME_MS = 700
+-- 700ms 不够：装了包（--packs all）时启动要 1~2 秒，于是明明起来了还返回"还没看到 session.start"。
+local FIRST_FRAME_MS = 3000
 
 local function trim(text) return (tostring(text or ""):gsub("^%s+", ""):gsub("%s+$", "")) end
 
@@ -126,7 +127,8 @@ end
 
 --- 派一个子任务出去。立刻返回，不等它跑完。
 ---
---- 参数 `{ task, cwd, packs, model, session }`：
+--- 参数 `{ task, cwd, packs, model, session }`：model 是**这次子代理用哪个模型**
+--- （不给就跟全局设置一样；走 CLI 的 --model，不动 settings.json）。
 ---   * `task`   整段任务（它看不到这段对话，所以必须自带全部背景）
 ---   * `cwd`    它在哪里跑（默认继承当前目录）
 ---   * `packs`  它看得见哪些包（`"none"` / `"all"` / 逗号分隔；默认 none）
@@ -157,10 +159,12 @@ function M.delegate(args)
   -- 先按"自己这份 exe"算（exe 不给 → agent.spawn 按当前进程找自己的 exe）。
   -- 用 pcall 包住：`agent.spawn` 找不到 exe 时是 **抛错** 不是返回 nil，
   -- 不包的话兜底那段根本走不到（实测错误直接穿透成"工具 delegate 抛错"）。
+  local sub_model = trim(args.model) ~= "" and trim(args.model) or nil
   local good, spec, err = pcall(spawn.spawn, {
     prompt = task,
     cwd = trim(args.cwd) ~= "" and trim(args.cwd) or nil,
     packs = args.packs,
+    model = sub_model,
     bare = false,
   })
   if not good then
@@ -172,6 +176,7 @@ function M.delegate(args)
       prompt = task,
       cwd = trim(args.cwd) ~= "" and trim(args.cwd) or nil,
       packs = args.packs,
+      model = sub_model,
       bare = false,
       exe = cli,
     })

@@ -129,6 +129,11 @@ function M.spawn(opts)
   if type(opts) ~= "table" then
     error("agent.spawn: 参数必须是一张表 { prompt, cwd, packs, bare }", 2)
   end
+  if type(opts.model) ~= "nil" and opts.model ~= nil then
+    if type(opts.model) ~= "string" or opts.model == "" then
+      error("agent.spawn: model 要么不给（跟全局设置一样），要么给一个名字", 2)
+    end
+  end
   if type(opts.prompt) ~= "string" or opts.prompt == "" then
     error("agent.spawn: 需要 prompt（它就是这个 agent 的全部任务）", 2)
   end
@@ -152,6 +157,11 @@ function M.spawn(opts)
   if cwd then
     args[#args + 1] = "--cwd"
     args[#args + 1] = cwd
+  end
+  -- 子代理换模型：CLI 早就有 `--model <名字>`（flags.model → settings_for 的覆盖层）。
+  if type(opts.model) == "string" and opts.model ~= "" then
+    args[#args + 1] = "--model"
+    args[#args + 1] = opts.model
   end
   args[#args + 1] = "-p"
   args[#args + 1] = opts.prompt

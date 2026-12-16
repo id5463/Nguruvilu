@@ -320,9 +320,11 @@ function M.load(opts)
     for _, name in ipairs(only) do allowed[tostring(name)] = true end
   end
 
-  local ok_entries, entries = pcall(ledger.entries, { session = opts.session })
+  -- pcall 只收两个值的话，entries 返回的**错误文本**会被丢掉（外面看到的是
+  -- "(账本) 起不来：nil"，等于没说）。这里把三个值都收下。
+  local ok_entries, entries, entries_err = pcall(ledger.entries, { session = opts.session })
   if not ok_entries or type(entries) ~= "table" then
-    report.failed[#report.failed + 1] = { id = "(账本)", why = why(entries) }
+    report.failed[#report.failed + 1] = { id = "(账本)", why = why(entries_err or entries) }
     return report
   end
 

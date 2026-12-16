@@ -66,7 +66,8 @@ local function session_id()
     if ok and type(id) == "string" then return id end
   end
   local env = type(host.env) == "function" and host.env("NGU_SESSION") or nil
-  return type(env) == "string" and env or nil
+  -- 空串不算会话 id（环境变量被清成 "" 的时候）—— 否则下游会报"会话 id 必须非空"。
+  return type(env) == "string" and env ~= "" and env or nil
 end
 
 --- 这段对话看得见哪些包：`--packs none|all|a,b`，`--bare` 等于 none。

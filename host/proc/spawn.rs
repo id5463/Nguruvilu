@@ -194,7 +194,19 @@ pub fn spawn(spec: SpawnSpec) -> Result<u32> {
 
     let mut command = Command::new(&exe);
     command.args(&args);
-    command.envs(env.iter().map(|(key, value)| (key.as_str(), value.as_str())));
+    // 空值 = **删掉**这个变量（env_remove），不是"设成空串"。
+    //
+    // 实测出来的差别：子代理的身份变量要清掉，若设成 "" 它仍是"存在但为空"，
+    // 而 `cli.main` 的 session_id() 会把 "" 当成一个会话 id 传下去 →
+    // 包账本报 "pack.scope: 会话 id 必须是非空字符串" → 子代理的 packs 全装不上
+    // （用户看到的"packs 传了没用"）。cmd 的 `set X=` 是删掉，所以手敲命令反而正常。
+    for (key, value) in env.iter() {
+        if value.is_empty() {
+            command.env_remove(key);
+        } else {
+            command.env(key, value);
+        }
+    }
     // 能让子进程说 UTF-8 的运行时，就在这里对齐 —— 调用方显式给了的不覆盖。
     //
     // 只解输出不够：python 读我们写进 stdin 的 JSON 时，默认也按控制台代码页解，
