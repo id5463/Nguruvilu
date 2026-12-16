@@ -346,7 +346,25 @@ export function App() {
         const want = '#s=' + id;
         if (location.hash !== want) history.replaceState(null, '', want);
       })
-      .catch(fail);
+      .catch((e: unknown) => {
+        // "没有这个会话" 有两种情况，都要当成新对话，而不是报错：
+        //   1. 壳点了「新对话」—— id 是刚生成的，文件要等第一条消息才建
+        //   2. iframe 就是为这个 id 开的，用户还没说话
+        // 以前这里直接显示成红色错误条（用户看到的 404 就是它）。
+        const text = e instanceof Error ? e.message : String(e);
+        if (text.includes('没有这个会话')) {
+          active.current = id;
+          dispatch({ t: 'load', session: id, messages: [], running: false });
+          setWindow({ total: 0, loaded: 0 });
+          try {
+            localStorage.setItem('ngu.session', id);
+          } catch { /* 隐私模式 */ }
+          const want = '#s=' + id;
+          if (location.hash !== want) history.replaceState(null, '', want);
+          return;
+        }
+        fail(e);
+      });
   }, [fail]);
 
   const fresh = useCallback(() => {
