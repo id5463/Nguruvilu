@@ -759,7 +759,7 @@ end
 --- 烧在"没有活"这件事上（实测空闲 101% 单核）。
 function M.handle_prompt(flags, wait_ms)
   -- 这一轮挂着的锁文件路径（写出来给侧栏看"运行中"）。
-  local running_lock = nil
+  -- （回合在不在跑）不再靠锁文件：工作进程从自己 emit 的事件里答（host/registry.rs）。
   local runner = need("cli.run")
   local get = settings_for(flags)
 
@@ -807,34 +807,14 @@ function M.handle_prompt(flags, wait_ms)
       -- 会话开始**和**结束都推一次清单：侧栏的标题、时间、"最近聊过"都要立刻动，
       -- 之前只在开始时推，回合结束后那个对话仍停在旧位置（用户说"刷新不及时"）。
       if type(event) == "table" then
-        -- 回合期间挂一个锁文件：<sessions>/<id>.lock。
-        --
-        -- `session.list` 的 running 就是看这个文件在不在，侧栏那个绿点也是它 ——
-        -- 以前**没有任何地方创建它**，所以"这个对话是不是在跑"永远是 false（用户说的
-        -- "不点开也要能看出它在不在运行"）。
-        if event.ev == "session.start" and type(event.session) == "string" then
-          running_lock = host.home .. "/sessions/" .. event.session .. ".lock"
-          -- 锁里写**自己的 pid**：进程被杀时没人来删这个文件，读的人要靠它判断
-          -- "这份锁还作不作数"（僵死的锁会让没在跑的对话一直亮绿灯）。
-          local me = type(host.proc) == "table" and type(host.proc.pid) == "function" and host.proc.pid() or 0
-          pcall(host.fs.write, running_lock, tostring(me))
-        elseif event.ev == "session.end" or event.ev == "error" then
-          -- 只在整段会话结束时删。`turn.end` 是**一步**结束（一次模型调用），
-          -- 多步的回合里它每步都发 —— 以前按它删锁，工具一调灯就灭了。
-          if running_lock ~= nil then
-            pcall(host.fs.remove, running_lock)
-            running_lock = nil
-          end
-        end
+        -- 不再挂锁文件：回合在不在跑这件事，工作进程从自己 emit 的事件里答
+        -- （host/registry.rs 的 observe + /api/status），入口要用就去问那个进程。
+        -- 那份 <id>.lock 有两个毛病：进程被杀就僵死、还得靠 pid 判活。
         if event.ev == "session.start" or event.ev == "session.end" or event.ev == "turn.end" then
           M.publish()
         end
       end
-      -- 回灌事件由宿主做（host/relay.rs，在 host.emit 里入队）。
-      --
-      -- 这里以前还留着一份 Lua 版的 relay_to_front：它在模型流式回调里发阻塞请求，
-      -- 大多数发不出去被吞掉，只有 session.start / turn.end / session.end 这几条稀疏
-      -- 的事件能成功 —— 于是它们和宿主那条路各送一次，入口流里每个都出现 2 次。
+      -- 事件只进本进程的 bus（host.emit）—— 小前端（iframe）直连它的 /events。
       local emit_ok, emit_err = pcall(host.emit, host.json_encode(event))
       if not emit_ok then
         io.stderr:write("[serve] emit 失败: " .. tostring(emit_err))
@@ -846,11 +826,7 @@ function M.handle_prompt(flags, wait_ms)
     host.emit(host.json_encode({ ev = "error", message = tostring(run_err) }))
   end
 
-    -- 兜底：这一轮不管怎么结束（正常、报错、被停止），锁都要摘掉，否则侧栏会一直转圈。
-    if running_lock ~= nil then
-      pcall(host.fs.remove, running_lock)
-      running_lock = nil
-    end
+
 
   -- 每轮之后刷新：新会话要出现在列表里，包集合也可能变了（对话中途换包）。
   M.publish()

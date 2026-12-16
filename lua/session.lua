@@ -157,7 +157,8 @@ function M.load(id)
   header.id = header.id or id
   header.updated_at = header.updated_at or header.created_at
   header.messages = messages
-  header.running = host.fs.exists(("%s/sessions/%s.lock"):format(host.home, header.id))
+    -- 回合在不在跑由那个对话自己的进程答（不写锁文件了）。
+  header.running = false
   if #dropped > 0 then
     header.dropped = dropped
   end

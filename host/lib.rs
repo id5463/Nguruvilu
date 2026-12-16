@@ -13,7 +13,7 @@ pub mod lua;
 pub mod net;
 pub mod proc;
 pub mod procs;
-pub mod relay;
+pub mod registry;
 pub mod worker;
 pub mod session_read;
 pub mod sq;

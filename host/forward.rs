@@ -25,33 +25,8 @@ use std::path::Path;
 /// 只认回环地址：`endpoint` 是别的机器的地址时不该被当成"内部工作进程"去连，
 /// 那会把一台机器上的请求转发到另一台上去。
 pub fn loopback_port(home: &Path, session: &str) -> Option<u16> {
-    if session.is_empty() || session.contains('/') || session.contains('\\') || session.contains("..") {
-        return None;
-    }
-    let text = std::fs::read_to_string(home.join("sessions").join(session).join("endpoint")).ok()?;
-    let url = text.trim();
-    let rest = url
-        .strip_prefix("http://127.0.0.1:")
-        .or_else(|| url.strip_prefix("http://localhost:"))?;
-    let port = rest.split('/').next()?.parse::<u16>().ok()?;
-    if port == 0 {
-        return None;
-    }
-    // 这个端口还活着吗？
-    //
-    // `endpoint` 是"谁在服务这个对话"的便条，进程死了便条不会自己消失。之前不查
-    // 活不活：转发到一个死端口 → 客户端拿到空响应（浏览器 "Failed to fetch"），
-    // 整个对话打不开。实测就是这么坏的（几个测试留下的死端口）。
-    let ok = std::net::TcpStream::connect_timeout(
-        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-        std::time::Duration::from_millis(120),
-    )
-    .is_ok();
-    if !ok {
-        let _ = std::fs::remove_file(home.join("sessions").join(session).join("endpoint"));
-        return None;
-    }
-    Some(port)
+    // 端口不再写在 sessions/<id>/endpoint 里 —— 由入口的登记簿回答（见 registry.rs）。
+    crate::registry::port(home, session)
 }
 
 /// 把一次请求转给 `port`，回应原样写回 `client`。
@@ -69,14 +44,9 @@ pub fn forward(
 
     // 请求头只给最小的那几个：Host 换成工作进程，Connection: close 让对面读全就关，
     // 这样我们这边 copy 到 EOF 就是完整回应，不需要解析分块。
-    // `x-ngu-front` 告诉对端"这份请求是谁转的" —— 它的事件要回给这一份，
-    // 不是回给 home 下那个会被后起程序覆盖的 front.addr。
-    let front = client
-        .local_addr()
-        .map(|a| format!("127.0.0.1:{}", a.port()))
-        .unwrap_or_default();
+    // （x-ngu-front 已不需要：回灌层删掉了，事件由各自的 iframe 直连 /events）
     let head = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Ngu-Forwarded: 1\r\nX-Ngu-Front: {front}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Ngu-Forwarded: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     upstream.write_all(head.as_bytes())?;

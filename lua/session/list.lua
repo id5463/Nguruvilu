@@ -111,29 +111,6 @@ end
 -- 每秒来一遍就是常驻 9% CPU —— 用户会直接感到卡。文件没变就别再读。
 local cache = {}
 
--- 这份锁还算不算"在运行"。
---
--- 只有文件存在是不够的：进程被 kill 时没人删锁，那样没在跑的对话会一直亮绿灯。
--- 锁里存着写它的 pid，所以：pid 还活着 → 在跑；pid 没了 → 僵死，顺手删掉。
--- 老锁（内容是会话 id 而不是 pid）没法判断，只好按"在"处理，并在下次写锁时被替换。
-local function lock_running(path)
-  if not host.fs.exists(path) then return false end
-  local text = host.fs.read(path)
-  local pid = type(text) == "string" and tonumber((text:gsub("%s+", ""))) or nil
-  if pid == nil or pid <= 0 then return true end
-  -- 注意别写成 `a and b() or nil`：Lua 里 `false or nil` 还是 nil，
-  -- 于是"已经死了"会被当成"不知道"（实测：僵死锁照样显示 running=True）。
-  local alive = nil
-  if type(host.proc) == "table" and type(host.proc.alive) == "function" then
-    alive = host.proc.alive(pid)
-  end
-  if alive == false then
-    -- 僵死的锁：删掉，别让它继续骗人（下次清单就正确了）。
-    pcall(host.fs.remove, path)
-    return false
-  end
-  return true
-end
 
 function M.list(home)
   local base = home or host.home
@@ -180,7 +157,9 @@ function M.list(home)
         id = id,
         title = fresh and cached.title or title_of(lines),
         messages = entry.size > 0 and math.max(1, math.floor(entry.size / 320)) or 0,
-        running = lock_running(root .. "/" .. id .. ".lock"),
+        -- 回合在不在跑：由那个对话自己的进程答（host/registry.rs + /api/status），
+        -- 清单里不再判 lock 文件。
+        running = false,
         -- 排序按**文件最后写入时间**：那才是"最后回复的时间"。
         -- 以前用 header.updated_at，而 header 只在建会话时写一次，于是一条刚聊过的
         -- 会话会被排到很早的位置（用户说的"排序有问题"就是这个）。

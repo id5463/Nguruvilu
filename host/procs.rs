@@ -18,6 +18,22 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+/// 那个工作进程这一轮在不在跑（问它自己：GET /api/status）。
+fn turn_running(port: u16) -> bool {
+    let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+    let request = format!("GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(request.as_bytes()).is_err() {
+        return false;
+    }
+    let mut text = String::new();
+    let _ = stream.read_to_string(&mut text);
+    text.contains("\"running\":true")
+}
+
 fn connectable(port: u16) -> bool {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok()
@@ -87,7 +103,7 @@ pub fn list(home: &Path, sessions_json: &[u8]) -> Vec<u8> {
             "port": port,
             "pid": port.and_then(|p| pid_of_port(home, p)),
             "alive": alive,
-            "running": row.get("running").cloned().unwrap_or(json!(false)),
+            "running": port.map(turn_running).unwrap_or(false),
             "packs": row.get("packs").cloned().unwrap_or(Value::Null),
             "mtime": row.get("mtime").cloned().unwrap_or(Value::Null),
         }));

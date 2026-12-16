@@ -46,8 +46,7 @@ pub fn ensure(home: &std::path::Path, session: &str) -> Result<u16, String> {
         if can_connect(port) {
             return Ok(port);
         }
-        // 记录在但进程没了：清掉旧账，下面重新起。
-        let _ = std::fs::remove_file(home.join("sessions").join(session).join("endpoint"));
+        // 记录在但进程没了：上面 port_of 已经把它从登记簿里划掉了。
     }
 
     let port = free_port().ok_or_else(|| "找不到空闲端口".to_string())?;
@@ -96,13 +95,9 @@ pub fn ensure(home: &std::path::Path, session: &str) -> Result<u16, String> {
     // 等它开始监听（最多 3 秒）。等不到就报错，让调用方回退到本进程跑。
     for _ in 0..60 {
         if can_connect(port) {
-            let dir = home.join("sessions").join(session);
-            let _ = std::fs::create_dir_all(&dir);
-            let file = dir.join("endpoint");
-            let text = format!("http://127.0.0.1:{port}/\n");
-            if let Ok(mut handle) = std::fs::File::create(&file) {
-                let _ = handle.write_all(text.as_bytes());
-            }
+            // 登记簿记一笔（入口内存 + <home>/workers.json）。
+            // 不再写 sessions/<id>/endpoint —— 那是每个工作进程自己写的状态文件。
+            crate::registry::record(home, session, port);
             return Ok(port);
         }
         std::thread::sleep(std::time::Duration::from_millis(50));

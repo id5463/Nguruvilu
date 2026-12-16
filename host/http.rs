@@ -317,11 +317,7 @@ fn answer(
         }
         let lowered = header.to_ascii_lowercase();
         headers.push(header.to_string());
-        // 这份请求是谁转来的（哪个入口/窗口）→ 事件就回给它。
-        // 多窗口时 home 下那个 front.addr 会被后起的程序覆盖，不能只信它。
-        if let Some(value) = lowered.strip_prefix("x-ngu-front:") {
-            crate::relay::set_front(value.trim());
-        }
+        // （x-ngu-front：回灌层删掉后没人再看这个头）
         if lowered.starts_with("x-ngu-forwarded:") {
             // 已经是被转发过来的请求：这一层不能再转，否则会无限自转
             // （实测：工作进程读同一个 endpoint，把请求又发给自己，客户端一直等）。
@@ -461,6 +457,16 @@ fn answer(
     //
     // 存在的理由只有一个：当"列表里有、点进去 404"这种事发生时，第一个要排除的
     // 就是"你跑的根本不是刚修的那一份"。把答案摆在界面上，就不用靠猜。
+    // 这一场对话的工作进程在不在跑（只有它自己知道）。
+    if path.split('?').next() == Some("/api/status") {
+        return write_response(
+            stream,
+            200,
+            "application/json; charset=utf-8",
+            format!("{{\"running\":{}}}", crate::registry::busy()).into_bytes(),
+        );
+    }
+
     if path.split('?').next() == Some("/api/version") {
         let exe = std::env::current_exe().unwrap_or_default();
         let built = std::fs::metadata(&exe)
@@ -481,36 +487,6 @@ fn answer(
     }
 
     // 装了哪些包（含启停）。设置页那一栏读它；POST 只排队，改磁盘标记由内核做。
-    // ---- 工作进程把事件回灌到这里 ----
-    //
-    // 一个对话一个进程之后，工作进程的事件必须进前端那一条 `/events` 流：
-    // v1 之所以不用管这件事，是因为它只有一个进程。地址与口令由前端启动时
-    // 写到 home 下（front.addr / internal.token），工作进程读文件拿。
-    if path.split('?').next() == Some("/api/internal/emit") {
-        if method != "POST" {
-            return write_response(stream, 405, "text/plain; charset=utf-8", b"use POST".to_vec());
-        }
-        let want = std::fs::read_to_string(crate::home_dir().join("internal.token")).unwrap_or_default();
-        let want = want.trim().to_string();
-        let got = headers
-            .iter()
-            .find_map(|h| {
-                let lowered = h.to_ascii_lowercase();
-                lowered.strip_prefix("x-ngu-token:").map(|v| v.trim().to_string())
-            })
-            .unwrap_or_default();
-        if want.is_empty() || got != want {
-            return write_response(stream, 403, "text/plain; charset=utf-8", b"no".to_vec());
-        }
-        let text = String::from_utf8_lossy(&body).to_string();
-        for line in text.lines() {
-            if !line.trim().is_empty() {
-                bus.push(line.to_string());
-            }
-        }
-        return write_response(stream, 200, "application/json; charset=utf-8", b"{\"ok\":true}".to_vec());
-    }
-
     if path.split('?').next() == Some("/api/installed") {
         return write_response(stream, 200, "application/json; charset=utf-8", bus.installed());
     }

@@ -146,12 +146,9 @@ fn install_plain(lua: &Lua, host: &mlua::Table) -> anyhow::Result<()> {
             {
                 bus.push(line.clone());
             }
-            // 工作进程把事件送回入口。
-            //
-            // 为什么在这里而不是在 Lua 里：文本增量是在**模型流式回调**里发生的，
-            // 那里不能做阻塞的网络请求（实测：回调外面的事件都送到了，只有 text
-            // 一条都没有）。这里只入队，真正的 POST 交给一条后台线程，回调立刻返回。
-            crate::relay::offer(line);
+            // 回灌层已删：小前端（iframe）直连它自己那份工作进程的 /events。
+            // 这里只更新"这一轮在不在跑"，入口想知道会问 /api/status。
+            crate::registry::observe(&line);
             Ok(())
         })?,
     )?;
