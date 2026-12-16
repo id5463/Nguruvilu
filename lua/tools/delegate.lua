@@ -39,8 +39,17 @@ local function log_dir()
 end
 
 -- 命令行 → 一行 shell 命令。带空格的参数一律加引号：prompt 里几乎必然有空格。
+--
+-- Windows 走的是 `cmd /c`，它的引号规则**不是** POSIX：`\"` 在 cmd 里不是转义，
+-- 多词任务会被拆成好几个参数（实测子代理日志里 error: unrecognized subcommand 'with'），
+-- 带换行的整条命令还会被 cmd 判成语法错误（日志都不生成）。
+-- 所以内层引号按 cmd 的写法写成两个 `""`。
 local function quote(word)
   local text = tostring(word)
+  if host.os == "windows" then
+    if not text:find('[%s"&|<>^()%%]') then return text end
+    return '"' .. text:gsub('"', '""') .. '"'
+  end
   if not text:find('[%s"]') then return text end
   return '"' .. text:gsub('"', '\\"') .. '"'
 end
@@ -52,8 +61,12 @@ local function command_of(spec)
 end
 
 -- 起一个子进程，把 stdout/stderr 都倒进一个日志文件。返回 pid 和日志路径。
-local function launch(spec, cwd, log)
-  local line = command_of(spec) .. " > " .. quote(log) .. " 2>&1"
+local function launch(spec, cwd, log, taskfile)
+  local line = command_of(spec)
+  -- 任务从 stdin 喂进去：命令行里没有它，就不存在引号/换行被 shell 拆坏的问题
+  -- （两端 shell 的重定向写法一样）。
+  if taskfile then line = line .. " < " .. quote(taskfile) end
+  line = line .. " > " .. quote(log) .. " 2>&1"
   local pid, err
   if host.os == "windows" then
     -- 走 cmd：宿主没有"重定向到文件"的能力，而 shell 有。
@@ -92,6 +105,19 @@ local function await_session(log)
           return event.session
         end
       end
+      -- 实际落盘的是**一整坨 pretty-print 的 JSON**（不是逐行事件），里面写的是
+      -- `session_id`。以前只按"每行一个事件"扫，于是永远认不出会话 id，
+      -- 那条"还没看到 session.start"的分支永远走 —— `delegate_check{session=…}`
+      -- 也就一直是死的。这里补两条：整份解析 + 兜底的正则。
+      local ok, whole = pcall(host.json_decode, body)
+      if ok and type(whole) == "table" then
+        local said = whole.session_id or whole.session
+        if type(said) == "string" and said ~= "" then return said end
+      end
+      local found = body:match('"session_id"%s*:%s*"([^"%s]+)"')
+      if found then return found end
+      found = body:match('"session"%s*:%s*"([^"%s]+)"')
+      if found then return found end
     end
     if (host.now and host.now() or os.time() * 1000) >= deadline then return nil end
     if type(host.sleep) == "function" then host.sleep(30) end
@@ -144,10 +170,39 @@ function M.delegate(args)
     spec.args = fixed
   end
 
+  -- 把 `-p <任务>` 从命令行摘掉：任务正文写文件，由 stdin 喂进去。
+  -- （原来它直接进 cmd 的命令行 —— 多词、引号、换行都会被拆坏。）
+  local kept, task_text = {}, nil
+  local given = spec.args or {}
+  local index = 1
+  while index <= #given do
+    if given[index] == "-p" then
+      -- `-p -` = "从 stdin 读"（cli.main: prompt == "-" 那条路）。
+      -- 不能整个摘掉 -p：没有 -p 又没命令时，内核会去**开窗口**
+      -- （实测日志里只有 "[ui] 端口 8765 被占用"）。
+      if given[index + 1] ~= nil then task_text = given[index + 1] end
+      kept[#kept + 1] = "-p"
+      kept[#kept + 1] = "-"
+      index = index + 2
+    else
+      kept[#kept + 1] = given[index]
+      index = index + 1
+    end
+  end
+  spec.args = kept
+
   local stamp = tostring(os.time()) .. "-" .. tostring(math.random(1000, 9999))
   local log = log_dir() .. "/" .. (session ~= "" and session or "new") .. "-" .. stamp .. ".log"
 
-  local pid = launch(spec, spec.cwd or trim(args.cwd) ~= "" and trim(args.cwd) or nil, log)
+  local taskfile = log_dir() .. "/" .. stamp .. ".task"
+  -- 空白子代理默认会先寒暄一句（"Hi! What would you like to work on?"）——
+  -- 它带完整人格，只有 `--bare --packs none` 时才有引导语。所以开场白由这里给：
+  -- 你就是这次派来的子代理，只做这一件事，不要寒暄、不要反问。
+  local body = "你是被派来执行下面这一件事的子代理：只做这件事，做完用一段话回答。"
+    .. "不要寒暄、不要问我需要什么。\n\n" .. (task_text or task)
+  host.fs.write(taskfile, body)
+
+  local pid = launch(spec, spec.cwd or trim(args.cwd) ~= "" and trim(args.cwd) or nil, log, taskfile)
   if not pid then return ("起不来：%s"):format(tostring(err)) end
 
   local id = await_session(log)
