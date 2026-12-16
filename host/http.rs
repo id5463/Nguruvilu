@@ -771,7 +771,12 @@ fn answer(
         // 只有**入口**（没被转发过来、也没被钉住的进程）才代理 /c/ 路径。
         // 被钉住的进程自己听到 /c/ 时，查到的 loopback_port 就是它自己 ——
         // 不挡的话又是一次"转发给自己"的无限递归（和刚修的 /api/cancel 同类）。
-        if forwarded_here || std::env::var("NGU_PINNED").map(|v| !v.is_empty()).unwrap_or(false) {
+        // 判断依据要看得住：`NGU_PINNED` 是**会被继承的环境变量**，
+        // 桌面窗口从任何带它的父进程启动就带着它 —— 于是窗口里"新建对话"被挡成 404
+        // （用户看到的"没办法新建对话"）。`NGU_WORKER=1` 由宿主在起工作进程时设，
+        // 只有 worker 有，不会漏出去。
+        let is_worker = std::env::var("NGU_WORKER").map(|v| !v.is_empty()).unwrap_or(false);
+        if forwarded_here || is_worker {
             return write_response(stream, 404, "application/json; charset=utf-8",
                 b"{\"error\":\"/c/ proxy is entry-only\"}".to_vec());
         }
@@ -813,7 +818,10 @@ fn answer(
 
     // 新建一个对话：生成 id + 起它自己的进程，返回 id 给壳。
     // 只有入口能建对话；被钉住的进程（一个对话一份）不该再派生。
-    if path.split('?').next() == Some("/api/shell/new") && method == "POST" && !pinned_self {
+    // 只有 worker 不许建对话（它会套娃）；入口和桌面窗口都能建 ——
+    // 依据是 NGU_WORKER 而不是会被继承的 NGU_PINNED。
+    let shell_worker = std::env::var("NGU_WORKER").map(|v| !v.is_empty()).unwrap_or(false);
+    if path.split('?').next() == Some("/api/shell/new") && method == "POST" && !shell_worker {
         let home = crate::home_dir();
         let id = new_session_id();
         let reply = match crate::worker::ensure(&home, &id) {

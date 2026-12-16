@@ -877,6 +877,22 @@ function M.serve(flags)
   if pinned_session ~= nil and type(host.setenv) == "function" then
     pcall(host.setenv, "NGU_PINNED", pinned_session)
   end
+  -- 一上来就把它的会话文件建出来（只有 header）。
+  --
+  -- 以前文件要等"第一条消息"才写：壳刚点「新对话」时目录里没有它 → 列表里没有 →
+  -- 刷新/切走就"对话丢失"。现在工作进程一被起就落文件，壳那边立刻能看到。
+  if pinned_session ~= nil then
+    local path = host.home .. "/sessions/" .. pinned_session .. ".jsonl"
+    if not host.fs.exists(path) then
+      local store = package.loaded["settings"]
+      local model = "deepseek/deepseek-v4.1-flash"
+      if type(store) == "table" and type(store.read) == "function" then
+        local ok, value = pcall(store.read, "model")
+        if ok and type(value) == "string" and value ~= "" then model = value end
+      end
+      pcall(function() require("session.new").new({ id = pinned_session, model = model }) end)
+    end
+  end
   local addr = type(flags.serve) == "string" and flags.serve or "127.0.0.1:8765"
   local port = host.serve { addr = addr, dist = flags.dist or "ui/dist" }
   -- 没钉住会话 = 这个进程是入口：把回灌地址与口令写给工作进程用。
