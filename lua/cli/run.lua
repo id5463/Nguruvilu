@@ -158,7 +158,12 @@ local function execute(opts)
   local partial_path = host.home .. "/sessions/" .. session.id .. "/partial.json"
   local partial_dir = host.home .. "/sessions/" .. session.id
   local dir_ready = false
+  -- 不再写 partial.json：小前端（iframe）不被卸载，流式正文一直在它自己的 DOM 里，
+  -- "切走再切回来/刷新丢正文"的毛病在壳+iframe 之后就不存在了（原来靠这个文件补）。
   local function flush_partial()
+    return
+  end
+  local function flush_partial_unused()
     if live_text == "" and live_thinking == "" then return end
     -- 新会话的 sessions/<id>/ 目录可能还不存在（只有写设置或 endpoint 时才建），
     -- 直接写会静默失败 —— 实测服务器上 partial.json 一直不出现，本地因为目录早就有。

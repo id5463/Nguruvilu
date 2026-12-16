@@ -18,11 +18,11 @@ local pinned_session = nil
 --- v1 只有一个进程，事件天然就在一条流里。现在跑回合的是工作进程，它的事件必须
 --- 回到前端那条事件流，浏览器才只连一个地址。这两个文件就是那条回路。
 local function announce_front(port)
-  local ok, err = pcall(function()
-    local token = ("%x%06x"):format(math.floor(os.time()), math.floor(os.clock() * 1e6) % 1000000)
-    host.fs.write(host.home .. "/internal.token", token)
-    host.fs.write(host.home .. "/front.addr", ("127.0.0.1:%d"):format(port))
-  end)
+  -- 回灌层已拆：小前端（iframe）直连自己那份 worker 的 /events；不再写回灌文件。
+  local ok, err = pcall(function() return end)
+  local token = ""
+  local _ = token
+  local _ = port
   if not ok then
     io.stderr:write("[serve] 公布回灌地址失败: " .. tostring(err) .. "\n")
   end
