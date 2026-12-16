@@ -30,13 +30,26 @@ const EMBEDDED_CSS = `
   html[data-embedded] .nv-layout { grid-template-columns: minmax(0,1fr); grid-template-areas: "bar" "main"; }
   html[data-embedded] .nv-sidebar, html[data-embedded] .nv-details { display: none; }
   html[data-embedded] .nv-bar .nv-toggle { display: none; }
-  html[data-embedded] .nv-main { padding: 0 172px; }
+  html[data-embedded] .nv-main { padding: 0 var(--ngu-side-pad, 190px); }
 `;
 const PANEL: Record<string, React.CSSProperties> = {
-  left: { position: 'fixed', left: 8, top: 56, width: 156, maxHeight: 'calc(100% - 120px)', overflowY: 'auto',
+  // 收起后的轨道（一条窄的，点开就展开）
+  railLeft: { position: 'fixed', left: 8, top: 56, width: 32, padding: '4px 0', display: 'flex', flexDirection: 'column',
+             alignItems: 'center', gap: 6, border: '1px solid var(--border,#e4e4e7)', borderRadius: 8,
+             background: 'color-mix(in srgb, var(--bg,#fff) 88%, transparent)', zIndex: 5 },
+  railRight: { position: 'fixed', right: 8, top: 56, width: 32, padding: '4px 0', display: 'flex', flexDirection: 'column',
+              alignItems: 'center', gap: 6, border: '1px solid var(--border,#e4e4e7)', borderRadius: 8,
+              background: 'color-mix(in srgb, var(--bg,#fff) 88%, transparent)', zIndex: 5 },
+  rail: { border: 'none', background: 'transparent', cursor: 'pointer', color: 'var(--fg,#18181b)',
+          display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 4, padding: 0, font: 'inherit' },
+  railText: { writingMode: 'vertical-rl', fontSize: 12, letterSpacing: '.08em' },
+  railBadge: { fontSize: 11, color: 'var(--muted,#6b7280)' },
+  toggle: { position: 'absolute', top: 4, right: 4, border: 'none', background: 'transparent', cursor: 'pointer',
+            color: 'var(--muted,#6b7280)', fontSize: 13, lineHeight: 1, padding: 2 },
+  left: { position: 'fixed', left: 8, top: 56, width: 172, maxHeight: 'calc(100% - 120px)', overflowY: 'auto',
           border: '1px solid var(--border,#e4e4e7)', borderRadius: 8, padding: 8,
           background: 'color-mix(in srgb, var(--bg,#fff) 88%, transparent)', zIndex: 5, fontSize: 12 },
-  right: { position: 'fixed', right: 8, top: 56, width: 156, maxHeight: 'calc(100% - 120px)', overflowY: 'auto',
+  right: { position: 'fixed', right: 8, top: 56, width: 172, maxHeight: 'calc(100% - 120px)', overflowY: 'auto',
            border: '1px solid var(--border,#e4e4e7)', borderRadius: 8, padding: 8,
            background: 'color-mix(in srgb, var(--bg,#fff) 88%, transparent)', zIndex: 5, fontSize: 12 },
   head: { fontWeight: 600, color: 'var(--fg,#18181b)', marginBottom: 6, fontSize: 12 },
@@ -165,6 +178,16 @@ export function App() {
   // 这个页面是壳里的 iframe（/c/<会话>/）吗？是的话：
   //   · 会话列表归壳管 —— 这里那列隐藏（不然一个页面里有两列会话列表）
   //   · 左右各开一个面板：左边子代理，右边轨迹
+  // 两个侧边面板的开合（记住选择，重开还是那样）。收起就是一条窄轨 —— dsh 的侧栏也是
+  // 折叠成 56px 轨道的做法。
+  const [leftOpen, setLeftOpen] = useState(() => localStorage.getItem('ngu.panel.left') !== '0');
+  const [rightOpen, setRightOpen] = useState(() => localStorage.getItem('ngu.panel.right') !== '0');
+  useEffect(() => {
+    localStorage.setItem('ngu.panel.left', leftOpen ? '1' : '0');
+    localStorage.setItem('ngu.panel.right', rightOpen ? '1' : '0');
+    const pad = (leftOpen ? 190 : 40) + (rightOpen ? 190 : 40);
+    document.documentElement.style.setProperty('--ngu-side-pad', `${pad}px`);
+  }, [leftOpen, rightOpen]);
   const embedded = typeof location !== 'undefined' && location.pathname.startsWith('/c/');
   useEffect(() => {
     if (embedded) document.documentElement.dataset.embedded = '1';
@@ -418,33 +441,56 @@ export function App() {
         {embedded && (
           <>
             <style>{EMBEDDED_CSS}</style>
-            <aside style={PANEL.left}>
-              <div style={PANEL.head}>子代理 {agents.length > 0 ? `· ${agents.length}` : ''}</div>
-              {agents.length === 0 ? (
-                <div style={PANEL.empty}>还没有子代理</div>
+            <aside style={leftOpen ? PANEL.left : PANEL.railLeft}>
+              <button style={PANEL.toggle} onClick={() => setLeftOpen((v) => !v)} title={leftOpen ? '收起' : '展开'}>
+                {leftOpen ? '⟨' : '⟩'}
+              </button>
+              {leftOpen ? (
+                <>
+                  <div style={PANEL.head}>子代理{agents.length > 0 ? ` · ${agents.length}` : ''}</div>
+                  {agents.length === 0 ? (
+                    <div style={PANEL.empty}>还没有子代理</div>
+                  ) : (
+                    agents.map((c) => (
+                      <div key={c.id} style={PANEL.row} title={String(c.args?.prompt ?? c.args?.task ?? '')}>
+                        <span style={{ color: c.ok === undefined ? 'var(--accent,#2f6feb)' : c.ok === false ? 'var(--danger,#d33a3a)' : 'var(--ok,#1f9254)' }}>●</span>
+                        <span style={PANEL.name}>{c.name}</span>
+                        <span style={PANEL.meta}>{c.ms !== undefined ? `${c.ms}ms` : c.ok === undefined ? '跑着' : ''}</span>
+                      </div>
+                    ))
+                  )}
+                </>
               ) : (
-                agents.map((c) => (
-                  <div key={c.id} style={PANEL.row} title={String(c.args?.prompt ?? c.args?.task ?? '')}>
-                    <span style={{ color: c.ok === undefined ? 'var(--accent,#2f6feb)' : c.ok === false ? 'var(--danger,#d33a3a)' : 'var(--ok,#1f9254)' }}>●</span>
-                    <span style={PANEL.name}>{c.name}</span>
-                    <span style={PANEL.meta}>{c.ms !== undefined ? `${c.ms}ms` : c.ok === undefined ? '跑着' : ''}</span>
-                  </div>
-                ))
+                <button style={PANEL.rail} onClick={() => setLeftOpen(true)} title="子代理">
+                  <span style={PANEL.railText}>子代理</span>
+                  {agents.length > 0 && <span style={PANEL.railBadge}>{agents.length}</span>}
+                </button>
               )}
             </aside>
-            <aside style={PANEL.right}>
-              <div style={PANEL.head}>轨迹 · {calls.length} 次调用</div>
-              {calls.map((c) => (
-                <div key={c.id} style={PANEL.row} title={String(c.args?.command ?? c.args?.path ?? '')}>
-                  <span>{c.ok === false ? '✗' : c.ok === undefined ? '●' : '✓'}</span>
-                  <span style={PANEL.name}>{c.name}</span>
-                  <span style={PANEL.meta}>{c.ms !== undefined ? `${c.ms}ms` : ''}</span>
-                </div>
-              ))}
+            <aside style={rightOpen ? PANEL.right : PANEL.railRight}>
+              <button style={PANEL.toggle} onClick={() => setRightOpen((v) => !v)} title={rightOpen ? '收起' : '展开'}>
+                {rightOpen ? '⟩' : '⟨'}
+              </button>
+              {rightOpen ? (
+                <>
+                  <div style={PANEL.head}>轨迹 · {calls.length} 次调用</div>
+                  {calls.map((c) => (
+                    <div key={c.id} style={PANEL.row} title={String(c.args?.command ?? c.args?.path ?? '')}>
+                      <span>{c.ok === false ? '✗' : c.ok === undefined ? '●' : '✓'}</span>
+                      <span style={PANEL.name}>{c.name}</span>
+                      <span style={PANEL.meta}>{c.ms !== undefined ? `${c.ms}ms` : ''}</span>
+                    </div>
+                  ))}
+                </>
+              ) : (
+                <button style={PANEL.rail} onClick={() => setRightOpen(true)} title="轨迹">
+                  <span style={PANEL.railText}>轨迹</span>
+                  {calls.length > 0 && <span style={PANEL.railBadge}>{calls.length}</span>}
+                </button>
+              )}
             </aside>
           </>
         )}
-
           <Slot name="main.above" ctx={{ session: state.session ?? undefined, packs: activePacks }} />
           {hint !== '' && <div role="status" style={S.banner}>{hint}</div>}
           <ChatStream
