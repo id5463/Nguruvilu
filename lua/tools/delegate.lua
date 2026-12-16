@@ -141,7 +141,12 @@ function M.delegate(args)
     return "内核里没有 agent.spawn，派不了子任务"
   end
 
-  -- 用哪份内核起子代理：设置里的 delegate_cli 优先（它就是"换内核"的入口）。
+  -- 用哪份内核起子代理：**默认用当前这份正在跑的 exe**。
+  --
+  -- 以前是 delegate_cli 优先。结果 settings 里指到一份旧 exe 时，
+  -- 那份旧 exe 不认 `-p -`（从 stdin 读任务），把 "-" 当成了提示词 ——
+  -- 子代理收到一个减号，回你"你想做什么"。所以默认改成自己这份。
+  -- delegate_cli 只在"认不出自己 exe"时才兜底（换内核的入口还在）。
   local store = package.loaded["settings"]
   local cli = nil
   if type(store) == "table" and type(store.read) == "function" then
@@ -149,13 +154,23 @@ function M.delegate(args)
     if ok and type(value) == "string" and value ~= "" then cli = value end
   end
 
+  -- 先按"自己这份 exe"算（exe 不给 → agent.spawn 按当前进程找自己的 exe）。
   local spec, err = spawn.spawn {
     prompt = task,
     cwd = trim(args.cwd) ~= "" and trim(args.cwd) or nil,
     packs = args.packs,
     bare = false,
-    exe = cli,
   }
+  if not spec and cli ~= nil then
+    -- 自己这份认不出来时，才用设置里的 delegate_cli 兜底。
+    spec, err = spawn.spawn {
+      prompt = task,
+      cwd = trim(args.cwd) ~= "" and trim(args.cwd) or nil,
+      packs = args.packs,
+      bare = false,
+      exe = cli,
+    }
+  end
   if not spec then return ("算不出启动命令：%s"):format(tostring(err)) end
 
   -- 续跑同一段对话时把 `--new-session` 换成 `--session <id>`
