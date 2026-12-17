@@ -5,6 +5,8 @@ for _, mod in ipairs({ "pack.scope", "pack.ledger", "pack.content", "pack.instal
   local ok, err = pcall(require, mod)
   if not ok then print("REQUIRE-FAIL " .. mod .. ": " .. tostring(err)) end
 end
+local settings_mod = package.loaded["settings"]
+if type(settings_mod) == "table" and type(settings_mod.load) == "function" then pcall(settings_mod.load, host.home) end
 local registry = require("tools.registry")
 if registry.reset then registry.reset() end
 for _, def in ipairs(require("tools.builtin").all()) do registry.register(def) end
@@ -28,5 +30,6 @@ if has then
   local text = ok and (type(res) == "table" and (res.text or res.message or tostring(res)) or tostring(res)) or tostring(res)
   print("call_fake_hello ok=" .. tostring(ok) .. " -> " .. tostring(text))
 end
+
 
 
