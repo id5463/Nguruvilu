@@ -40,8 +40,8 @@ interface Payload {
   /** /models 拉回来并缓存的模型清单 */
   model_catalog?: { id: string; name?: string; context?: number; endpoints?: string[] }[]
   /** 已知供应商（key 只报有没有） */
-  providers?: { id: string; name?: string; api?: string; base_url?: string; has_key?: boolean; models?: number }[]
-  last_apply?: { wrote?: number; error?: string | null; models?: string | null }
+  providers?: { id: string; name?: string; api?: string; base_url?: string; has_key?: boolean; models?: number; active?: boolean; legacy?: boolean; custom?: boolean }[]
+  last_apply?: { wrote?: number; error?: string | null; models?: string | null; credential?: string | null }
 }
 
 type Kind = 'text' | 'password' | 'number' | 'select' | 'bool';
@@ -230,6 +230,8 @@ export function Settings({ open, onClose, session = '' }: { open: boolean; onClo
   // 每个对话可以有自己的 API / 模型 —— 但那必须是**显式选的**，不能靠猜：
   // 在全局页改的东西会改到所有人。
   const [scope, setScope] = useState<'global' | 'session'>('global');
+  // 每个接口行上「要存的 key」的草稿（只写，不回显）。
+  const [keys, setKeys] = useState<Record<string, string>>({});
 
   const fields = useMemo(() => SECTIONS.flatMap((one) => one.fields ?? []), []);
 
@@ -434,26 +436,54 @@ export function Settings({ open, onClose, session = '' }: { open: boolean; onClo
     ? { id: active, label: packLabel ?? '包设置', about: '这个分区由包提供。' }
     : (SECTIONS.find((one) => one.id === active) ?? SECTIONS[0]);
 
-  // 刷新模型清单：这不是一个设置键，是一次动作 —— POST 一个 {refresh_models:true}，
-  // 内核去 GET /models、写缓存、重推设置，这里隔一拍再读。
-  const refreshModels = async () => {
-    setNote({ ok: true, text: '正在拉模型清单…' });
+  // 所有"写设置"的动作收进一条路：POST → 内核落盘/写凭据/重推 → 隔一拍再读一遍。
+  const postSettings = async (patch: Record<string, Json>, okText: string) => {
+    setBusy(true);
+    setNote(null);
     try {
       const response = await fetch(base() + '/api/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ refresh_models: true }),
+        body: JSON.stringify(patch),
       });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      setNote({ ok: true, text: '已提交刷新，等内核拉回来…' });
-      window.setTimeout(() => { void load(); }, 1500);
-      window.setTimeout(() => { void load(); }, 3600);
+      const reply = (await response.json().catch(() => ({}))) as { error?: string };
+      if (!response.ok) throw new Error(reply.error ?? `HTTP ${response.status}`);
+      setNote({ ok: true, text: okText });
+      window.setTimeout(() => { void load(); }, 900);
+      window.setTimeout(() => { void load(); }, 2200);
     } catch (e) {
-      setNote({ ok: false, text: `刷新失败：${e instanceof Error ? e.message : String(e)}` });
+      setNote({ ok: false, text: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setBusy(false);
     }
   };
 
-  // 模型与接口分区开头的那一块：当前路由 + 模型下拉 + 供应商（只读）。
+  // 刷新模型清单：不是设置键，是一次动作 —— 内核去 GET /models、写缓存、重推设置。
+  const refreshModels = async () => {
+    await postSettings({ refresh_models: true }, '已提交刷新，等内核拉回来…');
+  };
+
+  type ProviderRow = NonNullable<Payload['providers']>[number];
+
+  // 「用这家」：写 route.provider + 它的 api/base_url；key 在 credentials.json 里
+  // （下面「存 key」写它），平铺的 api_key 切走之后就不再顶替。
+  const useProvider = (one: ProviderRow) => {
+    const patch: Record<string, Json> = { 'route.provider': one.id };
+    if (one.api) {
+      patch['route.api'] = one.api;
+      patch['providers.' + one.id + '.api'] = one.api;
+    }
+    if (one.base_url) patch['providers.' + one.id + '.base_url'] = one.base_url;
+    void postSettings(patch, `已切换到 ${one.name ?? one.id}（下一轮生效）`);
+  };
+
+  const saveKey = (one: ProviderRow) => {
+    const value = (keys[one.id] ?? '').trim();
+    if (value === '') { setNote({ ok: false, text: `${one.id} 的 key 是空的` }); return; }
+    void postSettings({ credential: { provider: one.id, key: value } }, `已保存 ${one.id} 的 key`);
+  };
+
+  // 模型与接口分区开头那一块：当前路由 + 模型下拉 + 接口列表（可切换、可存 key）。
   const routePanel = (): ReactNode => {
     const now = payload?.route_now;
     const catalog = payload?.model_catalog ?? [];
@@ -494,12 +524,25 @@ export function Settings({ open, onClose, session = '' }: { open: boolean; onClo
           </Row>
         )}
         {providers.length > 0 && (
-          <Row label="供应商" hint="已知厂商；key 只报有没有">
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+          <Row label="接口" hint="可存多把 key：点「用这家」切当前路由，key 存进 credentials.json（只写）">
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
               {providers.map((one) => (
-                <span key={one.id} style={S.mono}>
-                  {one.id} · {one.api ?? '-'} · {one.base_url || '（未配地址）'} · {one.has_key ? '有 key' : '无 key'}
-                </span>
+                <div key={one.id} style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+                  <span style={one.active ? { ...S.mono, color: 'var(--accent, #2f6feb)', fontWeight: 600 } : S.mono}>
+                    {one.active ? '● ' : ''}{one.id} · {one.api ?? '-'} · {one.base_url || '（未配地址）'} · {one.has_key ? '有 key' : '无 key'}
+                  </span>
+                  <button type="button" style={S.ghost} disabled={busy || one.active === true} onClick={() => useProvider(one)}>
+                    {one.active === true ? '当前' : '用这家'}
+                  </button>
+                  <input
+                    style={{ ...S.input, width: 150 }}
+                    type="password"
+                    placeholder={one.has_key ? '换 key（只写）' : '填 key'}
+                    value={keys[one.id] ?? ''}
+                    onChange={(event) => setKeys({ ...keys, [one.id]: event.target.value })}
+                  />
+                  <button type="button" style={S.ghost} disabled={busy} onClick={() => saveKey(one)}>存 key</button>
+                </div>
               ))}
             </div>
           </Row>

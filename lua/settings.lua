@@ -347,14 +347,27 @@ function M.route(session)
   local provider = provider_name ~= "" and type(providers[provider_name]) == "table"
     and providers[provider_name] or nil
 
+  -- 内置厂商声明（llm/providers.lua）：界面上「用这家」只写 route.provider，
+  -- 地址和协议从声明里回退 —— 不用把 base_url/api 抄一份进 settings.providers。
+  local declaration = nil
+  if provider_name ~= "" then
+    local identity = package.loaded["llm.providers"]
+      or (pcall(require, "llm.providers") and package.loaded["llm.providers"]) or nil
+    if type(identity) == "table" and type(identity.get) == "function" then
+      local okd, row = pcall(identity.get, provider_name)
+      if okd and type(row) == "table" then declaration = row end
+    end
+  end
+
   -- 模型：会话 > 全局 route > 遗留平铺键 > session 里记的
   local model = (type(from_session.model) == "string" and from_session.model ~= "" and from_session.model)
     or (type(route.model) == "string" and route.model ~= "" and route.model)
     or (type(merged.model) == "string" and merged.model ~= "" and merged.model)
     or nil
 
-  -- 地址：提供方声明 > 会话/全局的 base_url
+  -- 地址：提供方声明 > 内置厂商声明 > 会话/全局的 base_url
   local base_url = (provider and type(provider.base_url) == "string" and provider.base_url ~= "" and provider.base_url)
+    or (declaration and type(declaration.base_url) == "string" and declaration.base_url ~= "" and declaration.base_url)
     or (type(from_session.base_url) == "string" and from_session.base_url ~= "" and from_session.base_url)
     or (type(merged.base_url) == "string" and merged.base_url ~= "" and merged.base_url)
     or nil
@@ -363,14 +376,26 @@ function M.route(session)
   local creds = M.credentials()
   local key = nil
   local key_from = nil
+  -- 选了某家之后，平铺的 api_key 不再顶替：那把 key 只认 legacy 网关，拿去打官方是 401。
+  local legacy = provider_name == "" or provider_name == "legacy"
   if provider_name ~= "" and type(creds[provider_name]) == "string" and creds[provider_name] ~= "" then
     key, key_from = creds[provider_name], "credentials:" .. provider_name
-  elseif type(merged.api_key) == "string" and merged.api_key ~= "" then
+  elseif legacy and type(merged.api_key) == "string" and merged.api_key ~= "" then
     key, key_from = merged.api_key, "settings"
   else
     -- 环境变量只兜底：没人指定过 key 时才算数。
-    local name = provider_name ~= "" and ("NGU_" .. provider_name:upper():gsub("[^%w]", "_") .. "_API_KEY") or nil
-    local from_env = (name and env(name)) or env("NGU_API_KEY") or env("OPENAI_API_KEY")
+    local from_env = nil
+    if not legacy then
+      from_env = env("NGU_" .. provider_name:upper():gsub("[^%w]", "_") .. "_API_KEY")
+      if (from_env == nil or from_env == "") and declaration and type(declaration.env_keys) == "table" then
+        for _, envname in ipairs(declaration.env_keys) do
+          local value = env(envname)
+          if type(value) == "string" and value ~= "" then from_env = value break end
+        end
+      end
+    else
+      from_env = env("NGU_API_KEY") or env("OPENAI_API_KEY")
+    end
     if type(from_env) == "string" and from_env ~= "" then key, key_from = from_env, "env" end
   end
 
@@ -379,6 +404,7 @@ function M.route(session)
     or (type(route.api) == "string" and route.api ~= "" and route.api)
     or (type(merged.api) == "string" and merged.api ~= "" and merged.api)
     or (provider and type(provider.api) == "string" and provider.api ~= "" and provider.api)
+    or (declaration and type(declaration.api) == "string" and declaration.api ~= "" and declaration.api)
     or nil
   if api == nil and type(model) == "string" and model ~= "" then
     local lower = model:lower()

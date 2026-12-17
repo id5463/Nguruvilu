@@ -37,6 +37,9 @@
   .item:hover { background: rgba(127,127,127,.12); }
   .item.on { background: rgba(47,111,235,.14); }
   .item .when { color: var(--dim); font-size: 11.5px; margin-left: 6px; }
+  /* 这一条正在跑回合（running 由内核按 session.start/end 触发写、清单读出来） */
+  .item .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%;
+               background: var(--ok, #3fb950); margin-right: 6px; vertical-align: 1px; }
   main { flex: 1; min-width: 0; position: relative; }
   iframe.frame {
     position: absolute; inset: 0; width: 100%; height: 100%;
@@ -69,12 +72,17 @@
 const frames = new Map();  // id -> iframe
 const shown = { id: '' };
 
-function item(id, title, when) {
+function item(id, title, when, running) {
   const b = document.createElement('button');
   b.className = 'item';
   b.dataset.id = id;
-  b.title = title || id;
-  b.textContent = title || id;
+  b.title = (running ? (title || id) + " · 运行中" : (title || id));
+  if (running) {
+    const d = document.createElement('span');
+    d.className = 'dot';
+    b.appendChild(d);
+  }
+  b.appendChild(document.createTextNode(title || id));
   if (when) {
     const s = document.createElement('span');
     s.className = 'when';
@@ -161,7 +169,7 @@ async function load() {
     const list = document.getElementById('list');
     list.replaceChildren();
     for (const row of rows.slice(0, 200)) {
-      list.appendChild(item(row.id, row.title || row.id, ago(row.mtime ? row.mtime * 1000 : 0)));
+      list.appendChild(item(row.id, row.title || row.id, ago(row.mtime ? row.mtime * 1000 : 0), row.running === true));
     }
     if (shown.id) {
       const cur = [...document.querySelectorAll('.item')].find((b) => b.dataset.id === shown.id);
@@ -192,7 +200,7 @@ document.getElementById('new').onclick = async () => {
   }
 })();
 
-setInterval(load, 5000);
+setInterval(load, 2000);
 </script>
 </body>
 </html>

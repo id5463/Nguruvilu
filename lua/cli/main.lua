@@ -434,23 +434,64 @@ function M.publish_settings()
       end
       out.model_catalog = list
     end
-    if type(identity) == "table" and type(identity.list) == "function" then
+    do
       local creds = type(store.credentials) == "function" and store.credentials() or {}
       local env = type(host.env) == "function" and host.env or function() return nil end
-      local rows = {}
-      for _, id in ipairs(identity.list()) do
-        local okp, row = pcall(identity.get, id)
-        if okp and type(row) == "table" then
-          local has_key = type(creds[id]) == "string" and creds[id] ~= ""
-          if not has_key then
-            for _, envname in ipairs(row.env_keys or {}) do
-              local value = type(env) == "function" and env(envname) or nil
-              if type(value) == "string" and value ~= "" then has_key = true break end
-            end
+      local rows, seen = {}, {}
+      local active = type(out.route_now) == "table" and out.route_now.provider or ""
+      local config_providers = type(layer.providers) == "table" and layer.providers or {}
+      local function has_key_of(id, decl)
+        if type(creds[id]) == "string" and creds[id] ~= "" then return true end
+        local names = {}
+        if type(decl) == "table" and type(decl.env_keys) == "table" then
+          for _, one in ipairs(decl.env_keys) do names[#names + 1] = one end
+        end
+        if type(id) == "string" then
+          names[#names + 1] = "NGU_" .. id:upper():gsub("[^%w]", "_") .. "_API_KEY"
+        end
+        for _, one in ipairs(names) do
+          local value = type(env) == "function" and env(one) or nil
+          if type(value) == "string" and value ~= "" then return true end
+        end
+        return false
+      end
+      -- legacy：平铺 base_url / api_key / model 的那套（老配置就是它）
+      rows[#rows + 1] = {
+        id = "legacy", name = "legacy（平铺配置）",
+        api = type(out.route_now) == "table" and out.route_now.api or "openai-completions",
+        base_url = (type(out.route_now) == "table" and out.route_now.base_url)
+          or (type(layer.base_url) == "string" and layer.base_url) or "",
+        has_key = has_key == true, active = active == "legacy" or active == "",
+        legacy = true,
+      }
+      seen["legacy"] = true
+      if type(identity) == "table" and type(identity.list) == "function" then
+        for _, id in ipairs(identity.list()) do
+          local okp, row = pcall(identity.get, id)
+          if okp and type(row) == "table" then
+            local override = type(config_providers[id]) == "table" and config_providers[id] or nil
+            rows[#rows + 1] = {
+              id = id, name = row.name,
+              api = (override and type(override.api) == "string" and override.api ~= "" and override.api) or row.api,
+              base_url = (override and type(override.base_url) == "string" and override.base_url ~= "" and override.base_url)
+                or row.base_url,
+              has_key = has_key_of(id, row), active = active == id,
+              models = #(row.models or {}),
+            }
+            seen[id] = true
           end
-          rows[#rows + 1] = { id = id, name = row.name, api = row.api,
-            base_url = row.base_url, has_key = has_key and true or false,
-            models = #(row.models or {}) }
+        end
+      end
+      -- 用户自己加的（settings.json 里 providers 有、内置表没有的）
+      for id, entry in pairs(config_providers) do
+        if type(id) == "string" and id ~= "" and not seen[id] and type(entry) == "table" then
+          rows[#rows + 1] = {
+            id = id, name = type(entry.name) == "string" and entry.name or id,
+            api = type(entry.api) == "string" and entry.api or "openai-completions",
+            base_url = type(entry.base_url) == "string" and entry.base_url or "",
+            has_key = has_key_of(id, entry), active = active == id, custom = true,
+          }
+          seen[id] = true
         end
       end
       out.providers = rows
@@ -667,6 +708,22 @@ function M.apply_settings(text)
     end
   end
 
+  -- 界面上「存 key」：密钥表是独立的 credentials.json，不进 settings.json。
+  local credential = patch.credential
+  patch.credential = nil
+  local credential_note = nil
+  if type(credential) == "table" and type(credential.provider) == "string" and credential.provider ~= "" then
+    local key_value = type(credential.key) == "string" and credential.key or ""
+    if key_value == "" then
+      credential_note = "key 是空的，什么都没存"
+    elseif type(store.set_credential) ~= "function" then
+      credential_note = "这个内核没有 set_credential"
+    else
+      local saved, set_err = store.set_credential(credential.provider, key_value)
+      credential_note = saved and ("已保存 " .. credential.provider .. " 的 key") or ("存不了：" .. tostring(set_err))
+    end
+  end
+
   -- 先读盘。没有这一步，`settings.write` 拿到的是空表，一次保存就能把整份
   -- 设置压成一条（实测真的发生了）。
   local loaded, load_err = store.load(host.home)
@@ -715,7 +772,7 @@ function M.apply_settings(text)
   local why = #failed > 0 and table.concat(failed, "; ") or nil
   -- 记一笔给界面看：一次保存里哪些键被拒，页面上要说得出来，否则"点了保存什么
   -- 都没变"这种事只能靠猜。
-  M.last_apply = { wrote = wrote, error = why, at = os.time(), models = refresh_note }
+  M.last_apply = { wrote = wrote, error = why, at = os.time(), models = refresh_note, credential = credential_note }
   if why then return wrote, why end
   return wrote
 end

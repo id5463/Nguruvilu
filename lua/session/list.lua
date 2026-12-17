@@ -111,6 +111,22 @@ end
 -- 每秒来一遍就是常驻 9% CPU —— 用户会直接感到卡。文件没变就别再读。
 local cache = {}
 
+-- 前 40 行里数真正的 message 行。用来把"只有 header 的空对话"挡在清单外：
+-- 那种会话的 messages 估计值是 1（size>0），点进去却是 0 条 —— 用户报的
+-- "对话丢失/切过去是空白"就是它们（12 个里查出来 6 个都是 0.2KB 的 header）。
+local function count_messages(lines)
+  local n = 0
+  for _, line in ipairs(lines or {}) do
+    local decoded = decode(line)
+    if type(decoded) == "table"
+      and (decoded.type == "message"
+        or (decoded.type == nil and type(decoded.role) == "string")) then
+      n = n + 1
+    end
+  end
+  return n
+end
+
 -- running 由**触发**写：那个对话的进程在 session.start 时写 sessions/<id>.running、
 -- session.end 时删掉（见 cli/run.lua）。这里只读状态 —— 不再探活/问 /api/status。
 -- 进程被硬杀留下的旧标记靠 pid 判掉：host.proc.alive(pid) 为假就先删再说没在跑。
@@ -160,13 +176,15 @@ function M.list(home)
     local fresh = cached ~= nil and cached.mtime == entry.mtime and cached.size == entry.size
     local lines = nil
     local header = fresh and cached.header or nil
+    local counted = fresh and cached.messages or nil
     if not fresh and stem and not entry.is_dir then
       lines = host.fs.read_lines(root .. "/" .. entry.name, 1, 40)
       header = lines and header_of(lines)
+      counted = lines and count_messages(lines) or 0
     end
     if header and not fresh then
       cache[entry.name] = { mtime = entry.mtime, size = entry.size, header = header,
-        title = title_of(lines), id = header.id or stem }
+        title = title_of(lines), id = header.id or stem, messages = counted or 0 }
     end
     if fresh then
       lines = nil
@@ -174,6 +192,11 @@ function M.list(home)
     -- 子代理的会话（header.delegate）不进人的对话清单：它们属于那个对话，
     -- 要看看它自己的日志（delegate 的 .log）。以前它们直接冒在列表里。
     if header and header.delegate ~= true then
+      -- 只有 header、前 40 行一条 message 都没有的会话不进清单（点进去是空白）。
+      -- 留个体积门槛：前 40 行全被 compaction/injection 占住的长会话不误藏。
+      local count = counted or 0
+      local keep_empty = count > 0 or (type(entry.size) == "number" and entry.size > 8192)
+    if keep_empty then
       local id = header.id or stem
       sessions[#sessions + 1] = {
         id = id,
@@ -192,6 +215,7 @@ function M.list(home)
         packs = session_packs(root, id),
         updated_at = stamp(header.updated_at or header.created_at),
       }
+    end
     end
   end
 
