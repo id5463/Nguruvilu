@@ -71,6 +71,9 @@
 // 壳不知道也不管对话内容，更不会因为切标签而碰到它。
 const frames = new Map();  // id -> iframe
 const shown = { id: '' };
+// 本地刚建好、服务端清单还没推出来的会话（/api/shell/new 之后等内核每 2 秒那一次推）：
+// 不等它 —— 点了「新对话」就该在列表里看见那条，而不是被判"没建出来"。
+const pending = new Map();  // id -> 占位标题
 
 function item(id, title, when, running) {
   const b = document.createElement('button');
@@ -171,6 +174,12 @@ async function load() {
     for (const row of rows.slice(0, 200)) {
       list.appendChild(item(row.id, row.title || row.id, ago(row.mtime ? row.mtime * 1000 : 0), row.running === true));
     }
+    // 清单里还没出现的 pending 会话：先挂在最上面（服务端推出来之后自动接手）。
+    for (const [id, title] of pending) {
+      if (!rows.some((row) => row.id === id)) {
+        list.prepend(item(id, title, '', false));
+      }
+    }
     if (shown.id) {
       const cur = [...document.querySelectorAll('.item')].find((b) => b.dataset.id === shown.id);
       if (cur) cur.classList.add('on');
@@ -184,7 +193,11 @@ document.getElementById('new').onclick = async () => {
   try {
     const r = await fetch('/api/shell/new', { method: 'POST' });
     const j = await r.json();
-    if (j && j.session) { show(j.session); await load(); }
+    if (j && j.session) {
+      pending.set(j.session, '（新对话 · 还没发消息）');
+      show(j.session);
+      await load();
+    }
   } catch (e) {}
 };
 

@@ -232,6 +232,11 @@ export function Settings({ open, onClose, session = '' }: { open: boolean; onClo
   const [scope, setScope] = useState<'global' | 'session'>('global');
   // 每个接口行上「要存的 key」的草稿（只写，不回显）。
   const [keys, setKeys] = useState<Record<string, string>>({});
+  // 内置预设只是目录（9 家都在里面但没有 key，用不了）——默认收起，别占地方。
+  const [showPresets, setShowPresets] = useState(false);
+  // 「新增接口」小表单：自己的一套网关（base_url + 协议 + key）。
+  const [adding, setAdding] = useState(false);
+  const [newProv, setNewProv] = useState({ id: '', base_url: '', api: 'openai-completions', key: '' });
 
   const fields = useMemo(() => SECTIONS.flatMap((one) => one.fields ?? []), []);
 
@@ -483,6 +488,20 @@ export function Settings({ open, onClose, session = '' }: { open: boolean; onClo
     void postSettings({ credential: { provider: one.id, key: value } }, `已保存 ${one.id} 的 key`);
   };
 
+  // 新增一个自定义接口：名字 + base_url + 协议 + key（key 进 credentials.json）。
+  const addProvider = () => {
+    const id = newProv.id.trim();
+    if (!/^[a-zA-Z0-9_-]+$/.test(id)) { setNote({ ok: false, text: '名字只能是字母、数字、_、-（例：my-gw）' }); return; }
+    if (newProv.base_url.trim() === '') { setNote({ ok: false, text: 'base_url 不能空' }); return; }
+    const patch: Record<string, Json> = {};
+    patch['providers.' + id + '.base_url'] = newProv.base_url.trim();
+    patch['providers.' + id + '.api'] = newProv.api;
+    if (newProv.key.trim() !== '') patch.credential = { provider: id, key: newProv.key.trim() };
+    setNewProv({ id: '', base_url: '', api: 'openai-completions', key: '' });
+    setAdding(false);
+    void postSettings(patch, `接口 ${id} 已保存`);
+  };
+
   // 模型与接口分区开头那一块：当前路由 + 模型下拉 + 接口列表（可切换、可存 key）。
   const routePanel = (): ReactNode => {
     const now = payload?.route_now;
@@ -523,10 +542,12 @@ export function Settings({ open, onClose, session = '' }: { open: boolean; onClo
             </span>
           </Row>
         )}
-        {providers.length > 0 && (
-          <Row label="接口" hint="可存多把 key：点「用这家」切当前路由，key 存进 credentials.json（只写）">
+        {providers.length > 0 && (() => {
+          const visible = providers.filter((one) => showPresets || one.active === true || one.has_key === true || one.custom === true || one.legacy === true);
+          return (
+          <Row label="接口" hint="「用这家」切当前路由；key 存进 credentials.json（只写、不回显）。内置预设只是目录，能用的是你自己加了 key 的那些">
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-              {providers.map((one) => (
+              {visible.map((one) => (
                 <div key={one.id} style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
                   <span style={one.active ? { ...S.mono, color: 'var(--accent, #2f6feb)', fontWeight: 600 } : S.mono}>
                     {one.active ? '● ' : ''}{one.id} · {one.api ?? '-'} · {one.base_url || '（未配地址）'} · {one.has_key ? '有 key' : '无 key'}
@@ -535,7 +556,7 @@ export function Settings({ open, onClose, session = '' }: { open: boolean; onClo
                     {one.active === true ? '当前' : '用这家'}
                   </button>
                   <input
-                    style={{ ...S.input, width: 150 }}
+                    style={{ ...S.input, width: 140 }}
                     type="password"
                     placeholder={one.has_key ? '换 key（只写）' : '填 key'}
                     value={keys[one.id] ?? ''}
@@ -544,9 +565,29 @@ export function Settings({ open, onClose, session = '' }: { open: boolean; onClo
                   <button type="button" style={S.ghost} disabled={busy} onClick={() => saveKey(one)}>存 key</button>
                 </div>
               ))}
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                <button type="button" style={S.ghost} onClick={() => setShowPresets(!showPresets)}>
+                  {showPresets ? '收起内置预设' : `内置预设（${providers.length - visible.length} 家，点开看）`}
+                </button>
+                <button type="button" style={S.ghost} onClick={() => setAdding(!adding)}>
+                  {adding ? '取消' : '＋ 新增接口'}
+                </button>
+              </div>
+              {adding && (
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+                  <input style={{ ...S.input, width: 120 }} placeholder="名字（如 my-gw）" value={newProv.id} onChange={(e) => setNewProv({ ...newProv, id: e.target.value })} />
+                  <input style={{ ...S.input, width: 230 }} placeholder="base_url（https://…/v1）" value={newProv.base_url} onChange={(e) => setNewProv({ ...newProv, base_url: e.target.value })} />
+                  <select style={S.input} value={newProv.api} onChange={(e) => setNewProv({ ...newProv, api: e.target.value })}>
+                    {['openai-completions', 'openai-responses', 'anthropic-messages', 'google-generative'].map((one) => (<option key={one} value={one}>{one}</option>))}
+                  </select>
+                  <input style={{ ...S.input, width: 150 }} type="password" placeholder="key（只写）" value={newProv.key} onChange={(e) => setNewProv({ ...newProv, key: e.target.value })} />
+                  <button type="button" style={S.ghost} disabled={busy} onClick={() => addProvider()}>保存接口</button>
+                </div>
+              )}
             </div>
           </Row>
-        )}
+          );
+        })()}
       </div>
     );
   };

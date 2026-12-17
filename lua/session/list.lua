@@ -192,16 +192,20 @@ function M.list(home)
     -- 子代理的会话（header.delegate）不进人的对话清单：它们属于那个对话，
     -- 要看看它自己的日志（delegate 的 .log）。以前它们直接冒在列表里。
     if header and header.delegate ~= true then
-      -- 只有 header、前 40 行一条 message 都没有的会话不进清单（点进去是空白）。
-      -- 留个体积门槛：前 40 行全被 compaction/injection 占住的长会话不误藏。
+      -- 只有 header 的会话（点了「新对话」还没说话）**要**留在清单里 —— 把它藏掉，
+      -- 用户看到的就是"新对话根本没建出来，得重启才认得它"（整轮反馈）。
+      -- 给它一个像样的标题，第一条消息一到 title 自然换成那句话。
       local count = counted or 0
-      local keep_empty = count > 0 or (type(entry.size) == "number" and entry.size > 8192)
-    if keep_empty then
       local id = header.id or stem
+      local title = fresh and cached.title or title_of(lines)
+      if count == 0 and (type(title) ~= "string" or title == "") then
+        title = "（新对话 · 还没发消息）"
+      end
       sessions[#sessions + 1] = {
         id = id,
-        title = fresh and cached.title or title_of(lines),
-        messages = entry.size > 0 and math.max(1, math.floor(entry.size / 320)) or 0,
+        title = title,
+        messages = count > 0 and math.max(count, math.floor((entry.size or 0) / 320)) or 0,
+        empty = count == 0,
         -- 回合在不在跑：由那个对话的进程在 session.start/end 时写/删的标记决定
         -- （不是探活，也不是扫文件猜的）。
         running = running_marker(root, id),
@@ -215,7 +219,6 @@ function M.list(home)
         packs = session_packs(root, id),
         updated_at = stamp(header.updated_at or header.created_at),
       }
-    end
     end
   end
 
