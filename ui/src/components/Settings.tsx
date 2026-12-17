@@ -35,7 +35,13 @@ interface Payload {
   search_key_hint?: string
   /** 真实用过的模型（后端从最近会话里扫出来的），不是写死的清单。 */
   model_options?: string[]
-  last_apply?: { wrote?: number; error?: string | null }
+  /** 当前路由：provider / model / api / base_url */
+  route_now?: { provider?: string; model?: string; api?: string; base_url?: string; key_from?: string }
+  /** /models 拉回来并缓存的模型清单 */
+  model_catalog?: { id: string; name?: string; context?: number; endpoints?: string[] }[]
+  /** 已知供应商（key 只报有没有） */
+  providers?: { id: string; name?: string; api?: string; base_url?: string; has_key?: boolean; models?: number }[]
+  last_apply?: { wrote?: number; error?: string | null; models?: string | null }
 }
 
 type Kind = 'text' | 'password' | 'number' | 'select' | 'bool';
@@ -64,6 +70,8 @@ const SECTIONS: Section[] = [
       { path: 'model', label: '模型', hint: '厂商/型号，随便写；下面是从你最近会话里找到的候选' },
       { path: 'base_url', label: '接口地址', hint: '留空用厂商默认地址' },
       { path: 'api_key', label: 'API Key', kind: 'password', hint: '真值不进浏览器；留空表示不改' },
+      { path: 'api', label: '接口协议', hint: '留空 = 按模型名与厂商推断',
+        options: ['openai-completions', 'openai-responses', 'anthropic-messages', 'google-generative'] },
       { path: 'reasoning_effort', label: '推理强度', hint: '留空 = 不指定；常见 low / medium / high，也可以写别的' , options: ['low', 'medium', 'high'] },
       { path: 'delivery', label: '流式方式', hint: '留空 = 默认；常见 buffered / stream', options: ['buffered', 'stream'] },
     ],
@@ -426,6 +434,80 @@ export function Settings({ open, onClose, session = '' }: { open: boolean; onClo
     ? { id: active, label: packLabel ?? '包设置', about: '这个分区由包提供。' }
     : (SECTIONS.find((one) => one.id === active) ?? SECTIONS[0]);
 
+  // 刷新模型清单：这不是一个设置键，是一次动作 —— POST 一个 {refresh_models:true}，
+  // 内核去 GET /models、写缓存、重推设置，这里隔一拍再读。
+  const refreshModels = async () => {
+    setNote({ ok: true, text: '正在拉模型清单…' });
+    try {
+      const response = await fetch(base() + '/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refresh_models: true }),
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      setNote({ ok: true, text: '已提交刷新，等内核拉回来…' });
+      window.setTimeout(() => { void load(); }, 1500);
+      window.setTimeout(() => { void load(); }, 3600);
+    } catch (e) {
+      setNote({ ok: false, text: `刷新失败：${e instanceof Error ? e.message : String(e)}` });
+    }
+  };
+
+  // 模型与接口分区开头的那一块：当前路由 + 模型下拉 + 供应商（只读）。
+  const routePanel = (): ReactNode => {
+    const now = payload?.route_now;
+    const catalog = payload?.model_catalog ?? [];
+    const providers = payload?.providers ?? [];
+    const current = draft.model ?? '';
+    const found = catalog.find((one) => one.id === current);
+    return (
+      <div>
+        <Row label="当前路由" hint="这一轮实际用的 provider / 模型 / 协议">
+          <span style={S.mono}>
+            {now
+              ? `${now.provider ?? '-'} · ${now.model ?? '（没设模型）'} · ${now.api ?? '-'}${now.base_url ? ` · ${now.base_url}` : ''}`
+              : '（还没拿到）'}
+          </span>
+        </Row>
+        <Row label="模型清单" hint={catalog.length > 0 ? `${catalog.length} 条，来自 /models（缓存）` : '还没拉过：点右边刷新'}>
+          <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+            <select
+              style={S.input}
+              value={catalog.some((one) => one.id === current) ? current : ''}
+              onChange={(event) => { if (event.target.value !== '') setDraft({ ...draft, model: event.target.value }); }}
+            >
+              <option value="">{current !== '' ? `当前：${current}` : '（从清单里选）'}</option>
+              {catalog.map((one) => (
+                <option key={one.id} value={one.id}>
+                  {one.id}{one.context ? ` · ctx ${one.context}` : ''}{(one.endpoints ?? []).length > 0 ? ` · ${(one.endpoints ?? []).join(' ')}` : ''}
+                </option>
+              ))}
+            </select>
+            <button type="button" style={S.ghost} onClick={() => { void refreshModels(); }}>刷新模型清单</button>
+          </div>
+        </Row>
+        {found && (
+          <Row label="这个模型" hint="supported_endpoints 决定它认哪些协议">
+            <span style={S.mono}>
+              {found.id}{found.context ? ` · ctx ${found.context}` : ''}{(found.endpoints ?? []).length > 0 ? ` · ${(found.endpoints ?? []).join(' ')}` : ''}
+            </span>
+          </Row>
+        )}
+        {providers.length > 0 && (
+          <Row label="供应商" hint="已知厂商；key 只报有没有">
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+              {providers.map((one) => (
+                <span key={one.id} style={S.mono}>
+                  {one.id} · {one.api ?? '-'} · {one.base_url || '（未配地址）'} · {one.has_key ? '有 key' : '无 key'}
+                </span>
+              ))}
+            </div>
+          </Row>
+        )}
+      </div>
+    );
+  };
+
   const body = (): ReactNode => {
     // 包里注册的分区：一个分区一个容器，只挂它自己那一条。
     const packIndex = active.startsWith('pack:') ? Number(active.slice(5)) : -1;
@@ -498,6 +580,7 @@ export function Settings({ open, onClose, session = '' }: { open: boolean; onClo
 
     return (
       <div>
+        {section.id === 'models' && routePanel()}
         {(section.fields ?? []).map((field) => {
           const dirty = changed.includes(field.path);
           const fallback = asDraft(at(payload?.defaults, field.path));

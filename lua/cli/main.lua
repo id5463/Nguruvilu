@@ -297,6 +297,11 @@ function M.publish_settings()
   local store = package.loaded["settings"]
   if type(store) ~= "table" or type(store.path) ~= "function" then return end
 
+  -- 先确保真读过盘：工作进程刚起、还没走过 settings_for 时，store.route(nil) 读到的
+  -- 全是默认值（model=deepseek-v4.1-flash、base_url=""），推上去就是个假的当前路由，
+  -- 而且 /models 清单会按空 base_url 查成空。
+  if type(store.load) == "function" then pcall(store.load, host.home) end
+
   -- 发**文件那一层**（含嵌套），不是合并后的值：设置页编辑的就是这个文件，
   -- 合并结果里混着包层和命令行层的覆盖，照着它显示会让人"改完发现没生效"。
   local layer = {}
@@ -398,6 +403,59 @@ function M.publish_settings()
     search_key_hint = has["search.apiKey"] or has["search.api_key"] or "",
     last_apply = M.last_apply,
   }
+
+  -- 设置页要的三样：当前路由、可选模型（/models 缓存）、各家供应商（key 只报有没有）。
+  do
+    local okr, route = pcall(store.route, nil)
+    if okr and type(route) == "table" then
+      out.route_now = { provider = route.provider, model = route.model, api = route.api,
+        base_url = route.base_url, key_from = route.key_from }
+    end
+    local catalog = package.loaded["llm.catalog"]
+      or (pcall(require, "llm.catalog") and package.loaded["llm.catalog"]) or nil
+    local identity = package.loaded["llm.providers"]
+      or (pcall(require, "llm.providers") and package.loaded["llm.providers"]) or nil
+    if type(catalog) == "table" and type(catalog.list) == "function" then
+      local base = out.route_now and out.route_now.base_url or ""
+      local items = base ~= "" and catalog.list(host.home, base) or {}
+      -- 清单空而有 key：每个进程试一次（拉不到就等界面上的刷新按钮），别让下拉一直空着。
+      if #items == 0 and base ~= "" and type(out.route_now) == "table"
+        and out.route_now.key_from ~= nil and not M._catalog_tried then
+        M._catalog_tried = true
+        pcall(catalog.refresh, host.home, { base_url = base,
+          api = out.route_now.api, key = okr and type(route) == "table" and route.key or nil,
+          proxy = store.read("proxy"), timeout = 6 })
+        items = catalog.list(host.home, base)
+      end
+      local list = {}
+      for _, item in ipairs(items) do
+        list[#list + 1] = { id = item.id, name = item.name,
+          context = item.context, endpoints = item.endpoints }
+      end
+      out.model_catalog = list
+    end
+    if type(identity) == "table" and type(identity.list) == "function" then
+      local creds = type(store.credentials) == "function" and store.credentials() or {}
+      local env = type(host.env) == "function" and host.env or function() return nil end
+      local rows = {}
+      for _, id in ipairs(identity.list()) do
+        local okp, row = pcall(identity.get, id)
+        if okp and type(row) == "table" then
+          local has_key = type(creds[id]) == "string" and creds[id] ~= ""
+          if not has_key then
+            for _, envname in ipairs(row.env_keys or {}) do
+              local value = type(env) == "function" and env(envname) or nil
+              if type(value) == "string" and value ~= "" then has_key = true break end
+            end
+          end
+          rows[#rows + 1] = { id = id, name = row.name, api = row.api,
+            base_url = row.base_url, has_key = has_key and true or false,
+            models = #(row.models or {}) }
+        end
+      end
+      out.providers = rows
+    end
+  end
   if type(host.publish_settings) == "function" then
     host.publish_settings(host.json_encode(out))
   end
@@ -505,7 +563,9 @@ end
 --- 而 settings 读的时候就多一层没人预期的覆盖。
 local EDITABLE = {
   model = true, base_url = true, api_key = true, proxy = true,
-  reasoning_effort = true, delivery = true,
+  reasoning_effort = true, delivery = true, api = true,
+  image_auto_compress = true, image_compress_over_kb = true,
+  image_max_side = true, image_jpeg_quality = true,
   context_window = true, max_output_tokens = true, fallback_context_window = true,
   compact_percent = true, compact_keep_recent = true, compact_keep_tokens = true,
   compact_chunk_tokens = true, compact_min_summarize = true, compact_max_facts = true,
@@ -582,6 +642,31 @@ function M.apply_settings(text)
   patch.scope = nil
   patch.patch = nil
 
+  -- 界面上的「刷新模型清单」按钮：它是动作不是设置键，不进 settings.json。
+  local refresh_models = patch.refresh_models == true
+  patch.refresh_models = nil
+  local refresh_note = nil
+  if refresh_models then
+    local catalog = package.loaded["llm.catalog"]
+      or (pcall(require, "llm.catalog") and package.loaded["llm.catalog"]) or nil
+    local okr, route = pcall(store.route, nil)
+    if type(catalog) ~= "table" or not okr or type(route) ~= "table"
+      or (route.base_url or "") == "" then
+      refresh_note = "没有可拉清单的 base_url（先设 base_url / route）"
+    else
+      local items, err = catalog.refresh(host.home, {
+        base_url = route.base_url, api = route.api, key = route.key,
+        proxy = store.read("proxy"), timeout = 15,
+      })
+      if type(items) == "table" then
+        M._catalog_tried = true
+        refresh_note = ("已拉到 %d 个模型"):format(#items)
+      else
+        refresh_note = ("拉清单失败：%s"):format(tostring(err))
+      end
+    end
+  end
+
   -- 先读盘。没有这一步，`settings.write` 拿到的是空表，一次保存就能把整份
   -- 设置压成一条（实测真的发生了）。
   local loaded, load_err = store.load(host.home)
@@ -630,7 +715,7 @@ function M.apply_settings(text)
   local why = #failed > 0 and table.concat(failed, "; ") or nil
   -- 记一笔给界面看：一次保存里哪些键被拒，页面上要说得出来，否则"点了保存什么
   -- 都没变"这种事只能靠猜。
-  M.last_apply = { wrote = wrote, error = why, at = os.time() }
+  M.last_apply = { wrote = wrote, error = why, at = os.time(), models = refresh_note }
   if why then return wrote, why end
   return wrote
 end
