@@ -119,7 +119,7 @@ if argv[1] == "--script" and argv[2] then
   if not chunk then
     io.stderr:write(tostring(err))
     io.stderr:write("\n")
-    return
+    os.exit(1)   -- 找不到脚本是失败，别 exit 0（包系统测试发现的：退出码一直是 0）
   end
   local ok, result = pcall(chunk)
   if not ok then
@@ -137,4 +137,11 @@ if not ok then
   os.exit(1)
 end
 
-kernel["cli.main"].run(argv)
+-- 命令的退出码要带出去。`cli.main.run` 会在出错时返回数字（1 / 2），而以前这里
+-- 把返回值直接丢掉 —— 于是 `ngu pack <错东西>`、未知命令、`pack install <不存在>`
+-- 全都 exit 0，`ngu --script <缺文件>` 也一样（包系统测试实测到）。报错文本有，但
+-- 脚本 / CI 没法靠退出码判断成败。
+local code = kernel["cli.main"].run(argv)
+if type(code) == "number" and code ~= 0 then
+  os.exit(code)
+end

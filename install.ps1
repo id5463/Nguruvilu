@@ -65,8 +65,9 @@ if (Test-Path $exePath) {
   try {
     Copy-Item $source $exePath -Force
   } catch {
-    $oldPath = Join-Path $target 'ngu.old.exe'
-    try { Remove-Item $oldPath -Force -ErrorAction SilentlyContinue } catch {}
+    # 旧名字 `ngu.old.exe` 可能正被上一轮的那个进程占着（它在跑），删不掉也挪不进去
+    # （"当文件已存在时，无法创建该文件"——实测过一次）。所以挪到一个唯一的名字。
+    $oldPath = Join-Path $target ("ngu.old-{0}.exe" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
     try {
       Move-Item -Force $exePath $oldPath
       Copy-Item $source $exePath -Force
@@ -77,6 +78,10 @@ if (Test-Path $exePath) {
   }
 } else {
   Copy-Item $source $exePath -Force
+}
+# 顺手清掉已经没人占用的旧 exe 备份（在跑的那些删不掉，跳过就好）。
+Get-ChildItem $target -Filter 'ngu.old*.exe' -ErrorAction SilentlyContinue | ForEach-Object {
+  try { Remove-Item $_.FullName -Force -ErrorAction Stop } catch { }
 }
 $copied = Get-Item $exePath
 Write-Host ("  装到    {0}（{1:N0} 字节）" -f $exePath, $copied.Length)
