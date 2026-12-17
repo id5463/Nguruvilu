@@ -10,7 +10,16 @@
 //!   1. 默认只回最近 `DEFAULT_TAIL` 条，并告诉调用方 `total` / `from` / `hasMore`；
 //!   2. 把内联图片的 `url` 换成一个短的占位标记 —— 图还在磁盘上，只是不再随
 //!      每次打开会话重传一遍。
+//!
+//! # 正在流式的那一段（事件驱动）
+//!
+//! 助手消息要等"这一步结束"才追加进 jsonl，正在吐的正文如果只活在内存里，切走再
+//! 切回来（或刷新）就看着像空白。所以 `agent.loop` 在 delta 上每攒够 ~400 字把
+//! `{turn, text, thinking}` **覆盖写**进 `sessions/<id>.partial`（不是 append：长
+//! 答案会把 jsonl 撑成 O(n²)）。这里读到它就补一条 `streaming:true` 的 assistant
+//! 消息；同一 `turn` 的最终消息一到（带 `turn` 字段）草稿就作废。
 
+use std::collections::HashSet;
 use std::path::Path;
 
 /// 默认返回最近多少条。够看清上下文，又不至于把手机拖死。
@@ -18,6 +27,9 @@ pub const DEFAULT_TAIL: usize = 40;
 
 /// 内联图片换成占位符后留下的标记。
 const OMITTED: &str = "data:;omitted";
+
+/// 没有 `.running` 标记的草稿超过这么久就当陈旧（进程被硬杀留下的）。
+const STALE_SECS: u64 = 600;
 
 /// What `/api/sessions/:id` answers with.
 pub struct SessionRead {
@@ -45,7 +57,9 @@ pub fn read(home: &str, id: &str, tail: Option<usize>) -> Option<SessionRead> {
     let path = Path::new(home).join("sessions").join(format!("{id}.jsonl"));
     let body = std::fs::read_to_string(&path).ok()?;
 
-    let mut messages = Vec::new();
+    let mut messages: Vec<serde_json::Value> = Vec::new();
+    // 已经收尾的 turn：最终 assistant 消息带着 `turn` 字段，见下面。
+    let mut finished: HashSet<String> = HashSet::new();
     for line in body.lines() {
         let line = line.trim();
         if line.is_empty() {
@@ -67,9 +81,54 @@ pub fn read(home: &str, id: &str, tail: Option<usize>) -> Option<SessionRead> {
         }
         if let Some(object) = record.as_object_mut() {
             object.remove("type");
+            if let Some(turn) = object.remove("turn") {
+                if let Some(turn) = turn.as_str() {
+                    finished.insert(turn.to_string());
+                }
+            }
         }
         drop_inline_images(&mut record);
         messages.push(record);
+    }
+
+    // 流式草稿：正在吐的正文（见文件头注释）。
+    let partial_path = Path::new(home).join("sessions").join(format!("{id}.partial"));
+    if let Ok(text) = std::fs::read_to_string(&partial_path) {
+        if let Ok(partial) = serde_json::from_str::<serde_json::Value>(&text) {
+            let turn = partial.get("turn").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let said = partial.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let thinking = partial
+                .get("thinking")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if !turn.is_empty() && !finished.contains(&turn) && !(said.is_empty() && thinking.is_empty()) {
+                // 没有 .running 标记又很旧的草稿是硬杀留下的：别让它永远挂在界面上。
+                let running = Path::new(home)
+                    .join("sessions")
+                    .join(format!("{id}.running"))
+                    .is_file();
+                let at = partial.get("at").and_then(|v| v.as_u64()).unwrap_or(0);
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                if running || now.saturating_sub(at) < STALE_SECS {
+                    let mut message = serde_json::json!({
+                        "role": "assistant",
+                        "content": said,
+                        "id": turn,
+                        "streaming": true,
+                    });
+                    if !thinking.is_empty() {
+                        if let Some(object) = message.as_object_mut() {
+                            object.insert("thinking".to_string(), serde_json::Value::String(thinking));
+                        }
+                    }
+                    messages.push(message);
+                }
+            }
+        }
     }
 
     let total = messages.len();

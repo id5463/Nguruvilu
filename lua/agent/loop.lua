@@ -75,21 +75,36 @@ end
 
 local function request_step(opts, schemas)
   local turn = { parts = {}, calls = {}, usage = {} }
+  -- 流式正文也落盘：事件驱动，每攒够 ~400 字符写一条 partial 记录（同一 turn 的
+  -- 最终 assistant 消息一到就作废）。这样切走再切回来/刷新能看见正在吐的那段。
+  local partial_id = ("p%d-%d"):format(os.time(), math.random(100000, 999999))
+  local queued = 0
+  local function flush_partial()
+    local sink = opts.sink
+    if type(sink) ~= "table" or type(sink.partial) ~= "function" then return end
+    pcall(sink.partial, opts.session, partial_id, table.concat(turn.parts), turn.thinking or "")
+  end
   local function on_event(event)
     -- 先看停再看内容：按下停止之后到的那一帧不该再进历史。
     if stopping(opts) then return nil, "stop" end
     local kind = event.kind
     if kind == "text" then
       turn.parts[#turn.parts + 1] = event.delta
+      queued = queued + #(event.delta or "")
       emit(opts, { ev = "text", delta = event.delta })
     elseif kind == "thinking" then
       -- 顺手攒起来：这一轮的思考要随这条助手消息一起落盘。
       turn.thinking = (turn.thinking or "") .. (event.delta or "")
+      queued = queued + #(event.delta or "")
       emit(opts, { ev = "thinking", delta = event.delta })
     elseif kind == "tool_call" then
       turn.calls[#turn.calls + 1] = event
     elseif kind == "usage" then
       add_usage(turn.usage, event)
+    end
+    if queued >= 400 then
+      queued = 0
+      flush_partial()
     end
     return true
   end
@@ -193,6 +208,7 @@ local function request_step(opts, schemas)
     add_usage(turn.usage, summary.usage)
   end
   turn.text = table.concat(turn.parts)
+  turn.partial_id = partial_id
   return turn
 end
 
@@ -281,6 +297,8 @@ local function step(opts, schemas)
   local calls = turn.calls
   local batch = { message.assistant(turn.text ~= "" and turn.text or nil,
     #calls > 0 and calls or nil, turn.thinking) }
+  -- 最终助手消息带上流式草稿的 id：落盘后读的时候，同 turn 的 partial 就作废。
+  if type(turn.partial_id) == "string" then batch[1].turn = turn.partial_id end
   -- 停掉时给每个调用补一条"没跑"的结果，历史才闭合。
   if stop or #calls == 0 then
     for _, call in ipairs(stop and calls or {}) do

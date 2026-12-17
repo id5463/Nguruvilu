@@ -183,6 +183,10 @@ export function App() {
   const [state, dispatch] = useReducer(run, undefined, initial);
   const [list, setList] = useState<Session[]>([]);
   const [link, setLink] = useState<LinkState>('open');
+  // 壳把隐藏的标签当作"离场"：它停 SSE（每个 iframe 一条长连接，HTTP/1.1 一个
+  // 主机只有 6 条），切回来再连。见 host/shell.html 的 MAX_FRAMES / tell。
+  const [linkOn, setLinkOn] = useState(true);
+  const hiddenRef = useRef(false);
   // SSE 回调读不到下一帧的 state，当前会话 id 必须同步可见
   const active = useRef('');
   // 当前清单的引用：认领 session.start 时要排除"清单里已有的会话"（那是别人的）。
@@ -261,8 +265,14 @@ export function App() {
 
   useEffect(
     () => {
+      if (!linkOn) {
+        // 被壳隐藏了：停长连接（切回来时会重连）。
+        link_.current?.stop();
+        link_.current = null;
+        return undefined;
+      }
       link_.current = connect({
-        onState: setLink,
+        onState: (state) => { if (!hiddenRef.current) setLink(state) },
         onEvent: (ev) => {
           if (active.current === '') {
             if (ev.ev !== 'session.start' || !waiting.current) return;
@@ -299,7 +309,7 @@ export function App() {
       });
       return () => { link_.current?.stop(); link_.current = null };
     },
-    [refresh],
+    [linkOn, refresh],
   );
 
   // 展开一个子代理时拉它的日志（子代理自己的对话就在里面）。
@@ -317,13 +327,33 @@ export function App() {
       .catch(() => {});
   }, [openAgent, agents, logs]);
 
+  // 壳 ↔ 小前端：hide = 标签被隐藏（停 SSE、停轮询）；show = 又切回来了
+  // （重连 SSE + 从磁盘重读一遍，拿最新的正文 —— 正在流式的部分也会在文件里）。
+  useEffect(() => {
+    if (!embedded) return undefined;
+    const onMessage = (event: MessageEvent) => {
+      const data = event.data as { ngu?: string } | null;
+      if (data === null || typeof data !== 'object' || typeof data.ngu !== 'string') return;
+      if (data.ngu === 'hide') {
+        hiddenRef.current = true;
+        setLinkOn(false);
+      } else if (data.ngu === 'show') {
+        hiddenRef.current = false;
+        setLinkOn(true);
+        if (active.current !== '') openRef.current(active.current);
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [embedded]);
+
   // 清单每 2 秒拉一次（而不是只在事件时拉）。
   //
   // 为什么：`session.start` 是**工作进程**发的，而清单快照由**入口进程**每秒重推。
   // 事件到达时立刻 refresh，拿到的往往还是上一秒的快照（running=false）——
   // 于是"在跑的时候绿点不亮、结束了才亮"（用户报的正是这个）。定时拉一次就稳了。
   useEffect(() => {
-    const timer = setInterval(() => { void refresh() }, 2000);
+    const timer = setInterval(() => { if (!hiddenRef.current) void refresh() }, 2000);
     return () => clearInterval(timer);
   }, [refresh]);
 

@@ -187,4 +187,29 @@ function M.append(session, messages)
   return true
 end
 
+--- 流式中间态落盘：把"现在攒到哪儿了"覆盖写进 `sessions/<id>.partial`。
+---
+--- 事件驱动：loop 每攒够 ~400 字调一次（不是定时器，也不是"检测到文件变了再写"）。
+--- 覆盖写而不是 append：累计文本每 400 字写一遍，append 会让长答案把 jsonl 撑成
+--- O(n²)（实测 12 条 partial 就多出十几 KB）。读的一方（host/session_read.rs）
+--- 见到同一 turn 的最终 assistant 消息就把草稿作废；收尾时 cli/run.lua 把它删掉。
+function M.partial(session, turn, text, thinking)
+  if type(session) ~= "table" or type(session.id) ~= "string" or session.id == "" then
+    return nil, "session.partial: 第一个参数必须是一个会话"
+  end
+  if type(turn) ~= "string" or turn == "" then
+    return nil, "session.partial: turn 必须是非空字符串"
+  end
+  local payload = { turn = turn, text = type(text) == "string" and text or "", at = os.time() }
+  if type(thinking) == "string" and thinking ~= "" then payload.thinking = thinking end
+  local encoded, encode_err = host.json_encode(payload)
+  if type(encoded) ~= "string" then
+    return nil, ("session.partial: 编码失败：%s"):format(tostring(encode_err))
+  end
+  local path = (host.home or ".") .. "/sessions/" .. session.id .. ".partial"
+  local wrote, write_err = host.fs.write(path, encoded)
+  if not wrote then return nil, ("session.partial: 写不了 %s：%s"):format(path, tostring(write_err)) end
+  return true
+end
+
 return M

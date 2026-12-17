@@ -147,64 +147,25 @@ local function execute(opts)
   -- 排版，就把那行 JSON 劈成两半了。
   local given = opts.on_event
 
-  -- 正在流式的内容也落盘：sessions/<id>/partial.json。
-  --
-  -- 会话文件是"每一步结束"才追加的，所以正在吐出来的那段只活在内存里 ——
-  -- 切走再切回来（或刷新、或换一台设备看）就没了，看着像"工作被终止"。
-  -- 界面以前靠内存缓存补这段，那是权宜之计：换个客户端就没有。写进文件，
-  -- 谁读都对。每 ~400ms 落一次，别为了流式把磁盘打满。
-  local live_text, live_thinking = "", ""
-  local live_at = 0
-  local partial_path = host.home .. "/sessions/" .. session.id .. "/partial.json"
-  local partial_dir = host.home .. "/sessions/" .. session.id
-  local dir_ready = false
-  -- 不再写 partial.json：小前端（iframe）不被卸载，流式正文一直在它自己的 DOM 里，
-  -- "切走再切回来/刷新丢正文"的毛病在壳+iframe 之后就不存在了（原来靠这个文件补）。
-  local function flush_partial()
-    return
-  end
-  local function flush_partial_unused()
-    if live_text == "" and live_thinking == "" then return end
-    -- 新会话的 sessions/<id>/ 目录可能还不存在（只有写设置或 endpoint 时才建），
-    -- 直接写会静默失败 —— 实测服务器上 partial.json 一直不出现，本地因为目录早就有。
-    if not dir_ready and type(host.fs.mkdirp) == "function" then
-      pcall(host.fs.mkdirp, partial_dir)
-      dir_ready = true
+  -- running 状态由**触发**写：这个对话的进程自己在 session.start / session.end 时
+  -- 写、删 <home>/sessions/<id>.running（带 pid）。读的人（session/list.lua）只
+  -- 看这个标记，不再去探测进程/问 /api/status。
+  -- 流式正文的落盘走另一条：agent.loop 在 delta 上追加 partial 记录（见 loop.lua）。
+  local marker_path = host.home .. "/sessions/" .. session.id .. ".running"
+  local function mark_running(on)
+    if on then
+      local pid = type(host.proc) == "table" and type(host.proc.pid) == "function"
+        and host.proc.pid() or nil
+      local ok, text = pcall(host.json_encode, { at = os.time(), session = session.id, pid = pid })
+      if ok and type(text) == "string" then pcall(host.fs.write, marker_path, text) end
+    else
+      pcall(host.fs.remove, marker_path)
+      -- 收尾了：流式草稿也删掉（最终消息已经在 jsonl 里了）。
+      pcall(host.fs.remove, host.home .. "/sessions/" .. session.id .. ".partial")
     end
-    local ok, text = pcall(host.json_encode, {
-      text = live_text, thinking = live_thinking, at = os.time(),
-    })
-    if ok and type(text) == "string" then pcall(host.fs.write, partial_path, text) end
-  end
-  -- 会话结束：把 partial.json 标成 done 并**留在磁盘上**（用户要的是"永久"）。
-  --
-  -- 读的人靠 done 判断"这条只是正在流式的草稿"还是"已经收尾的记录"；
-  -- 不收尾的话每次读会话都会多出一条重复的 live 消息。
-  local function close_partial()
-    if not host.fs.exists(partial_path) then return end
-    if type(host.fs.mkdirp) == "function" then pcall(host.fs.mkdirp, partial_dir) end
-    local ok, text = pcall(host.json_encode, {
-      text = live_text, thinking = live_thinking,
-      at = os.time(), done = true,
-    })
-    if ok and type(text) == "string" then pcall(host.fs.write, partial_path, text) end
   end
 
   local events = function(ev)
-    if type(ev) == "table" then
-      if ev.ev == "text" and type(ev.delta) == "string" then
-        live_text = live_text .. ev.delta
-      elseif ev.ev == "thinking" and type(ev.delta) == "string" then
-        live_thinking = live_thinking .. ev.delta
-      elseif ev.ev == "session.end" then
-        close_partial()
-      end
-      local now = os.clock()
-      if now - live_at > 0.4 then
-        live_at = now
-        flush_partial()
-      end
-    end
     if type(given) == "function" then
       given(ev)
     end
@@ -225,10 +186,12 @@ local function execute(opts)
     pcall(host.setenv, "NGU_SESSION", session.id)
   end
 
+  mark_running(true)
   events { ev = "session.start", session = session.id, model = session.model }
-  local code = turns(session, prompt, opts, get, events)
+  local ok_run, code = pcall(turns, session, prompt, opts, get, events)
+  mark_running(false)
   events { ev = "session.end", session = session.id }
-  close_partial()
+  if not ok_run then error(code, 0) end
   return code
 end
 

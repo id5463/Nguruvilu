@@ -85,13 +85,35 @@ function item(id, title, when) {
   return b;
 }
 
+// 最多同时留几张标签。
+//
+// 为什么有上限：每个 iframe 都挂着一条 SSE（长连接），而 HTTP/1.1 对一个
+// 主机只有 6 条连接。切过 6 个对话之后，壳自己的 /api/sessions 和下一个
+// iframe 的会话读取全都排不上队 —— 表现就是"切对话变空/对话不存在"。
+// 隐藏的标签先停 SSE（见下面的 tell），超出上限时扔最老的隐藏那张。
+const MAX_FRAMES = 6;
+
+function tell(f, kind) {
+  try { if (f && f.contentWindow) f.contentWindow.postMessage({ ngu: kind }, '*'); } catch (e) {}
+}
+
 function frameOf(id) {
   let f = frames.get(id);
   if (f) return f;
+  while (frames.size >= MAX_FRAMES) {
+    let victim = '';
+    for (const key of frames.keys()) { if (key !== shown.id) { victim = key; break; } }
+    if (victim === '') break;
+    const old = frames.get(victim);
+    tell(old, 'hide');
+    old.remove();
+    frames.delete(victim);
+  }
   f = document.createElement('iframe');
   f.className = 'frame';
   f.dataset.id = id;
   f.src = '/c/' + encodeURIComponent(id) + '/#s=' + encodeURIComponent(id);
+  f.addEventListener('load', () => { if (shown.id === id) tell(f, 'show'); });
   document.querySelector('main').appendChild(f);
   frames.set(id, f);
   return f;
@@ -99,7 +121,11 @@ function frameOf(id) {
 
 function show(id) {
   if (shown.id === id) return;
-  // 之前那个只是隐藏 —— 不销毁、不重载。
+  // 之前那个只是隐藏 —— 不销毁、不重载；但要告诉它停掉 SSE（见 MAX_FRAMES）。
+  if (shown.id) {
+    const old = frames.get(shown.id);
+    if (old) tell(old, 'hide');
+  }
   for (const [, f] of frames) f.classList.remove('on');
   if (shown.id) history.replaceState(null, '', '#s=' + shown.id);
   shown.id = id;
@@ -110,7 +136,9 @@ function show(id) {
   }
   document.getElementById('blank').classList.add('off');
   document.getElementById('blank').classList.remove('on');
-  frameOf(id).classList.add('on');
+  const frame = frameOf(id);
+  frame.classList.add('on');
+  tell(frame, 'show');
   history.replaceState(null, '', '#s=' + id);
   for (const b of document.querySelectorAll('.item')) {
     b.classList.toggle('on', b.dataset.id === id);

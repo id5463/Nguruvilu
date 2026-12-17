@@ -111,6 +111,26 @@ end
 -- 每秒来一遍就是常驻 9% CPU —— 用户会直接感到卡。文件没变就别再读。
 local cache = {}
 
+-- running 由**触发**写：那个对话的进程在 session.start 时写 sessions/<id>.running、
+-- session.end 时删掉（见 cli/run.lua）。这里只读状态 —— 不再探活/问 /api/status。
+-- 进程被硬杀留下的旧标记靠 pid 判掉：host.proc.alive(pid) 为假就先删再说没在跑。
+local function running_marker(root, id)
+  if type(id) ~= "string" or id == "" then return false end
+  local path = root .. "/" .. id .. ".running"
+  if not host.fs.exists(path) then return false end
+  local text = host.fs.read(path)
+  local ok, info = pcall(host.json_decode, type(text) == "string" and text or "")
+  if ok and type(info) == "table" and type(info.pid) == "number"
+    and type(host.proc) == "table" and type(host.proc.alive) == "function" then
+    local ok2, alive = pcall(host.proc.alive, info.pid)
+    if ok2 and alive == false then
+      pcall(host.fs.remove, path)
+      return false
+    end
+  end
+  return true
+end
+
 
 function M.list(home)
   local base = home or host.home
@@ -159,9 +179,9 @@ function M.list(home)
         id = id,
         title = fresh and cached.title or title_of(lines),
         messages = entry.size > 0 and math.max(1, math.floor(entry.size / 320)) or 0,
-        -- 回合在不在跑：由那个对话自己的进程答（host/registry.rs + /api/status），
-        -- 清单里不再判 lock 文件。
-        running = false,
+        -- 回合在不在跑：由那个对话的进程在 session.start/end 时写/删的标记决定
+        -- （不是探活，也不是扫文件猜的）。
+        running = running_marker(root, id),
         -- 排序按**文件最后写入时间**：那才是"最后回复的时间"。
         -- 以前用 header.updated_at，而 header 只在建会话时写一次，于是一条刚聊过的
         -- 会话会被排到很早的位置（用户说的"排序有问题"就是这个）。
