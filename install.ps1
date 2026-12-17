@@ -57,14 +57,27 @@ Write-Host ("  源      {0}（{1:N0} 字节，{2}）" -f $source, $info.Length, 
 
 # ---------------------------------------------------------------- 复制
 New-Item -ItemType Directory -Force -Path $target | Out-Null
-# 正在运行的话复制会失败：先提示，再尝试一次（Windows 允许覆盖正在运行的 exe 的
-# 前提是没有进程持有它；这里直接说清楚比抛一句 access denied 好）。
-Get-Process ngu -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exePath } | ForEach-Object {
-  Write-Host "  （先关掉正在运行的 $exePath，pid $($_.Id)）"
-  Stop-Process -Id $_.Id -Force
-  Start-Sleep -Milliseconds 400
+# **不杀正在跑的进程**：Windows 不许覆盖正在运行的 exe，但允许把它改名（同卷）。
+# 路径被占时把旧 exe 挪成 ngu.old.exe（它继续跑着，直到用户自己关掉），新的放到
+# 原位 —— 下次启动 / 双击快捷方式拿到的就是新的。以前这里 Stop-Process 全杀：
+# 用户开着的窗口和正在跑的那一轮对话会直接被掐断。
+if (Test-Path $exePath) {
+  try {
+    Copy-Item $source $exePath -Force
+  } catch {
+    $oldPath = Join-Path $target 'ngu.old.exe'
+    try { Remove-Item $oldPath -Force -ErrorAction SilentlyContinue } catch {}
+    try {
+      Move-Item -Force $exePath $oldPath
+      Copy-Item $source $exePath -Force
+      Write-Host "  （正在运行的旧 exe 挪到 $oldPath —— 没有杀任何进程；它关掉后可以删）"
+    } catch {
+      throw "装不进去：$exePath 被占用且挪不开（$($_.Exception.Message)）"
+    }
+  }
+} else {
+  Copy-Item $source $exePath -Force
 }
-Copy-Item $source $exePath -Force
 $copied = Get-Item $exePath
 Write-Host ("  装到    {0}（{1:N0} 字节）" -f $exePath, $copied.Length)
 

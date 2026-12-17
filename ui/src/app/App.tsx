@@ -31,6 +31,16 @@ const EMBEDDED_CSS = `
   html[data-embedded] .nv-sidebar, html[data-embedded] .nv-details { display: none; }
   html[data-embedded] .nv-bar .nv-toggle { display: none; }
   html[data-embedded] .nv-main { padding: 0 var(--ngu-side-pad, 190px); }
+  /* 窄屏（手机）：两块面板是 fixed 覆盖层、走廊按 380px 算 —— 390px 的屏上正文宽 10px，
+     面板还盖在上面（实测手机截图：只看得见「子代理 / 轨迹」两列，对话看不见）。
+     这里把面板收起、走廊清零，正文占满。 */
+  @media (max-width: 900px) {
+    html[data-embedded] .nv-panel { display: none !important; } /* 面板是 inline style display:flex，必须 !important 才按得住 */
+    html[data-embedded] .nv-main { padding: 0 10px; }
+    html[data-embedded] .nv-main-inner { max-width: 100%; }
+    html[data-embedded] .nv-bar { padding: 0 10px; }
+    html[data-embedded] .nv-bar .nv-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  }
 `;
 // 面板盒子：左右由位置定，宽由开合定。**整块**是一个 flex 纵向容器 ——
 // 展开时是 头 + 内容；收起时只有一条竖轨（整条可点）。
@@ -520,7 +530,7 @@ export function App() {
           <>
             <style>{EMBEDDED_CSS}</style>
             {/* 左：子代理 */}
-            <aside style={panelBox('left', leftOpen)}>
+            <aside className="nv-panel" style={panelBox('left', leftOpen)}>
               {leftOpen ? (
                 <>
                   <div style={PANEL.head}>
@@ -563,7 +573,7 @@ export function App() {
               )}
             </aside>
             {/* 右：轨迹 */}
-            <aside style={panelBox('right', rightOpen)}>
+            <aside className="nv-panel" style={panelBox('right', rightOpen)}>
               {rightOpen ? (
                 <>
                   <div style={PANEL.head}>

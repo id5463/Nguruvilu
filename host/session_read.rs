@@ -28,9 +28,6 @@ pub const DEFAULT_TAIL: usize = 40;
 /// 内联图片换成占位符后留下的标记。
 const OMITTED: &str = "data:;omitted";
 
-/// 没有 `.running` 标记的草稿超过这么久就当陈旧（进程被硬杀留下的）。
-const STALE_SECS: u64 = 600;
-
 /// What `/api/sessions/:id` answers with.
 pub struct SessionRead {
     pub id: String,
@@ -103,17 +100,15 @@ pub fn read(home: &str, id: &str, tail: Option<usize>) -> Option<SessionRead> {
                 .unwrap_or("")
                 .to_string();
             if !turn.is_empty() && !finished.contains(&turn) && !(said.is_empty() && thinking.is_empty()) {
-                // 没有 .running 标记又很旧的草稿是硬杀留下的：别让它永远挂在界面上。
+                // 只在"回合真的在跑"时才认这份草稿：.running 是 session.start 写的、
+                // session.end 才删；草稿也只在这个窗口里写。没有标记却有草稿 = 那一轮
+                // 是被硬杀/中断留下的残迹 —— 不认它。否则界面上会幽灵似的挂着一条
+                // streaming 消息（以前靠"10 分钟内还算"兜，那 10 分钟里看起来就是卡在流式）。
                 let running = Path::new(home)
                     .join("sessions")
                     .join(format!("{id}.running"))
                     .is_file();
-                let at = partial.get("at").and_then(|v| v.as_u64()).unwrap_or(0);
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                if running || now.saturating_sub(at) < STALE_SECS {
+                if running {
                     let mut message = serde_json::json!({
                         "role": "assistant",
                         "content": said,

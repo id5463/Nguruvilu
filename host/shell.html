@@ -50,9 +50,38 @@
            color: var(--dim); font-size: 13.5px; text-align: center; padding: 24px; }
   .blank.on { display: flex; }
   .blank.off { display: none; }
+  /* 手机：列表变成抽屉，对话满屏。桌面一切照旧（232 静态列 + iframe）。 */
+  #mobbar, #scrim { display: none; }
+  @media (max-width: 760px) {
+    body { flex-direction: column; }
+    #mobbar {
+      display: flex; align-items: center; gap: 8px; flex: none;
+      height: 42px; padding: 0 8px; background: var(--panel);
+      border-bottom: 1px solid var(--border);
+    }
+    #menu { font: inherit; padding: 5px 10px; border: 1px solid var(--border);
+            border-radius: 8px; background: var(--bg); color: var(--fg); cursor: pointer; }
+    #mobtitle { overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+                color: var(--dim); font-size: 12.5px; }
+    aside {
+      position: fixed; top: 0; bottom: 0; left: 0; width: 84%; max-width: 320px;
+      z-index: 30; transform: translateX(-105%); transition: transform .18s ease;
+      box-shadow: 0 0 24px rgba(0,0,0,.22);
+    }
+    /* 用 translateX(0) 而不是 none：实测 Chrome 里 %-translate → none 的 transition 会卡在起点（菜单一直打不开）。 */
+    body.menu aside { transform: translateX(0); }
+    #scrim { position: fixed; inset: 0; z-index: 25; background: rgba(0,0,0,.32); }
+    body.menu #scrim { display: block; }
+    main { flex: 1; min-height: 0; }
+  }
 </style>
 </head>
 <body>
+<header id="mobbar">
+  <button id="menu" aria-label="对话列表">☰ 对话</button>
+  <span id="mobtitle"></span>
+</header>
+<div id="scrim"></div>
 <aside>
   <div class="top">
     <div class="brand">Nguruvilu</div>
@@ -152,8 +181,15 @@ function show(id) {
   tell(frame, 'show');
   history.replaceState(null, '', '#s=' + id);
   for (const b of document.querySelectorAll('.item')) {
-    b.classList.toggle('on', b.dataset.id === id);
+    const on = b.dataset.id === id;
+    b.classList.toggle('on', on);
+    if (on) {
+      const mob = document.getElementById('mobtitle');
+      if (mob) mob.textContent = b.textContent || id;
+    }
   }
+  // 选完就收起抽屉（手机上点一条就该看到对话）。
+  document.body.classList.remove('menu');
 }
 
 function ago(ms) {
@@ -188,6 +224,10 @@ async function load() {
     /* 壳是哑的：读不到就空着，不重试、不记账 */
   }
 }
+
+// 手机上列表是抽屉：☰ 开关，点遮罩关。
+document.getElementById('menu').onclick = () => document.body.classList.toggle('menu');
+document.getElementById('scrim').onclick = () => document.body.classList.remove('menu');
 
 document.getElementById('new').onclick = async () => {
   try {
