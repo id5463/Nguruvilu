@@ -36,6 +36,7 @@ pub fn run(kernel_dir: &Path, home: &Path, args: &[String]) -> Result<()> {
         // Lua calling it gets "attempt to call a nil value" naming the field —
         // which is more useful than a stub that returns nil and pretends.
         crate::fs::install(&lua, &host)?;
+    crate::image::install(&lua, &host)?;
         crate::proc::install(&lua, &host)?;
         crate::net::install(&lua, &host)?;
         crate::sq::install(&lua, &host)?;

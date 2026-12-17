@@ -28,23 +28,6 @@ fn outcome<T>(result: Result<T>) -> mlua::Result<Outcome<T>> {
     Ok(result.map_err(message))
 }
 
-/// 标准 base64（带 = 填充）。手写而不是拉 crate：这个工程只有几个依赖，
-/// 而图片内联（data:  URLs）要它。
-fn base64_encode(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
-        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        if chunk.len() > 1 { out.push(TABLE[((n >> 6) & 63) as usize] as char); } else { out.push('='); }
-        if chunk.len() > 2 { out.push(TABLE[(n & 63) as usize] as char); } else { out.push('='); }
-    }
-    out
-}
 
 pub fn install(lua: &Lua, host: &Table) -> Result<()> {
     let table = lua.create_table()?;
@@ -80,7 +63,7 @@ pub fn install(lua: &Lua, host: &Table) -> Result<()> {
             if bytes.len() > 64 * 1024 * 1024 {
                 return Ok(Err(format!("{path} 太大（{} 字节）；读图上限 64 MiB", bytes.len())));
             }
-            Ok(Ok(base64_encode(&bytes)))
+            Ok(Ok(crate::base64::encode(&bytes)))
         })?,
     )?;
     table.set(

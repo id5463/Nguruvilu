@@ -1,12 +1,13 @@
 -- `read_image` 工具：把本机的图片读进对话给模型看。**默认开启**（在内置工具表里，不在包里）——
 -- 没有它，Agent 面对一张截图只能猜。
 --
--- # 自动压缩（默认开）
+-- # 自动压缩（默认开，两端同一套）
 --
 -- 原图直接内联代价大：请求体（DeepSeek 48 MiB 上限）与 token（一张图最多 1024 token）。
--- 所以超过阈值（默认 200 KB）先压一遍，压到长边 ≤ 1568、JPEG q80：
---   Windows   PowerShell + System.Drawing（系统自带）
---   Linux     python3 + Pillow（服务器上已装 10.2）
+-- 超过阈值（默认 200 KB）先压成 JPEG：长边 ≤ 1568、质量 80。
+--
+-- 压缩在 Rust 那边（`host.image.compress_base64`，见 host/image.rs）——**Windows
+-- 和 Linux 同一份代码**，不调 PowerShell 也不调 python3，二进制自带，哪端都不用装东西。
 -- 压不动或者压完没变小 → 原样发送，并把原因写在返回文字里（不假装压过）。
 --
 -- # 三种图片引用
@@ -29,7 +30,7 @@ local function setting(key, default)
   return default
 end
 
--- 从 base64 前缀认格式（不用解码）：PNG / JPEG / GIF / WebP。
+-- 从 base64 前缀认格式（不解码）：PNG / JPEG / GIF / WebP。
 local MIME = {
   { "iVBORw0KGgo", "image/png" },
   { "/9j/", "image/jpeg" },
@@ -41,56 +42,6 @@ local function mime_of(b64)
   for _, row in ipairs(MIME) do
     if b64:sub(1, #row[1]) == row[1] then return row[2] end
   end
-end
-
-local function ps_quote(text)
-  return "'" .. tostring(text):gsub("'", "''") .. "'"
-end
-
--- PowerShell + System.Drawing：载入 → 等比缩到长边 ≤ max_side → JPEG q=quality。
-local function shrink_windows(src, dst, max_side, quality)
-  local script = table.concat({
-    'Add-Type -AssemblyName System.Drawing;',
-    '$src = [System.Drawing.Image]::FromFile(' .. ps_quote(src) .. ');',
-    'try {',
-    '$w = $src.Width; $h = $src.Height;',
-    '$scale = [Math]::Min(1.0, ' .. tostring(max_side) .. ' / [Math]::Max($w, $h));',
-    '$nw = [int][Math]::Max(1, $w * $scale); $nh = [int][Math]::Max(1, $h * $scale);',
-    '$bmp = New-Object System.Drawing.Bitmap($nw, $nh);',
-    '$g = [System.Drawing.Graphics]::FromImage($bmp);',
-    '$g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic;',
-    '$g.DrawImage($src, 0, 0, $nw, $nh);',
-    '$codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq "image/jpeg" };',
-    '$params = New-Object System.Drawing.Imaging.EncoderParameters(1);',
-    '$params.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter([System.Drawing.Imaging.Encoder]::Quality, [long]' .. tostring(quality) .. ');',
-    '$bmp.Save(' .. ps_quote(dst) .. ', $codec, $params);',
-    '$g.Dispose(); $bmp.Dispose();',
-    '} finally { $src.Dispose() }',
-  }, ' ')
-  return host.proc.run {
-    exe = "powershell",
-    args = { "-NoProfile", "-NonInteractive", "-Command", script },
-    timeout = 60,
-  }
-end
-
--- Linux：python3 + Pillow。
-local function shrink_posix(src, dst, max_side, quality)
-  local code = table.concat({
-    "import sys",
-    "from PIL import Image",
-    "src, dst, side, q = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])",
-    "im = Image.open(src)",
-    "if im.mode not in ('RGB', 'L'):",
-    "    im = im.convert('RGB')",
-    "im.thumbnail((side, side), Image.LANCZOS)",
-    "im.save(dst, 'JPEG', quality=q, optimize=True)",
-  }, "\n")
-  return host.proc.run {
-    exe = "python3",
-    args = { "-c", code, src, dst, tostring(max_side), tostring(quality) },
-    timeout = 60,
-  }
 end
 
 --- 读一张图片，返回 { text, images = { { url = dataURL, detail? } } }。
@@ -118,47 +69,33 @@ function M.read_image(args)
   local mime = mime_of(b64) or "image/png"
   local note = ""
 
-  -- 自动压缩：超过阈值就压。设置在 settings.json 的 image_* 几个键里。
+  -- 自动压缩：超过阈值就压（host.image 是同一个二进制、同一份实现）。
   local auto = setting("image_auto_compress", true)
   local threshold = tonumber(setting("image_compress_over_kb", 200)) or 200
   local max_side = tonumber(setting("image_max_side", 1568)) or 1568
   local quality = tonumber(setting("image_jpeg_quality", 80)) or 80
 
   if auto ~= false and bytes > threshold * 1024 then
-    local home = host.home or "."
-    local tmpdir = home .. "/tmp"
-    if type(host.fs.mkdirp) == "function" then pcall(host.fs.mkdirp, tmpdir) end
-    local dst = ("%s/img-%d-%d.jpg"):format(tmpdir, os.time(), math.random(1000, 9999))
-    local result, run_err
-    if host.os == "windows" then
-      result, run_err = shrink_windows(path, dst, max_side, quality)
+    if type(host.image) ~= "table" or type(host.image.compress_base64) ~= "function" then
+      note = "这个二进制没有 host.image，原图发送"
     else
-      result, run_err = shrink_posix(path, dst, max_side, quality)
-    end
-    local code = type(result) == "table" and result.code or nil
-    local why = nil
-    if type(result) ~= "table" then
-      why = tostring(run_err)
-    elseif code ~= 0 then
-      local stderr = type(result.stderr) == "table" and table.concat(result.stderr, " ") or ""
-      why = ("退出码 %s：%s"):format(tostring(code), stderr)
-    end
-    if why == nil and host.fs.exists(dst) then
-      local g2, b64b = pcall(host.fs.read_base64, dst)
-      if g2 and type(b64b) == "string" and b64b ~= "" then
-        local shrunk = math.floor(#b64b * 3 / 4)
-        if shrunk < bytes then
-          b64, mime, bytes = b64b, "image/jpeg", shrunk
-          note = ("已自动压缩到长边 %d / JPEG q%d"):format(max_side, quality)
-        else
-          note = ("压了但没变小（%d B），用原图"):format(shrunk)
-        end
+      local kgood, done, why = pcall(host.image.compress_base64, {
+        path = path,
+        max_side = math.floor(max_side),
+        quality = math.floor(quality),
+      })
+      if not kgood then
+        note = ("自动压缩抛错（%s），用原图"):format(tostring(done):sub(1, 120))
+      elseif type(done) ~= "table" or type(done.data) ~= "string" then
+        note = ("自动压缩失败（%s），用原图"):format(tostring(why or "未知"))
+      elseif (done.bytes or 0) >= bytes then
+        note = ("压了但没变小（%d B），用原图"):format(done.bytes or 0)
       else
-        note = "压出来的文件读不到，用原图"
+        note = ("已自动压缩 %dx%d → %dx%d，%d B → %d B，JPEG q%d"):format(
+          done.from_w or 0, done.from_h or 0, done.to_w or 0, done.to_h or 0,
+          bytes, done.bytes, math.floor(quality))
+        b64, mime, bytes = done.data, "image/jpeg", done.bytes
       end
-      pcall(host.fs.remove, dst)
-    elseif why ~= nil then
-      note = ("自动压缩失败（%s），用原图"):format(why:sub(1, 160))
     end
   end
 
