@@ -186,6 +186,8 @@ export function App() {
   // 壳把隐藏的标签当作"离场"：它停 SSE（每个 iframe 一条长连接，HTTP/1.1 一个
   // 主机只有 6 条），切回来再连。见 host/shell.html 的 MAX_FRAMES / tell。
   const [linkOn, setLinkOn] = useState(true);
+  // 换一条 SSE 连接（发消息之后用：入口为这个对话起了工作进程，事件流要从它那里读）。
+  const [linkKey, setLinkKey] = useState(0);
   const hiddenRef = useRef(false);
   // SSE 回调读不到下一帧的 state，当前会话 id 必须同步可见
   const active = useRef('');
@@ -311,7 +313,7 @@ export function App() {
       });
       return () => { link_.current?.stop(); link_.current = null };
     },
-    [linkOn, refresh],
+    [linkOn, linkKey, refresh],
   );
 
   // 展开一个子代理时拉它的日志（子代理自己的对话就在里面）。
@@ -365,9 +367,12 @@ export function App() {
         if (!ack.session) return;
         active.current = ack.session;
         dispatch({ t: 'session', session: ack.session });
+        // 嵌在壳里：发消息才会起工作进程（打开页面不再起）。刚发出去的这条 SSE 若连的
+        // 是入口（没有进程时），拿不到这个对话的事件 —— 重连一次，连到它的进程上。
+        if (embedded) setLinkKey((n) => n + 1);
       })
       .catch(fail);
-  }, [fail]);
+  }, [fail, embedded]);
 
   const stop = useCallback(() => {
     if (active.current === '') return;

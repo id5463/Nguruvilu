@@ -64,11 +64,26 @@ fn save(home: &Path, map: &HashMap<String, u16>) {
     let _ = std::fs::write(book(home), serde_json::Value::Object(object).to_string());
 }
 
+/// 清掉登记簿里已经连不上的条目（工作进程空闲退出后会留下这种；以前只在"查某个
+/// 具体会话"时才顺带清一个，于是 workers.json 越积越长）。
+pub fn prune(home: &Path) {
+    let snapshot = load(home);
+    let dead: Vec<String> = snapshot
+        .iter()
+        .filter(|(_, port)| !alive_quick(**port))
+        .map(|(session, _)| session.clone())
+        .collect();
+    for session in dead {
+        forget(home, &session);
+    }
+}
+
 /// 起了一份工作进程：记下它在哪个端口。
 pub fn record(home: &Path, session: &str, port: u16) {
     if !safe(session) {
         return;
     }
+    prune(home);
     let mut map = load(home);
     map.insert(session.to_string(), port);
     save(home, &map);
@@ -88,6 +103,15 @@ pub fn forget(home: &Path, session: &str) {
     if let Some(current) = slot.as_mut() {
         current.remove(session);
     }
+}
+
+/// 快速探活（40 毫秒）：清死条目用，别把 dispatch 线程卡住。
+fn alive_quick(port: u16) -> bool {
+    TcpStream::connect_timeout(
+        &SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_millis(40),
+    )
+    .is_ok()
 }
 
 fn alive(port: u16) -> bool {

@@ -39,6 +39,26 @@ local function log_dir()
   return dir
 end
 
+-- 子代理日志是子进程 stdout/stderr 的重定向文件，没有任何东西替它截断：每派一次就
+-- 多一个（.log/.task/.json），跑久了 delegate/ 会一直涨。只留最近 120 个，起子代理
+-- 之前清一遍（次数少，代价小）。导出成 M.prune_logs 只为能单独验它。
+local LOG_KEEP = 120
+local function prune_logs(keep)
+  keep = tonumber(keep) or LOG_KEEP
+  local dir = log_dir()
+  local entries = host.fs.list(dir) or {}
+  if #entries <= keep then return 0 end
+  table.sort(entries, function(a, b) return (a.mtime or 0) > (b.mtime or 0) end)
+  local removed = 0
+  for index = keep + 1, #entries do
+    if not entries[index].is_dir then
+      if host.fs.remove(dir .. "/" .. entries[index].name) then removed = removed + 1 end
+    end
+  end
+  return removed
+end
+
+
 -- 命令行 → 一行 shell 命令。带空格的参数一律加引号：prompt 里几乎必然有空格。
 --
 -- Windows 走的是 `cmd /c`，它的引号规则**不是** POSIX：`\"` 在 cmd 里不是转义，
@@ -221,6 +241,9 @@ function M.delegate(args)
   end
   spec.args = kept
 
+  pcall(prune_logs)
+
+
   local stamp = tostring(os.time()) .. "-" .. tostring(math.random(1000, 9999))
   local log = log_dir() .. "/" .. (session ~= "" and session or "new") .. "-" .. stamp .. ".log"
 
@@ -318,4 +341,5 @@ function M.delegate_check(args)
   return table.concat(lines, "\n")
 end
 
+M.prune_logs = prune_logs
 return M

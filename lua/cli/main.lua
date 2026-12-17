@@ -1039,6 +1039,26 @@ function M.serve(flags)
   print(("服务在 http://127.0.0.1:%d/"):format(port))
   print("Ctrl+C 结束")
 
+  -- 工作进程空闲退出：入口（worker_mode=false）永远不退出。
+  -- 超时默认 900 秒；settings.json 的 worker_idle_secs 可改；测试时用
+  -- NGU_WORKER_IDLE_SECS 环境变量直接顶掉设置。
+  local worker_mode = type(host.env) == "function" and host.env("NGU_WORKER") == "1"
+  local idle_limit = 0
+  if worker_mode then
+    idle_limit = 900
+    local text = type(host.fs) == "table" and type(host.fs.read) == "function"
+      and host.fs.read(host.home .. "/settings.json") or nil
+    if type(text) == "string" then
+      local okd, doc = pcall(host.json_decode, text:gsub("^\239\187\191", ""))
+      if okd and type(doc) == "table" and tonumber(doc.worker_idle_secs) then
+        idle_limit = tonumber(doc.worker_idle_secs)
+      end
+    end
+    local from_env = tonumber(type(host.env) == "function" and host.env("NGU_WORKER_IDLE_SECS") or "")
+    if from_env and from_env >= 1 then idle_limit = from_env end
+    if idle_limit < 10 then idle_limit = 10 end
+  end
+
   -- 启动时先发一次：第一个打开页面的人不该看到空列表。
   M.publish()
   M.publish_packs()
@@ -1081,6 +1101,19 @@ function M.serve(flags)
     -- 一个包可以让别的对话当它的子代理，或者让自己成为别人的子代理。
     -- 把它放进核心循环，就把"平等实例"变成了"上下级" —— 那是错的位置。
     M.handle_prompt(flags, 500)
+
+    -- 工作进程空闲退出：能走到这一行说明没有回合在跑（handle_prompt 是阻塞的，
+    -- 回合跑在它里面）；SSE 客户端为 0（shell 隐藏/关掉 iframe 后会断开）且
+    -- idle_limit 秒内没有收到任何 HTTP 请求 → 自己退。下次点开/发消息入口会
+    -- 再起一份。入口进程（worker_mode=false）不受影响。
+    if worker_mode and idle_limit > 0 and type(host.idle_secs) == "function" then
+      local idle = tonumber(host.idle_secs()) or 0
+      local clients = type(host.sse_clients) == "function" and (tonumber(host.sse_clients()) or 0) or 0
+      if idle >= idle_limit and clients == 0 then
+        io.stderr:write(("工作进程空闲 %d 秒，退出。\n"):format(idle))
+        return 0
+      end
+    end
   end
 end
 

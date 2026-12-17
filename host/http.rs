@@ -26,6 +26,28 @@ use std::collections::VecDeque;
 /// 工作进程触发的"会话状态变了"脏位。HTTP 线程只置位；内核线程取走并清掉，
 /// 然后重推清单 + `host.emit(sessions.changed)` —— 壳靠那条事件取列表，不轮询。
 pub static SESSIONS_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 这个进程最后一次收到 HTTP 请求的时刻（Unix 秒）。工作进程拿它算"闲置多久"：
+/// 没有请求 + 没有 SSE 客户端挂着 + 不在跑回合 → 自己退出（main.lua M.serve）。
+pub static LAST_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 距最后一次请求过了多少秒（还没收到过请求时算 0 = 不催它退出）。
+pub fn idle_secs() -> u64 {
+    let last = LAST_REQUEST.load(std::sync::atomic::Ordering::Relaxed);
+    if last == 0 {
+        return 0;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    now.saturating_sub(last)
+}
+
+/// 这个进程当前挂着的 SSE 订阅数（iframe 被隐藏/关掉就掉下来）。
+pub fn sse_clients() -> usize {
+    SUBSCRIBERS.load(std::sync::atomic::Ordering::Relaxed)
+}
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -305,6 +327,15 @@ fn answer(
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("GET").to_string();
     let path = parts.next().unwrap_or("/").to_string();
+    let mut path = path;
+    // 记下"这个进程刚刚有请求"：空闲退出看的就是它（事件驱动，不是扫进程）。
+    LAST_REQUEST.store(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+        std::sync::atomic::Ordering::Relaxed,
+    );
 
     let mut length = 0usize;
     let mut forwarded_here = false;
@@ -393,6 +424,59 @@ fn answer(
             }
         }
         }
+    }
+
+    // ---- 壳：每个对话一个页面（/c/<会话>/…）----
+    //
+    // 壳里每个标签是一个 iframe，地址 /c/<会话>/ —— 它连的是那个对话自己的进程。
+    // 这里只做字节转发：不解析、不缓存、不判活、不记状态。路径去掉 /c/<id> 前缀
+    // 交给那个会话的本机回环端口（127.0.0.1，公网碰不到）。
+    //
+    // 事件流（SSE）也是这条：边收边写，不能攒整包 —— 攒了流式就废了。
+    if let Some(tail) = path.strip_prefix("/c/") {
+        // 只有**入口**（没被转发过来、也没被钉住的进程）才代理 /c/ 路径。
+        // 被钉住的进程自己听到 /c/ 时，查到的 loopback_port 就是它自己 ——
+        // 不挡的话又是一次"转发给自己"的无限递归（和刚修的 /api/cancel 同类）。
+        // 判断依据要看得住：`NGU_PINNED` 是**会被继承的环境变量**，
+        // 桌面窗口从任何带它的父进程启动就带着它 —— 于是窗口里"新建对话"被挡成 404
+        // （用户看到的"没办法新建对话"）。`NGU_WORKER=1` 由宿主在起工作进程时设，
+        // 只有 worker 有，不会漏出去。
+        let is_worker = std::env::var("NGU_WORKER").map(|v| !v.is_empty()).unwrap_or(false);
+        if forwarded_here || is_worker {
+            return write_response(stream, 404, "application/json; charset=utf-8",
+                b"{\"error\":\"/c/ proxy is entry-only\"}".to_vec());
+        }
+        let (raw_id, rest) = match tail.split_once('/') {
+            Some((id, rest)) => (id, rest),
+            None => (tail, ""),
+        };
+        let id = raw_id.to_string();
+        if !safe_segment(&id) {
+            return write_response(stream, 404, "application/json; charset=utf-8",
+                format!(r#"{{"error":"会话 id 不合法：{raw_id}"}}"#).into_bytes());
+        }
+        let home = crate::home_dir();
+        // 只有"发消息"才为这个对话起工作进程。打开页面、读会话、连事件流都不起 ——
+        // 以前任何 /c/<id>/... 请求都会 ensure，于是点开一个对话就多一个 ngu.exe。
+        let is_prompt = method == "POST" && (rest == "api/prompt" || rest.starts_with("api/prompt?"));
+        let mut port = crate::forward::loopback_port(&home, &id);
+        if port.is_none() && is_prompt {
+            port = crate::worker::ensure(&home, &id).ok();
+        }
+        if let Some(port) = port {
+            let target_path = format!("/{rest}");
+            let _ = crate::forward::forward(stream, &method, &target_path, &body, port);
+            return Ok(());
+        }
+        // 没有工作进程、而且不是发消息：把 /c/<id> 前缀摘掉，交给本进程自己的路由
+        // （读盘、/events 走本进程 bus、dist 静态文件、设置页…）。页面路径按 index.html
+        // 走静态文件 —— 不能落到 "/" 那个壳页分支，否则 iframe 里又套一层壳。
+        let stripped = rest.trim_start_matches('/');
+        path = if stripped.is_empty() || stripped == "index.html" {
+            "/index.html".to_string()
+        } else {
+            format!("/{stripped}")
+        };
     }
 
     // 长连接事件流。这是旧内核（`I:\nguruvilu\desktop\src\serve.rs` 的 `sse()`）
@@ -751,51 +835,6 @@ fn answer(
             "application/json; charset=utf-8",
             b"{\"ok\":true}".to_vec(),
         );
-    }
-
-    // ---- 壳：每个对话一个页面（/c/<会话>/…）----
-    //
-    // 壳里每个标签是一个 iframe，地址 /c/<会话>/ —— 它连的是那个对话自己的进程。
-    // 这里只做字节转发：不解析、不缓存、不判活、不记状态。路径去掉 /c/<id> 前缀
-    // 交给那个会话的本机回环端口（127.0.0.1，公网碰不到）。
-    //
-    // 事件流（SSE）也是这条：边收边写，不能攒整包 —— 攒了流式就废了。
-    if let Some(tail) = path.strip_prefix("/c/") {
-        // 只有**入口**（没被转发过来、也没被钉住的进程）才代理 /c/ 路径。
-        // 被钉住的进程自己听到 /c/ 时，查到的 loopback_port 就是它自己 ——
-        // 不挡的话又是一次"转发给自己"的无限递归（和刚修的 /api/cancel 同类）。
-        // 判断依据要看得住：`NGU_PINNED` 是**会被继承的环境变量**，
-        // 桌面窗口从任何带它的父进程启动就带着它 —— 于是窗口里"新建对话"被挡成 404
-        // （用户看到的"没办法新建对话"）。`NGU_WORKER=1` 由宿主在起工作进程时设，
-        // 只有 worker 有，不会漏出去。
-        let is_worker = std::env::var("NGU_WORKER").map(|v| !v.is_empty()).unwrap_or(false);
-        if forwarded_here || is_worker {
-            return write_response(stream, 404, "application/json; charset=utf-8",
-                b"{\"error\":\"/c/ proxy is entry-only\"}".to_vec());
-        }
-        let (raw_id, rest) = match tail.split_once('/') {
-            Some((id, rest)) => (id, rest),
-            None => (tail, ""),
-        };
-        let id = raw_id.to_string();
-        if !safe_segment(&id) {
-            return write_response(stream, 404, "application/json; charset=utf-8",
-                format!(r#"{{"error":"会话 id 不合法：{raw_id}"}}"#).into_bytes());
-        }
-        let home = crate::home_dir();
-        // 这个对话还没有自己的进程：给它起一份（打开标签就起，和"发消息才起"不同——
-        // 页面本身要从它的进程里拿）。
-        let port = match crate::forward::loopback_port(&home, &id) {
-            Some(port) => Some(port),
-            None => crate::worker::ensure(&home, &id).ok(),
-        };
-        let Some(port) = port else {
-            return write_response(stream, 503, "text/plain; charset=utf-8",
-                b"this conversation has no process".to_vec());
-        };
-        let target_path = format!("/{rest}");
-        let _ = crate::forward::forward(stream, &method, &target_path, &body, port);
-        return Ok(());
     }
 
     // 壳页面：只要"有哪些对话、显示哪一个"。它不知道对话内容。

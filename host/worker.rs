@@ -17,6 +17,11 @@
 
 use std::io::Write;
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::Mutex;
+
+/// 串行化 ensure：两个并发请求各自"看不到端口"就会起两份工作进程。
+/// 实测同一会话出现过两个 worker（pid 16032 / 16076），两份进程同时写一个 jsonl 会出事。
+static ENSURE_LOCK: Mutex<()> = Mutex::new(());
 
 /// 这个会话的工作进程端口；没有 `endpoint` 就是 None。
 pub fn port_of(home: &std::path::Path, session: &str) -> Option<u16> {
@@ -42,6 +47,8 @@ pub fn ensure(home: &std::path::Path, session: &str) -> Result<u16, String> {
     if session.is_empty() || session.contains('/') || session.contains('\\') || session.contains("..") {
         return Err("会话 id 不合法".to_string());
     }
+    // 拿锁之后再查一次端口：第二个调用者会等到第一份起好、直接拿到它的端口。
+    let _guard = ENSURE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(port) = port_of(home, session) {
         if can_connect(port) {
             return Ok(port);

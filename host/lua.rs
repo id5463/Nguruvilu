@@ -146,6 +146,16 @@ fn install_plain(lua: &Lua, host: &mlua::Table) -> anyhow::Result<()> {
         })?,
     )?;
 
+    // 工作进程空闲退出用：这个进程闲置了多少秒 / 还挂着几个 SSE 订阅。
+    host.set(
+        "idle_secs",
+        lua.create_function(|_, ()| Ok(crate::http::idle_secs()))?,
+    )?;
+    host.set(
+        "sse_clients",
+        lua.create_function(|_, ()| Ok(crate::http::sse_clients() as i64))?,
+    )?;
+
     host.set(
         "emit",
         lua.create_function(|_, line: String| {
