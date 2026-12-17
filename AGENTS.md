@@ -1,114 +1,67 @@
-# 怎么在这个仓库里干活
+# 开发约定
 
-> 这份文件写给每一个接手这个仓库的 agent（包括我自己，下一轮）。
-> 读完 `docs/契约.md` 再读这份。
+给接手这个仓库的人 / agent。**用户文档在 [README.md](README.md)**；这份只写改代码时必须守的规矩，
+以及那些重查很贵的坑（它们也写在相应源码的注释里，改之前先读）。
 
----
-
-## 一、这是什么
-
-`nguruvilu` 的重写。旧版在 `I:\nguruvilu`（Rust，49 文件 55,030 行 + desktop 11,114 行），
-新版在这里：**Rust 宿主约 2,000 行 + Lua 内核约 8,800 行**。
-
-**旧版绝对不动。** 它还在跑（`C:\Users\a\Desktop\ngu-desktop.exe`）。
-
-## 二、为什么重写
-
-旧版的核心问题是：**包想换内核的任何东西，都必须改内核源码重新编译。**
-
-实测的证据：
-
-| 包 | 它被迫怎么绕 |
-|---|---|
-| `mcp-proxy` | 252 行改别人的 `assembly.yaml`，自己实现备份/还原/幂等 |
-| `delegate` | 20 行猜 `ngu` 二进制在哪，猜错就启动 GUI 把父会话写脏 |
-| `ticket` | 3 处 `args.exe \|\| NGU_EXE \|\| 'ngu'` |
-
-根因：Lua 的模块就是一张表，`pack.install = my_install` 一行就替换。Rust 做不到——
-`crate::pack::install()` 是编译期地址。
-
-## 三、目录
+## 结构（当前）
 
 ```
-host/          Rust 宿主（5 文件，约 2,000 行）
-lua/           Lua 内核（18 模块，约 8,800 行）
-ui/            前端（还没开始）
-docs/          契约、任务书、交付报告
+host/            Rust 宿主：http / worker / registry / forward / session_read / image / lua / …
+lua/             Lua 5.5 内核：cli / agent / llm（四种协议）/ tools / session / settings / …
+ui/              React 界面（ui/dist 是构建产物，要进版本）
+packs/           包（server-ops 等）
+scripts/         server/（构建与部署脚本）· debug/（探针）· fixtures/（测试夹具）· desktop/
+install.ps1      桌面安装（不杀正在跑的进程）     package.ps1  打可搬目录
+build.rs         编译期把 lua/ 与 ui/dist/ 打进二进制
 ```
 
-## 四、硬规矩
+## 硬规矩
 
-1. **`func` 只读 `docs/契约.md`**。接口不在契约里的，先问主代理，别自己发明。
-2. **一个子代理只写一个文件**。入口 `lua/init.lua` 只有主代理能改。
-3. **不写全局变量**。Lua 5.5 对未声明全局报错，这是故意的。
-4. **不 `require` 兄弟模块**。需要的从参数拿，或从 `state` 取。
-5. **每个函数上面写为什么**，不是写做什么。
-6. **不留 TODO**。做不完就在交付报告里说清哪里没做。
-7. **不跑 `git commit`**。主代理统一提交。
+1. **服务器上不编译。** Linux 二进制只在本地 WSL 里编（`scripts/server/build-linux.sh`，离线、产物落 `tmp/ngu-linux`）；
+   服务器只收二进制 / `lua/` / `ui/dist`（上传后在 `/home/ubuntu/guruvilu2` 跑 `swap-binary.sh` / `deploy-kernel.sh` / `extract-ui.sh`）。
+2. **编译/部署不杀正在跑的进程。** 桌面安装用 `install.ps1` 的改名替换（正在跑的 exe 变成 `ngu.old.exe`，它继续跑）；
+   服务器 `swap-binary.sh` 只 `systemctl restart` 入口（工作进程是 setsid 起的），不要去 `pgrep kill` 它们。
+3. **部署脚本先解到临时目录、校验，再换真实目录。** 不能在"包缺失/损坏"时 `rm -rf` 掉 `lua/` 或 `ui/`（踩过：第二遍空跑把服务器内核清空过几分钟）。
+4. **target 放 SSD。** `CARGO_TARGET_DIR=C:\ngu-target`（用户环境变量已设）；别往 `I:`（那块是 HDD）写。
+5. **cargo build 用后台任务**（或给宽裕超时）。之前 600 秒超时把 cargo 杀了、孤儿子进程还在编，锁住 target 5 小时。
+6. **Lua 5.5**：全局变量必须显式 `local`（内核故意让你报错）；模块之间不许 `require` 兄弟模块（要的东西从参数 / state 拿）；
+   不引第三方 Lua 库——内核只依赖 `host.*`。
+7. **注释写"为什么"**，不写"做什么"。很多约束（事件驱动、连接预算、内嵌 vs 磁盘内核、`!important`、`translateX(0)` 之类）只在注释里，改之前先读。
+8. **会话真相永远是 `sessions/<id>.jsonl`（append-only）**；读的时候按体积取尾、合并正在流的草稿；SQLite 只做索引，不做真相。
+9. **模型名、协议不写死**：走 `settings.route` + `llm/providers.lua` + `llm/catalog.lua`（`/models` 清单按 base_url 缓存）。
+10. **key 只进 `credentials.json`**；界面/清单只回 `has_key`，永远不回真值；不要把 key 写进 settings.json 或日志。
+11. **改完要真跑一遍**（curl / 浏览器 / 脚本 / 后台任务出数），把数字贴出来；"应该好了"不算。
+12. **推送两个远端**：`origin`（nguruvilu-v2）和 `source`（Nguruvilu），main 一条线；直连被重置时走系统代理
+    `git -c http.proxy=http://127.0.0.1:7897 push origin HEAD:main`。
+13. **过程产物不进仓库**：给编码 agent 的任务提示词（task-*.md）、子代理交付记录（done-*.md）、内部任务书不进可见内容；
+    要留就留在仓库外的归档目录（本机 `I:\guruvilu-archive-*/`）。
 
-## 五、工具链
+## 构建 / 部署速查
 
-```sh
-# 编译（第一次要编 Lua 源码，约 45 秒）
-cd /i/nguruvilu-v2
-/i/cargo/bin/cargo.exe build
+```powershell
+# Windows（SSD）
+$env:CARGO_TARGET_DIR = 'C:\ngu-target'; cargo build --release --offline
+Copy-Item 'C:\ngu-target\release\ngu.exe' ngu.exe -Force; .\install.ps1
 
-# 验证 Lua 活着
-./target/debug/ngu.exe --version
-# -> ngu 0.1.0 / Lua 5.5 / windows-x86_64
+# Linux（WSL）
+wsl -d Ubuntu -- bash -lc "bash /mnt/i/guruvilu-v2/scripts/server/build-linux.sh"
+
+# 前端
+cd ui; npm run build      # → ui/dist（进版本；内嵌进二进制靠 build.rs）
+
+# 服务器（先上传三个包，再在 /home/ubuntu/guruvilu2 里跑）
+bash swap-binary.sh b2-bin-NN
+bash deploy-kernel.sh b2-lua-NN.tgz
+bash extract-ui.sh b2-ui-NN.tgz
 ```
 
-**Lua 5.5 已正式发布**（`lua.org` 上是 `lua-5.5.1.tar.gz`），`mlua 0.12.3` 支持 `lua55` 特性。
-用 `vendored` 特性把 Lua 源码编进二进制，所以不需要系统装 Lua。
-
-## 六、怎么派子代理
-
-```sh
-cat docs/task-<模块>.md | /i/nguruvilu/target/release/ngu.exe --json --new-session --bare --packs none
-```
-
-**必须用 `/i/nguruvilu/target/release/ngu.exe`，不是 `ngu-desktop.exe`。**
-桌面版不认 `--json`，会启动 GUI、接着父会话跑，把父对话写脏。这个坑已经踩过一次。
-
-`--bare --packs none` 让它不加载人格、注入、技能、84 个 MCP 工具。
-
-## 七、按什么顺序做
-
-见 `docs/契约.md` 第五节和 `重写开发文档.md` 的迁移顺序。简版：
-
-```
-第 0 层（主代理）：骨架 + 契约                 ✅ 已完成
-第 1 层（5 并行）：fs / proc / net / dispatch / message
-第 2 层（5 并行）：llm 的两种 api / session / settings / window
-第 3 层（5 并行）：tools / agent / compact / context / state
-第 4 层（5 并行）：mcp / plugin / assembly / loader / pack
-第 5 层：skills / cli / 兼容层
-第 6 层：前端
-```
-
-**每层做完必须 `cargo build` 通过 + `ngu --version` 能跑，才能进下一层。**
-
-## 八、已知的关键事实（重查很贵）
-
-| 事实 | 值 |
-|---|---|
-| Lua 最新 | 5.5.1，`mlua 0.12.3` 支持（`features = ["lua55"]`） |
-| 5.5 的好处 | 全局变量声明、for 变量只读、大数组省 60% 内存、增量 GC、外部字符串 |
-| 旧版跨模块函数调用 | 77 处 / 43 个唯一函数 |
-| 旧版死代码 | `AgentLoop` 130 行、`as_subtask` 80 行、`module_routes` 523 行、`dylib` 1,126 行 |
-| 旧版错位策略 | `max_steps` + `CONTINUATION_BATCHES`，实测上限 50×3=150 次请求 |
-| pi 的 provider | 50+ 家共 2,411 行，14 个 api 实现 11,843 行，一家新厂商约 20 行 |
-| pi 的循环 | `agent-loop.ts` 857 行 |
-| chat-demo 前端 | 14,977 行，`branches.ts` 117 行实现消息分支 |
-| dsh 前端 | 79 个 `ui-*` 包，`script-realm-iframe` 做面板隔离 |
-
-## 九、不许做的事
+## 不要做
 
 | 不做 | 理由 |
 |---|---|
-| 改 `I:\nguruvilu` | 那是生产版 |
-| 用 `ngu-desktop.exe` 派子代理 | 会启动 GUI 写脏父会话 |
-| 引入 CBOR | JSON 行是跨语言优势的根本 |
-| 把会话搬进 SQLite | 真相永远是 JSONL，SQLite 只做索引 |
-| 在内核里放 `max_steps` | 预算属于包 |
-| 引第三方 Lua 库 | 内核只依赖 `host.*` |
+| 改 `I:\nguruvilu`（旧的生产版） | 那是 v1，还在跑 |
+| 用桌面版 exe 派子代理 | 不认 `--json`，会开窗口写脏父会话；用 `ngu.exe --json --new-session -p -` |
+| 把界面/内核的请求改成"定时轮询" | 清单、running、流式都是事件触发；只有小兜底定时器 |
+| 打开对话页就起工作进程 | 只有发消息（`POST …/api/prompt`）才 `worker::ensure` |
+| 在内核里放 `max_steps` 之类策略 | 预算属于包/设置 |
+| 把会话搬进 SQLite | JSONL 是真相，索引可以重建 |

@@ -34,7 +34,7 @@ ngu.exe --script probe.lua               # 拿内核跑一个 Lua 探针（语�
 ### 服务器（Linux）
 
 ```bash
-ngu --serve 0.0.0.0:8088                 # systemd 里就是这一条（见 packs/server-ops 与 docs）
+ngu --serve 0.0.0.0:8088                 # systemd 里就是这一条（见 packs/server-ops）
 ```
 
 **硬规矩：服务器上不编译** —— 二进制只在本地 WSL 编，服务器只收二进制 / `lua/` / `ui/dist`（见下面「编译与部署」）。
@@ -63,9 +63,10 @@ ui/              React 界面源码 + 构建产物 dist/
   src/components/       Sidebar / ChatStream / Composer / Settings …
   dist/                 构建产物（**要进版本**：启动.cmd 依赖它）
 packs/           包（server-ops 等），带 assembly.yaml + ngu.index.json
-scripts/         scripts/server/*（部署/构建脚本）、fixtures、desktop
-docs/            说明：功能清单.md / 契约.md / 进度.md / 还没做完.md / ui-总则.md
-  worklog/       开发过程的 task-*.md 与 done-*.md（历史工作记录）
+scripts/         server/  build-linux.sh（本地 WSL 构建）、swap-binary.sh / deploy-kernel.sh /
+                          extract-ui.sh（服务器部署，带校验与防误删）
+                 debug/   probe-syntax.lua（74 个 lua 全 load 的语法探针）、cdp-mobile.js / cdp-shot.js
+                 fixtures/（包测试夹具）、desktop/
 host/shell.html  服务器壳页（对话列表 + iframe）—— 编进二进制
 install.ps1      桌面安装（不改名杀进程）
 package.ps1      打可搬目录（exe + lua + ui/dist → portable/）
@@ -128,14 +129,15 @@ wsl -d Ubuntu -- bash -lc "bash /mnt/i/guruvilu-v2/scripts/server/build-linux.sh
 python remote-put-resume.py tmp/ngu-linux     /home/ubuntu/guruvilu2/b2-bin-44
 python remote-put-resume.py tmp/lua-pack.tgz  /home/ubuntu/guruvilu2/b2-lua-45.tgz
 python remote-put-resume.py tmp/ui-dist.tgz   /home/ubuntu/guruvilu2/b2-ui-46.tgz
-# 2) 服务器上执行（脚本自己会 rm -f 包；先确认包在再跑，别空跑——扩包脚本是 rm -rf 再解包的）
+# 2) 服务器上执行（这三个脚本仓库里也有一份：scripts/server/）
 bash swap-binary.sh b2-bin-44        # 备份旧二进制、换新、systemctl restart 入口（工作进程不动）
-bash extract-ui.sh  b2-ui-46.tgz     # 换 ui/dist
-bash deploy-kernel.sh b2-lua-45.tgz  # 换 lua/ 并重启
+bash extract-ui.sh  b2-ui-46.tgz     # 换 ui/dist（先解到临时目录校验，再换）
+bash deploy-kernel.sh b2-lua-45.tgz  # 换 lua/（解够 50 个 lua 才动手）并重启
 ```
 
 - **不要在服务器上编译**；不要在服务器上 `pgrep kill` 工作进程（入口重启不影响它们）。
-- 服务器根盘只有 ~2GB 余量，旧 `ngu.prev-forward-*` 备份只留最新 3 个（`ls -t | tail -n +4 | xargs rm -f`）。
+- 三个脚本都先确认包在/解得出东西才 `rm -rf` 真实目录（以前空跑把 `lua/`、`ui/` 清空过）。
+- 服务器根盘只有 ~2GB 余量，旧的 `ngu.prev-*` 备份 `swap-binary.sh` 自动只留最新 3 个。
 
 ## 自检 / 调试套路（都是这项目里用过、有数的）
 
@@ -153,10 +155,10 @@ ngu --script scripts/debug/probe-syntax.lua
 
 ## 文档入口
 
-- `docs/契约.md` 内核/宿主/界面之间的接口约定
-- `docs/功能清单.md` 功能与验收清单
-- `docs/进度.md` `docs/还没做完.md` 历史进度与遗留（部分已过期，以代码注释与 `docs/worklog/` 为准）
-- `docs/ui-总则.md` 界面原则
-- `docs/worklog/` 每个模块的 `task-*.md`（要做什么）与 `done-*.md`（做完了什么）
-- `AGENTS.md` 给在这个仓库里干活的 agent 的约定
-- 源码里每个"为什么"都写在注释里（尤其 `host/*.rs`、`lua/cli/*.lua`、`ui/src/app/App.tsx`），改之前先读注释。
+- **本 README** —— 用法、目录、架构要点、状态文件、编译部署、自检
+- **`AGENTS.md`** —— 改代码时必须守的规矩（不杀进程、服务器不编译、Lua 5.5 约束、不要做的事）
+- **源码注释** —— 每个"为什么"都在注释里（尤其 `host/*.rs`、`lua/cli/*.lua`、`ui/src/app/App.tsx`），改之前先读
+
+开发过程留下的任务提示词（`task-*.md`）、子代理交付记录（`done-*.md`）与内部任务书**不在仓库里**
+（那是过程产物，曾混在 `docs/` 里；现在归档在仓库外，见下）。
+
