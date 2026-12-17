@@ -129,16 +129,85 @@ local function scan_root(root, out)
   end
 end
 
---- 默认根，按优先级排。
+--- 这一段对话看得见哪些技能目录（用户自己的 + 允许的包），按优先级排。
 ---
---- 提示词里的清单和 `read_skill` 必须看同一批根：两处各写一遍，"列出来的名字读不到
---- 正文"这种错就只能在用户那里发现。用户自己的技能排在包前面，同名时不被包顶掉。
-function M.roots()
+--- # 为什么不能永远返回 { home/skills, home/packs }
+---
+--- 提示词里的清单和 `read_skill` 都走这里。以前无条件给两个根，于是这三件事全漏了：
+---   · 停用的包（全局 .ngu-disabled / 停用名单 / 本会话标记）的技能照样进提示词 ——
+---     实测用户 home：22 个包目录里 14 个已停用，提示词仍列出 15 个技能（browser-use / mail / moodle / …）；
+---   · 某段对话用会话层 packs = ["…"] 只允许几个包，包技能却全在；
+---   · `--bare` / `--packs none` 的子代理本不该有包技能，照样看得见。
+--- 分层规则和"包装载"是同一套（`pack.scope` / `pack.ledger` / `settings.session_overlay`），
+--- 这里不另写一份判断，只调用它们。
+---
+--- opts = { session = <id>|nil, mode = "all"|"none"|<包名表>|nil, only = <包名表>|nil }
+function M.roots_for(opts)
+  opts = type(opts) == "table" and opts or {}
   local home = type(host.home) == "string" and slash(host.home):gsub("/+$", "") or ""
   if home == "" then
     return {}
   end
-  return { home .. "/skills", home .. "/packs" }
+  local roots = { home .. "/skills" }
+
+  local mode = opts.mode
+  if mode == "none" then return roots end        -- --bare / --packs none：不给包技能
+
+  local only = type(opts.only) == "table" and opts.only or (type(mode) == "table" and mode or nil)
+  local session = opts.session
+  local scope = package.loaded["pack.scope"]
+  if session == nil and type(scope) == "table" and type(scope.session) == "function" then
+    local ok, id = pcall(scope.session)
+    if ok and type(id) == "string" then session = id end
+  end
+
+  -- 会话点名（sessions/<id>/settings.json 的 packs 数组）= 只有点名的包可见（和 pack.load 同一条规则）。
+  if only == nil and type(session) == "string" and session ~= "" then
+    local store = package.loaded["settings"]
+    if type(store) == "table" and type(store.session_overlay) == "function" then
+      local ok, overlay = pcall(store.session_overlay, session)
+      if ok and type(overlay) == "table" and type(overlay.packs) == "table" then
+        only = overlay.packs
+      end
+    end
+  end
+
+  local ledger = package.loaded["pack.ledger"]
+  if type(ledger) ~= "table" or type(ledger.entries) ~= "function" then
+    -- 账本没加载（探针 / 脚本）：退回旧行为，别把技能全变没。
+    return { home .. "/skills", home .. "/packs" }
+  end
+
+  local allowed = nil
+  if type(only) == "table" then
+    allowed = {}
+    for _, name in ipairs(only) do allowed[tostring(name)] = true end
+  end
+  local ok_entries, entries = pcall(ledger.entries, { session = session })
+  if not ok_entries or type(entries) ~= "table" then
+    return { home .. "/skills", home .. "/packs" }
+  end
+  local names = {}
+  for name in pairs(entries) do names[#names + 1] = name end
+  table.sort(names)
+  for _, name in ipairs(names) do
+    if allowed == nil or allowed[name] then
+      local entry = entries[name]
+      local dir = type(entry) == "table" and entry.dir and slash(entry.dir):gsub("/+$", "") or ""
+      if dir ~= "" then
+        local called, off = pcall(ledger.disabled, name, { session = session })
+        if not (called and off) then
+          roots[#roots + 1] = dir
+        end
+      end
+    end
+  end
+  return roots
+end
+
+--- 默认根（按当前对话的全局层算）。保留旧签名：不传参数就按分层规则来。
+function M.roots()
+  return M.roots_for({})
 end
 
 function M.scan(roots)

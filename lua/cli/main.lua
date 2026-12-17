@@ -112,6 +112,11 @@ local function tools_for(flags, for_session)
   -- 装着的包把工具挂到同一张表上。接不上就说出来：装了包却看不到工具，是包装
   -- 系统里最贵的那种静默失败（实测过：26 个包目录躺着、模型一个包工具都没有）。
   local mode = packs_of(flags or {})
+  -- 这一轮"包技能"的范围：read_skill 只看 state（工具拿不到 flags），所以把 mode 也记在 state 里。
+  local state_mod = package.loaded["state"]
+  if type(state_mod) == "table" and type(state_mod.write) == "function" then
+    pcall(state_mod.write, "packs.mode", type(mode) == "table" and mode or tostring(mode))
+  end
   if mode ~= "none" and package.loaded["pack.load"] then
     local ok, report = pcall(package.loaded["pack.load"].load, {
       registry = registry,
@@ -150,7 +155,11 @@ local function system_for(get, flags)
   -- 只放 name + description：正文由模型用 `read_skill` 按需读（渐进披露第二级）。
   local scanned, scan = {}, need("skills.scan")
   if type(scan) == "table" and type(scan.scan) == "function" then
-    local ok, list = pcall(scan.scan, type(scan.roots) == "function" and scan.roots() or {})
+    -- 技能清单按**这一段对话**的包分层算（会话白名单 / 停用 / --packs none）：
+    -- 以前无条件扫 home/packs，停用包和别的会话的包技能全进提示词（实测 15 个）。
+    local ok, list = pcall(scan.scan, type(scan.roots_for) == "function"
+      and scan.roots_for({ session = session_id(), mode = packs_of(flags or {}) })
+      or (type(scan.roots) == "function" and scan.roots() or {}))
     if ok and type(list) == "table" then scanned = list end
   end
   local section = need("skills.prompt").render(scanned)

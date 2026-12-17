@@ -44,7 +44,22 @@ local function find(name)
   if not module then
     return nil, "read_skill: 内核里没有 skills.scan，读不到技能目录"
   end
-  local roots = type(module.roots) == "function" and module.roots() or {}
+  -- 和提示词里的清单同一批根：按这段对话的包分层算（roots_for），不是全局扫 home/packs。
+  -- `--bare` / `--packs none` 的 mode 由 cli.main 的 tools_for 写进 state（工具拿不到 flags）。
+  local roots = nil
+  if type(module.roots_for) == "function" then
+    local state = package.loaded["state"]
+    local mode = nil
+    if type(state) == "table" and type(state.read) == "function" then
+      local okm, got = pcall(state.read, "packs.mode")
+      if okm then mode = got end
+    end
+    local okr, list = pcall(module.roots_for, { mode = mode })
+    if okr and type(list) == "table" then roots = list end
+  end
+  if roots == nil then
+    roots = type(module.roots) == "function" and module.roots() or {}
+  end
   local found, err = module.scan(roots)
   if type(found) ~= "table" then
     return nil, ("read_skill: 扫描失败：%s"):format(tostring(err))

@@ -102,6 +102,7 @@ conversation-<id>.log    工作进程的 stdout/stderr（每次起进程覆盖�
 6. **连接预算**：HTTP/1.1 每主机 6 条连接；每个 iframe 一条 SSE。壳最多留 6 个 iframe，隐藏的停 SSE（`postMessage {ngu:'hide'|'show'}`），iframe 再显示时重读盘。
 7. **手机/窄屏**：壳 ≤760px 变「☰ 对话」抽屉 + 遮罩（aside 是 fixed 覆盖层，`translateX(0)` 而不是 `transform:none`——Chrome 里后者 transition 会卡住）；嵌入页 ≤900px 隐藏两块 fixed 面板（`display:none !important`，它们是 inline style）并把 `.nv-main` 的 380px 走廊清零。
 8. **日志**：`conversation-<id>.log` 每次起进程覆盖写；子代理日志是子进程输出重定向，`delegate.lua` 起子代理前 `prune_logs()` 只留最近 120 个文件。
+9. **包技能按对话隔离**：技能清单（系统提示词那一段 + `read_skill`）走 `skills.scan.roots_for({session, mode})`：根 = 用户自己的 `<home>/skills` + **这一段对话允许的包**（和包装载同一套规则：`pack.ledger` 账本 + `pack.scope` 全局/会话停用 + `sessions/<id>/settings.json` 的 `packs` 白名单 + `--packs none`/`--bare` 不给包技能）。实测会话 a 白名单 `["skill-a","demo-ui"]` 模型只看到 `alpha,own-skill`，会话 b 白名单 `["skill-b"]` 只看到 `beta,own-skill`；停用包的技能不再进任何提示词（本机真实 home：停用 14 个包，默认可见技能从 15 个降到 1 个）。
 
 ## 编译与部署
 
