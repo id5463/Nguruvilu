@@ -246,6 +246,14 @@ function M.window(flags)
   M.publish_settings()
   M.publish_installed()
 
+  -- 入口地址写进本进程环境：将来起的工作进程继承它，状态一变就 POST
+  -- /api/internal/changed（触发式），入口据此重推清单 + emit sessions.changed。
+  -- 已经有一个入口地址（继承了）就不覆盖：窗口进程可能是被别的入口拉起来的。
+  if type(host.setenv) == "function"
+    and (type(host.env) ~= "function" or (host.env("NGU_ENTRY_URL") or "") == "") then
+    pcall(host.setenv, "NGU_ENTRY_URL", ("http://127.0.0.1:%d"):format(port))
+  end
+
   -- 窗口在自己的线程里起，主线程立刻回来推对话循环。
   --
   -- 以前这里把整段循环交给窗口事件循环里的一个回调（tick），而那个回调实测从没被
@@ -269,6 +277,13 @@ function M.window(flags)
   while host.window_alive and host.window_alive() do
     M.drain_settings(0)
     M.drain_packs(0)
+    -- 事件触发：工作进程/自己那一轮 POST 来的脏位 → 重推清单 + emit 事件。
+    if type(host.sessions_dirty) == "function" and host.sessions_dirty() then
+      M.publish()
+      if type(host.emit) == "function" then
+        pcall(host.emit, host.json_encode({ ev = "sessions.changed" }))
+      end
+    end
     local ok, err = pcall(M.handle_prompt, flags, 500)
     if not ok then
       io.stderr:write("cli.main: 这一轮出错: " .. tostring(err) .. "\n")
@@ -989,6 +1004,17 @@ function M.serve(flags)
         if ok and type(value) == "string" and value ~= "" then model = value end
       end
       pcall(function() require("session.new").new({ id = pinned_session, model = model }) end)
+      -- 建好了就通知入口（它重推清单 + emit 事件）：壳不用等下一次轮询才看见新对话。
+      local entry = type(host.env) == "function" and host.env("NGU_ENTRY_URL") or nil
+      if type(entry) == "string" and entry ~= "" and type(host.net) == "table"
+        and type(host.net.request) == "function" then
+        pcall(host.net.request, {
+          url = entry .. "/api/internal/changed", method = "POST",
+          headers = { { "content-type", "application/json" } },
+          body = host.json_encode({ session = pinned_session, reason = "session.new" }),
+          timeout = 2,
+        })
+      end
     end
   end
   local addr = type(flags.serve) == "string" and flags.serve or "127.0.0.1:8765"
@@ -998,6 +1024,14 @@ function M.serve(flags)
     io.stderr:write("cli.main: 起不了 HTTP 服务 " .. addr)
     io.stderr:write("\n")
     return 1
+  end
+
+  -- 入口地址写进本进程环境：工作进程继承它，状态变了就 POST /api/internal/changed。
+  -- 只在**入口**写（pinned_session == nil）：工作进程自己也走 M.serve，如果无条件写，
+  -- 它会把继承来的入口地址覆盖成自己的端口（实测 base=http://127.0.0.1:63196），
+  -- 于是通知 POST 给了自己，壳永远收不到。
+  if pinned_session == nil and type(host.setenv) == "function" then
+    pcall(host.setenv, "NGU_ENTRY_URL", ("http://127.0.0.1:%d"):format(port))
   end
 
   -- 事件只进本进程的 bus；小前端（iframe）直连它的 /events。
@@ -1028,7 +1062,16 @@ function M.serve(flags)
     -- 把 running / 标题 / 次序更新给界面，20 圈（约 10 秒）太慢。
     -- 1 秒一次。缓存之后整份清单只要 3 毫秒（命中缓存时），这个频率很便宜 ——
     -- 而"回合跑在别的工作进程里"时，入口只能靠定时推送才知道它结束了。
-    if publish_tick % 2 == 0 then
+    -- 触发式重推：脏位来自工作进程（或自己那一轮）的 POST；置了才重推，
+    -- 并 emit 一条 sessions.changed → 壳的 EventSource 立刻去取列表。
+    if type(host.sessions_dirty) == "function" and host.sessions_dirty() then
+      M.publish()
+      if type(host.emit) == "function" then
+        pcall(host.emit, host.json_encode({ ev = "sessions.changed" }))
+      end
+    end
+    -- 兜底（外部 CLI 直接改盘、没人通知入口时）：每 20 圈（约 10 秒）重推一次。
+    if publish_tick % 20 == 0 then
       M.publish()
     end
 

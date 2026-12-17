@@ -273,6 +273,8 @@ export function App() {
       }
       link_.current = connect({
         onState: (state) => { if (!hiddenRef.current) setLink(state) },
+        // 重连成功补拉一次清单（断线期间漏掉的会话变化靠它补上）。
+        onOpen: () => { void refresh() },
         onEvent: (ev) => {
           if (active.current === '') {
             if (ev.ev !== 'session.start' || !waiting.current) return;
@@ -347,15 +349,8 @@ export function App() {
     return () => window.removeEventListener('message', onMessage);
   }, [embedded]);
 
-  // 清单每 2 秒拉一次（而不是只在事件时拉）。
-  //
-  // 为什么：`session.start` 是**工作进程**发的，而清单快照由**入口进程**每秒重推。
-  // 事件到达时立刻 refresh，拿到的往往还是上一秒的快照（running=false）——
-  // 于是"在跑的时候绿点不亮、结束了才亮"（用户报的正是这个）。定时拉一次就稳了。
-  useEffect(() => {
-    const timer = setInterval(() => { if (!hiddenRef.current) void refresh() }, 2000);
-    return () => clearInterval(timer);
-  }, [refresh]);
+  // 不再定时轮询清单：状态变化由事件推（session.start / turn.end / session.end…），
+  // SSE 回调收到就 refresh；重连成功（onOpen）与 resync 时也补一次 —— 那是兜底。
 
   const fail = useCallback((e: unknown) => {
     waiting.current = false;

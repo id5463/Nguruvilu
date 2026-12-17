@@ -137,6 +137,15 @@ fn install_plain(lua: &Lua, host: &mlua::Table) -> anyhow::Result<()> {
     // `host.emit` exists from the start, before any server binds. It drops its
     // argument while no server is running, so a kernel that emits during a CLI
     // run does not have to check.
+    // 取走并清掉"会话状态变了"的脏位（HTTP 线程的 /api/internal/changed 置的）。
+    // 内核在服务循环里看到 true 就重推清单并 emit 一条 sessions.changed。
+    host.set(
+        "sessions_dirty",
+        lua.create_function(|_, ()| {
+            Ok(crate::http::SESSIONS_DIRTY.swap(false, std::sync::atomic::Ordering::Relaxed))
+        })?,
+    )?;
+
     host.set(
         "emit",
         lua.create_function(|_, line: String| {

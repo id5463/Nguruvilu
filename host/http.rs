@@ -22,6 +22,10 @@
 //! loopback and serves one machine's browser.
 
 use std::collections::VecDeque;
+
+/// 工作进程触发的"会话状态变了"脏位。HTTP 线程只置位；内核线程取走并清掉，
+/// 然后重推清单 + `host.emit(sessions.changed)` —— 壳靠那条事件取列表，不轮询。
+pub static SESSIONS_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -464,6 +468,19 @@ fn answer(
             200,
             "application/json; charset=utf-8",
             format!("{{\"running\":{}}}", crate::registry::busy()).into_bytes(),
+        );
+    }
+
+    // 工作进程触发入口：这个对话的状态变了（session.start / session.end / 新会话）。
+    // 只置脏位；内核下一轮（≤0.5 秒）重推清单并 host.emit(sessions.changed)，壳收到
+    // 那条事件才去取 /api/sessions —— 不再 2 秒一次地"检测"。
+    if path.split('?').next() == Some("/api/internal/changed") && method == "POST" {
+        SESSIONS_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
+        return write_response(
+            stream,
+            200,
+            "application/json; charset=utf-8",
+            br#"{"ok":true,"dirty":true}"#.to_vec(),
         );
     }
 

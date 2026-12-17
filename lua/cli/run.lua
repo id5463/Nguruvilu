@@ -152,6 +152,21 @@ local function execute(opts)
   -- 看这个标记，不再去探测进程/问 /api/status。
   -- 流式正文的落盘走另一条：agent.loop 在 delta 上追加 partial 记录（见 loop.lua）。
   local marker_path = host.home .. "/sessions/" .. session.id .. ".running"
+  -- 状态变了才通知入口（触发式，不是轮询）：入口收到后重推会话清单并 emit
+  -- sessions.changed，壳的列表与绿点立刻更新。入口地址由 --serve/窗口启动时写进环境。
+  local function notify_entry(reason)
+    local base = type(host.env) == "function" and host.env("NGU_ENTRY_URL") or nil
+    if type(base) ~= "string" or base == "" then return end
+    if type(host.net) ~= "table" or type(host.net.request) ~= "function" then return end
+    pcall(host.net.request, {
+      url = base .. "/api/internal/changed",
+      method = "POST",
+      headers = { { "content-type", "application/json" } },
+      body = host.json_encode({ session = session.id, reason = reason }),
+      timeout = 2,
+    })
+  end
+
   local function mark_running(on)
     if on then
       local pid = type(host.proc) == "table" and type(host.proc.pid) == "function"
@@ -163,6 +178,7 @@ local function execute(opts)
       -- 收尾了：流式草稿也删掉（最终消息已经在 jsonl 里了）。
       pcall(host.fs.remove, host.home .. "/sessions/" .. session.id .. ".partial")
     end
+    notify_entry(on and "session.start" or "session.end")
   end
 
   local events = function(ev)

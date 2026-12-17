@@ -213,7 +213,25 @@ document.getElementById('new').onclick = async () => {
   }
 })();
 
-setInterval(load, 2000);
+// 触发式：订阅入口的 /events。内核在工作进程状态一变时 emit `sessions.changed`，
+// 这里收到才去 load()（重连 onopen 时也补一次）。不再 2 秒轮询 —— 那是"检测"。
+(function subscribe() {
+  if (typeof EventSource !== 'function') { setInterval(load, 30000); return; }
+  try {
+    const es = new EventSource('/events');
+    es.onopen = () => { void load(); };
+    es.onmessage = (event) => {
+      try {
+        const ev = JSON.parse(event.data);
+        if (ev && (ev.ev === 'sessions.changed' || ev.ev === 'session.start' || ev.ev === 'session.end')) void load();
+      } catch (e) { /* 解析不了的事件忽略 */ }
+    };
+  } catch (e) {
+    setInterval(load, 30000);
+  }
+})();
+// 兜底：外部 CLI 直接写盘（没人通知入口）时，最多 30 秒也能看到。
+setInterval(load, 30000);
 </script>
 </body>
 </html>
