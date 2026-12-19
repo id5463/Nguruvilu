@@ -78,6 +78,15 @@ local function request_step(opts, schemas, idle_override, effort_override)
   -- 这一轮有没有任何正文/思考/工具调用真的到了：请求重试只在"一个字都没收到"
   -- 时做，否则界面/历史会出现重复的流式正文。
   local got_frame = false
+  -- "没有进行"的判定：思考帧不是进展。只有 thinking 帧、超过 thinking_only_secs
+  -- 秒没有任何正文/工具调用 → 判为没有进行，主动中止这条流（on_event 返回 nil,"stop"
+  -- 会让宿主关 socket），再走"空正文"的降 effort 重试/报错路径。
+  local think_limit = tonumber(opts.get("thinking_only_secs")) or 0
+  local progress_at = now()
+  local function thinking_stalled()
+    if think_limit <= 0 then return false end
+    return now() - progress_at >= think_limit * 1000
+  end
   -- 流式正文也落盘：事件驱动，每攒够 ~400 字符写一条 partial 记录（同一 turn 的
   -- 最终 assistant 消息一到就作废）。这样切走再切回来/刷新能看见正在吐的那段。
   local partial_id = ("p%d-%d"):format(os.time(), math.random(100000, 999999))
@@ -91,6 +100,13 @@ local function request_step(opts, schemas, idle_override, effort_override)
     -- 先看停再看内容：按下停止之后到的那一帧不该再进历史。
     if stopping(opts) then return nil, "stop" end
     local kind = event.kind
+    if kind == "text" or kind == "tool_call" then
+      progress_at = now()
+    elseif kind == "thinking" and thinking_stalled() then
+      -- 一直想、一个字正文都没有：对 Agent 来说这一段就是没有进行。
+      turn.watchdog = true
+      return nil, "stop"
+    end
     if kind == "text" or kind == "thinking" or kind == "tool_call" then got_frame = true end
     if kind == "text" then
       turn.parts[#turn.parts + 1] = event.delta
@@ -304,9 +320,15 @@ local function step(opts, schemas)
       local next_effort = lower_effort(base_effort, attempt)
       effort_override = next_effort
       local wait_ms = 500 * attempt
-      emit(opts, { ev = "llm.retry", attempt = attempt,
-        reason = ("只输出思考、没有正文（stop=%s，思考 %d 字符）"):format(
-          tostring(turn.stop or "?"), #tostring(turn.thinking or "")),
+      local why
+      if turn.watchdog then
+        why = ("只输出思考、没有正文（思考超过 %s 秒没有任何进展，判为没有进行）")
+          :format(tostring(tonumber(opts.get("thinking_only_secs")) or 0))
+      else
+        why = ("只输出思考、没有正文（stop=%s，思考 %d 字符）")
+          :format(tostring(turn.stop or "?"), #tostring(turn.thinking or ""))
+      end
+      emit(opts, { ev = "llm.retry", attempt = attempt, reason = why,
         wait_ms = wait_ms, effort = next_effort or tostring(base_effort or "（默认）") })
       if type(host.sleep) == "function" then host.sleep(wait_ms) end
     end
@@ -317,9 +339,11 @@ local function step(opts, schemas)
     return false, stop
   end
   if not stop and #turn.calls == 0 and (turn.text == nil or turn.text:match("^%s*$") ~= nil) then
-    error(("agent.run: 第 %d 步模型只输出了思考、没有正文（stop=%s，思考 %d 字符）。"
-      .. "把 max_output_tokens 调大（openai-completions 现在会把它发给网关），或把 reasoning_effort 调低再试"):format(
-      opts.outcome.steps + 1, tostring(turn.stop or "?"), #tostring(turn.thinking or "")), 0)
+    local how = turn.watchdog and ("思考超过 %s 秒没有任何进展"):format(tostring(tonumber(opts.get("thinking_only_secs")) or 0))
+      or ("stop=%s，思考 %d 字符"):format(tostring(turn.stop or "?"), #tostring(turn.thinking or ""))
+    error(("agent.run: 第 %d 步模型只输出了思考、没有正文（%s）。"
+      .. "把 reasoning_effort 调低、把 thinking_only_secs / max_output_tokens 调整后再试"):format(
+      opts.outcome.steps + 1, how), 0)
   end
 
   local outcome, message = opts.outcome, opts.message
