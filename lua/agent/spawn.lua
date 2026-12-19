@@ -134,6 +134,19 @@ function M.spawn(opts)
       error("agent.spawn: model 要么不给（跟全局设置一样），要么给一个名字", 2)
     end
   end
+  if opts.provider ~= nil and (type(opts.provider) ~= "string" or opts.provider == "") then
+    error("agent.spawn: provider 要么不给（跟当前路由一样），要么给一个名字", 2)
+  end
+  -- 深度上限（settings.subagent_max_depth）：NGU_DEPTH 是父链深度，再派就是 +1。
+  local depth = tonumber(getenv("NGU_DEPTH") or "") or 0
+  local store = package.loaded["settings"]
+  if type(store) == "table" and type(store.read) == "function" then
+    local okd, limit = pcall(store.read, "subagent_max_depth")
+    local cap = okd and tonumber(limit) or nil
+    if cap and cap > 0 and depth >= cap then
+      error(("agent.spawn: 子代理深度上限 %d（当前深度 %d），不再往下派"):format(cap, depth), 2)
+    end
+  end
   if type(opts.prompt) ~= "string" or opts.prompt == "" then
     error("agent.spawn: 需要 prompt（它就是这个 agent 的全部任务）", 2)
   end
@@ -162,6 +175,11 @@ function M.spawn(opts)
   if type(opts.model) == "string" and opts.model ~= "" then
     args[#args + 1] = "--model"
     args[#args + 1] = opts.model
+  end
+  -- 换供应商：`--provider <id>` 以前在 args.lua 里解析了但 settings_for 没读，现在接线了。
+  if type(opts.provider) == "string" and opts.provider ~= "" then
+    args[#args + 1] = "--provider"
+    args[#args + 1] = opts.provider
   end
   args[#args + 1] = "-p"
   args[#args + 1] = opts.prompt

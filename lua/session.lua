@@ -120,8 +120,8 @@ function M.load(id)
       note(dropped, number, "不是 JSON 对象")
     elseif record.type == "header" then
       header = header or record
-    elseif record.type == "compaction" then
-      -- 压缩记录不是历史，但加载时要按它折叠。收着，读完一起按文件顺序重放。
+    elseif record.type == "compaction" or record.type == "prune" then
+      -- 压缩/剪枝记录不是历史，但加载时要按它们折叠。收着，读完一起按文件顺序重放。
       records[#records + 1] = record
     elseif NOT_HISTORY[record.type] then
       -- 证据行跳过，不计数：它们本来就不在历史里。
@@ -192,6 +192,30 @@ function M.append_compaction(id, entry)
   if type(existing) ~= "string" then existing = "" end
   local wrote, write_err = host.fs.write(path, existing .. body .. "\n")
   if not wrote then return nil, ("压缩记录写不进去：%s"):format(tostring(write_err)) end
+  return true
+end
+
+--- 往会话文件追加一条剪枝记录。
+---
+--- append-only：原始消息一条不删，记录只是告诉加载器"这几条 tool 回显被剪过"；
+--- 加载时按锚折叠成剪后的视图，于是重载/新进程不再重剪（否则每次启动又从头剪一遍）。
+function M.append_prune(id, entry)
+  local path = path_of(id, "session.append_prune")
+  if type(entry) ~= "table" then return nil, "剪枝记录必须是表" end
+  entry.type = "prune"
+
+  local body, encode_err = host.json_encode(entry)
+  if not body then return nil, ("剪枝记录编码失败：%s"):format(tostring(encode_err)) end
+
+  if type(host.fs.append) == "function" then
+    local wrote, append_err = host.fs.append(path, body .. "\n")
+    if not wrote then return nil, ("剪枝记录写不进去：%s"):format(tostring(append_err)) end
+    return true
+  end
+  local existing = host.fs.read(path)
+  if type(existing) ~= "string" then existing = "" end
+  local wrote, write_err = host.fs.write(path, existing .. body .. "\n")
+  if not wrote then return nil, ("剪枝记录写不进去：%s"):format(tostring(write_err)) end
   return true
 end
 

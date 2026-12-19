@@ -70,6 +70,10 @@ local DEFAULTS = {
   download_timeout_secs = 600,
   pack_copy_timeout_secs = 120,
   max_steps = 50,
+  -- 子代理上限：深度（NGU_DEPTH 不超）、整轮最长秒数（NGU_SUBAGENT=1 时才计时）。
+  -- 注意：内核契约没有 max_steps 停循环（预算属于包），所以这里没有步数上限。
+  subagent_max_depth = 3,
+  subagent_wall_secs = 900,
   tool_timeout_secs = 120,
   -- 流多久没数据算断线。旧默认 45 秒把所有"读完了没人告诉调用方"
   -- 的路径都变成了一次 45 秒的干等：两秒的答案要 47 秒。
@@ -117,6 +121,9 @@ local home
 local file = {}
 local from_packs = {}
 local from_args = {}
+-- 命令行（本进程）这一层：cli.main 的 settings_for 在每次启动回合前叠上来。
+-- 不进 merge：它只影响 route()（provider/model/base_url/api_key），不落盘、不碰其它键。
+local run_overrides = {}
 
 -- 合并结果缓存。`read` 在每一步请求里都会被调到，每次重算全表纯属浪费；三个
 -- 层只在 load / write 时变，所以失效点也只有这两处。
@@ -312,6 +319,16 @@ function M.session_overlay(session)
   return decoded
 end
 
+--- 命令行层覆盖（本进程级，只读 route 用）。传 {} 清空。
+---
+--- 优先级：命令行（这里） > 会话覆盖 > 全局 route > providers[provider] > 遗留平铺。
+--- `--provider` / `--model` / `--base-url` / `--api-key` 就是靠这一层压过设置文件的；
+--- 以前 --provider 只被解析、没人读，--model 还会被 route.model 盖掉。
+function M.run_overrides(tbl)
+  run_overrides = type(tbl) == "table" and tbl or {}
+  return M.route(nil)
+end
+
 --- 这一轮到底用哪个 provider / 模型 / 地址 / 密钥。
 ---
 --- # 优先级（从高到低）——这里只写一份，别处不许再抄
@@ -342,7 +359,8 @@ function M.route(session)
     or (type(merged.route) == "table" and merged.route)
     or {}
 
-  local provider_name = type(route.provider) == "string" and route.provider or ""
+  local provider_name = (type(run_overrides.provider) == "string" and run_overrides.provider ~= "" and run_overrides.provider)
+    or (type(route.provider) == "string" and route.provider or "")
   local providers = type(merged.providers) == "table" and merged.providers or {}
   local provider = provider_name ~= "" and type(providers[provider_name]) == "table"
     and providers[provider_name] or nil
@@ -359,14 +377,16 @@ function M.route(session)
     end
   end
 
-  -- 模型：会话 > 全局 route > 遗留平铺键 > session 里记的
-  local model = (type(from_session.model) == "string" and from_session.model ~= "" and from_session.model)
+  -- 模型：命令行 > 会话 > 全局 route > 遗留平铺键
+  local model = (type(run_overrides.model) == "string" and run_overrides.model ~= "" and run_overrides.model)
+    or (type(from_session.model) == "string" and from_session.model ~= "" and from_session.model)
     or (type(route.model) == "string" and route.model ~= "" and route.model)
     or (type(merged.model) == "string" and merged.model ~= "" and merged.model)
     or nil
 
-  -- 地址：提供方声明 > 内置厂商声明 > 会话/全局的 base_url
-  local base_url = (provider and type(provider.base_url) == "string" and provider.base_url ~= "" and provider.base_url)
+  -- 地址：命令行 > 提供方声明 > 内置厂商声明 > 会话/全局的 base_url
+  local base_url = (type(run_overrides.base_url) == "string" and run_overrides.base_url ~= "" and run_overrides.base_url)
+    or (provider and type(provider.base_url) == "string" and provider.base_url ~= "" and provider.base_url)
     or (declaration and type(declaration.base_url) == "string" and declaration.base_url ~= "" and declaration.base_url)
     or (type(from_session.base_url) == "string" and from_session.base_url ~= "" and from_session.base_url)
     or (type(merged.base_url) == "string" and merged.base_url ~= "" and merged.base_url)
@@ -378,7 +398,9 @@ function M.route(session)
   local key_from = nil
   -- 选了某家之后，平铺的 api_key 不再顶替：那把 key 只认 legacy 网关，拿去打官方是 401。
   local legacy = provider_name == "" or provider_name == "legacy"
-  if provider_name ~= "" and type(creds[provider_name]) == "string" and creds[provider_name] ~= "" then
+  if type(run_overrides.api_key) == "string" and run_overrides.api_key ~= "" then
+    key, key_from = run_overrides.api_key, "cli"
+  elseif provider_name ~= "" and type(creds[provider_name]) == "string" and creds[provider_name] ~= "" then
     key, key_from = creds[provider_name], "credentials:" .. provider_name
   elseif legacy and type(merged.api_key) == "string" and merged.api_key ~= "" then
     key, key_from = merged.api_key, "settings"
@@ -399,8 +421,9 @@ function M.route(session)
     if type(from_env) == "string" and from_env ~= "" then key, key_from = from_env, "env" end
   end
 
-  -- 协议：会话覆盖 > 全局 route > provider 声明 > 按模型名猜 > 默认 openai-completions。
-  local api = (type(from_session.api) == "string" and from_session.api ~= "" and from_session.api)
+  -- 协议：命令行 > 会话覆盖 > 全局 route > provider 声明 > 按模型名猜 > 默认 openai-completions。
+  local api = (type(run_overrides.api) == "string" and run_overrides.api ~= "" and run_overrides.api)
+    or (type(from_session.api) == "string" and from_session.api ~= "" and from_session.api)
     or (type(route.api) == "string" and route.api ~= "" and route.api)
     or (type(merged.api) == "string" and merged.api ~= "" and merged.api)
     or (provider and type(provider.api) == "string" and provider.api ~= "" and provider.api)

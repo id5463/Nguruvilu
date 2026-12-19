@@ -75,11 +75,18 @@ end
 --- 这个模型的上下文窗口（prompt + 输出）。
 ---
 --- 永远返回一个数：调用方是压缩判定，一问一答的路上不该出现"查不到"。
+--- 第二个返回值是"这个数是谁说的"：reported（provider 实测）/ table（手抄模型表）/
+--- assumed（未知模型按 fallback_context_window 假设）。注意：settings.context_window
+--- 才是压缩判定里最高的优先级；这里只是没写设置时的兜底。
 function M.of(model)
   local id = type(model) == "string" and trim(model:lower()) or ""
   local assumed = tonumber(setting("fallback_context_window", ASSUMED)) or ASSUMED
-  if id == "" then return assumed end
-  return reported[id] or from_table(id) or assumed
+  if id == "" then return assumed, "assumed" end
+  local got = reported[id]
+  if got then return got, "reported" end
+  got = from_table(id)
+  if got then return got, "table" end
+  return assumed, "assumed"
 end
 
 --- 记住 provider 实测出来的窗口。

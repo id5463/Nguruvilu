@@ -124,33 +124,95 @@ function M.all()
     })
   if pack then out[#out + 1] = pack end
 
-  -- 派子任务：算好命令、起进程、立刻返回，用日志收结果。
+  -- 派子任务：落到后台 job 上（delegate_models 看供应商/模型，delegate_list 看历史）。
   local delegate = from("delegate", "delegate",
-    "把一个能独立说清的任务派给一个干净的子进程，立刻返回。它看不到这段对话，任务必须自带全部背景（路径、期望结果）。用 delegate_check 读进度。",
+    "把一件能独立说清的任务派给一个干净的子代理（后台 job 上跑，立刻返回；子进程是完整 agent，有自己的会话/工具/回合）。它看不到这段对话，任务必须自带全部背景。完成会自动回传；看进度用 delegate_check，清单用 delegate_list，供应商/模型用 delegate_models。",
     {
       type = "object",
       properties = {
         task = { type = "string", description = "完整任务，自成一体" },
         cwd = { type = "string", description = "它在哪里跑" },
-        packs = { type = "string", description = "它看得见哪些包：none / all / 逗号分隔（默认 none）" },
-        model = { type = "string", description = "这个子代理用哪个模型（不给就跟全局设置一样；不会动 settings.json）" },
-        session = { type = "string", description = "续在已有会话上" },
+        packs = { type = "string", description = "它看得见哪些包：none / all / 逗号分隔（默认 all，跟父对话启用的一样）" },
+        provider = { type = "string", description = "供应商 id（先 delegate_models 看；不给跟当前路由）" },
+        model = { type = "string", description = "这个子代理用哪个模型（不给跟全局设置一样；不会动 settings.json）" },
+        name = { type = "string", description = "给子代理起名，同时当会话 id（1~24 字、无空格/斜杠；不给就用默认短号 1,2,3…）" },
+        session = { type = "string", description = "续传/再对话：子代理的会话 id（短号或名字）" },
+        job = { type = "string", description = "同上，用 job 号续到同一个子代理" },
       },
       required = { "task" },
     })
   if delegate then out[#out + 1] = delegate end
 
   local check = from("delegate", "delegate_check",
-    "读一个子任务的进度：是否结束、调了几次工具、它最后说了什么。",
+    "读一个子代理的进度：是否结束、退出码、调了几次工具、它最后说了什么。参数 job / session / name / id / log 任意一个能定位就行。",
     {
       type = "object",
       properties = {
-        log = { type = "string", description = "delegate 返回的日志路径" },
-        session = { type = "string", description = "或者给会话 id（会找对应日志）" },
+        job = { type = "string", description = "delegate 返回的 job 号，如 job-7" },
+        session = { type = "string", description = "子代理的会话 id（短号/名字）" },
+        name = { type = "string", description = "子代理的名字" },
+        id = { type = "string", description = "会话 id 或名字（同 session/name）" },
+        log = { type = "string", description = "或者直接给日志路径" },
         tail = { type = "integer", description = "只显示末尾多少字，默认 1200" },
       },
     })
   if check then out[#out + 1] = check end
+
+  local list = from("delegate", "delegate_list",
+    "看这个对话派过多少个子代理、分别是什么、还在跑还是结束（退出码）。",
+    {
+      type = "object",
+      properties = {
+        all = { type = "boolean", description = "列全部（默认只看当前对话派的）" },
+      },
+    })
+  if list then out[#out + 1] = list end
+
+  local dmodels = from("models", "delegate_models",
+    "看 delegate 能用哪些供应商（base_url/api/模型 + key 有/无/来源，不显示 key 值）。派跨供应商子代理前先调它。",
+    { type = "object", properties = {} })
+  if dmodels then out[#out + 1] = dmodels end
+
+  -- 后台作业（delegate 也跑在它上面）；模型可以直接 job_start 一条长命令，notify=1 完会自动回传。
+  local job_start = from("job_tools", "job_start",
+    "起一个后台作业（一条命令），立刻返回 job 号。notify=true 时跑完自动回传（下一轮收到【后台作业完成】）。用 job_output 读输出，job_list 看清单，job_kill 停。",
+    {
+      type = "object",
+      properties = {
+        command = { type = "string", description = "要跑的命令行（POSIX 壳：Git Bash / sh）" },
+        cwd = { type = "string", description = "工作目录" },
+        notify = { type = "boolean", description = "true=结算后自动回传并唤醒本对话" },
+      },
+      required = { "command" },
+    })
+  if job_start then out[#out + 1] = job_start end
+
+  local job_list = from("job_tools", "job_list",
+    "列出后台作业（job 号、是否在跑/退出码、是否 notify、命令）。",
+    { type = "object", properties = {} })
+  if job_list then out[#out + 1] = job_list end
+
+  local job_output = from("job_tools", "job_output",
+    "读一个后台作业的输出（可等待）：wait_ms 给了就最多等这么久再读；tail 是最后多少行。",
+    {
+      type = "object",
+      properties = {
+        id = { type = "string", description = "job 号，如 job-3" },
+        wait_ms = { type = "integer", description = "最多等多少毫秒（默认 0=不等）" },
+        tail = { type = "integer", description = "最后多少行，默认 60" },
+      },
+      required = { "id" },
+    })
+  if job_output then out[#out + 1] = job_output end
+
+  local job_kill = from("job_tools", "job_kill",
+    "停掉一个后台作业（按 pid 整棵进程树杀）。",
+    {
+      type = "object",
+      properties = { id = { type = "string", description = "job 号" } },
+      required = { "id" },
+    })
+  if job_kill then out[#out + 1] = job_kill end
 
   -- 读图：把本机图片读进对话给模型看（默认开；大图自动压）。
   local read_image = from("image", "read_image",

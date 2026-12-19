@@ -360,4 +360,6 @@ function M.summary(opts)
   return running, { chunks = #groups, replayed = #replay_of }
 end
 
+M.facts_of = facts_of
+
 return M

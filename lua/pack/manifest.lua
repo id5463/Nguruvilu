@@ -17,7 +17,12 @@ local M = {}
 local NAMES = { "ngu.index.json", "ds.index.json", "dsh.index.json" }
 
 -- 包携带的内容文件字段，顺序即它们被报告的顺序。
-local CONTENT = { "soul", "models", "context", "mcp", "look", "injections", "search" }
+--
+-- 和 `pack.content` 的 SECTIONS 一一对应：这里列出来的每一项都有一个读取方。
+-- 以前这里多一个 "search"（v1 的 search.json 残留：那年代包声明搜索插件、内核有
+-- `search_web` 工具；v2 重建时那套没搬过来，字段却留下来变成"能写、会被读进清单表、
+-- 没有任何人用"的死字段）。已删掉 —— 搜索能力要由包自己的插件/工具实现。
+local CONTENT = { "soul", "models", "context", "mcp", "look", "injections" }
 
 local FORMAT_VERSION = 1
 local DEFAULT_VERSION = "0.0.0"

@@ -173,11 +173,63 @@ local function locate(history, record)
   return nil, "它替换的最后一条消息已经不在文件里了"
 end
 
+--- 造一条剪枝记录：每条被剪消息的锚、原长、剪后 content（仅仅记录，原消息仍在文件里）。
+--- 重放时按锚定位：位置/内容被改过就对不上 → 跳过，历史保留原样（绝不按位置硬改）。
+function M.prune_entry(items, opts)
+  if type(items) ~= "table" or #items == 0 then return nil, "没有可记录的剪枝" end
+  opts = type(opts) == "table" and opts or {}
+  return {
+    type = "prune",
+    items = items,
+    tokens_before = opts.tokens_before,
+    tokens_after = opts.tokens_after,
+    at = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+  }
+end
+
+-- 剪枝记录重放：按锚把 tool 消息正文换回剪后的 content，并打 pruned 标记。
+-- 对不上的条目跳过（历史保留原样），一条都对不上就整条记录不生效。
+local function fold_prune(history, record)
+  local items = type(record.items) == "table" and record.items or {}
+  if #items == 0 then return history, "记录里没有剪枝条目" end
+  local by_anchor = {}
+  for index, msg in ipairs(history) do
+    local anchor = M.anchor(msg)
+    if anchor then by_anchor[anchor] = index end
+  end
+  local replace = {}
+  for _, item in ipairs(items) do
+    local index = type(item) == "table" and type(item.anchor) == "string" and by_anchor[item.anchor] or nil
+    local msg = index and history[index] or nil
+    if type(msg) == "table" and type(msg.content) == "string" and type(item.content) == "string"
+      and #msg.content == (tonumber(item.from) or #msg.content) then
+      replace[index] = item
+    end
+  end
+  if next(replace) == nil then return history, "剪枝条目一条都没对上" end
+  local out = {}
+  for index, msg in ipairs(history) do
+    local item = replace[index]
+    if item then
+      local copy = {}
+      for key, value in pairs(msg) do copy[key] = value end
+      copy.content = item.content
+      copy.pruned = true
+      copy.pruned_from = tonumber(item.from) or #msg.content
+      out[#out + 1] = copy
+    else
+      out[#out + 1] = msg
+    end
+  end
+  return out, nil
+end
+
 --- 把一条记录折叠到历史上。返回新的历史 + 漂移原因（对不上时历史原样返回）。
 function M.fold(history, record)
   if type(history) ~= "table" or type(record) ~= "table" then
     return history, "参数不对"
   end
+  if record.type == "prune" then return fold_prune(history, record) end
   local replaced = tonumber(record.replaced) or 0
   if replaced < 1 then return history, "记录说它替换了 0 条消息" end
   if type(record.summary) ~= "string" or record.summary:match("^%s*$") then
@@ -215,8 +267,8 @@ function M.replay(history, records)
   for index, record in ipairs(type(records) == "table" and records or {}) do
     local folded, why = M.fold(history, record)
     if why then
-      drift[#drift + 1] = ("第 %d 条压缩记录没对上：%s（历史原样保留，一条没删）")
-        :format(index, why)
+      local label = record.type == "prune" and "剪枝记录" or "压缩记录"
+      drift[#drift + 1] = ("第 %d 条%s没对上：%s（历史原样保留，一条没删）"):format(index, label, why)
     else
       history = folded
     end

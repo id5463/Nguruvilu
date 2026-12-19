@@ -76,6 +76,8 @@ local ORDER = {
   "pack.load",
   "skills.scan",
   "skills.prompt",
+  -- 读 ~/.claude 的 skills/commands/agents（Claude 兼容层）。
+  "compat.claude",
   "cli.args",
   "cli.render",
   "cli.doctor",

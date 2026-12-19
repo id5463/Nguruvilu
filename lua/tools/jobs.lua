@@ -2,6 +2,14 @@
 --
 -- 退出码不靠宿主：spawn 拿到 pid 就返回、不留子进程句柄，进程没了再 wait 只会报
 -- "open pid: error 87"。所以由包在外面的壳把 $? 写进 <id>.exit。
+--
+-- # 元数据（<id>.meta，NUL 分隔的 6 段，老文件只有前 3 段也认）
+--   command, cwd, pid, notify("1"/"0"), session(owner), started_at
+--
+-- notify=1 且结算（.exit 落盘）的作业由内核自动回传：
+--   · 回合内：agent.loop 在模型收尾前调 M.consume({session=…}) → 追加合成用户消息继续下一步
+--   · 回合外：cli.main 的 serve 循环调 M.take({}) → POST /api/prompt 唤醒对应会话新一轮
+-- 消费即 ack（写 <id>.notified），不会回传两次。
 
 local M = {}
 
@@ -32,7 +40,7 @@ local function shell()
   if host.os ~= "windows" then
     return "sh"
   end
-  for _, path in ipairs { "C:/Program Files/Git/bin/bash.exe", "C:/Program Files/Git/usr/bin/bash.exe" } do
+  for _, path in ipairs { "C:/Program Files/Git/bin/bash.exe", "C:/Program Files/Git/usr/bin/bash.exe", "C:/Program Files/Git/usr/bin/sh.exe" } do
     if host.fs.exists(path) then return path end
   end
   error("jobs: 找不到 Git Bash，设 NGU_SHELL 指向一个 POSIX 壳", 3)
@@ -62,11 +70,22 @@ local function read_meta(id)
   for part in (text .. "\0"):gmatch("([^%z]*)%z") do
     field[#field + 1] = part
   end
-  return { id = id, command = field[1], cwd = field[2], pid = tonumber(field[3]) }
+  local started = tonumber(field[6]) or 0
+  if field[6] == nil then started = 0 end
+  return {
+    id = id,
+    command = field[1] or "",
+    cwd = field[2] or "",
+    pid = tonumber(field[3]),
+    notify = field[4] == "1",
+    session = field[5] or "",
+    started_at = started,
+  }
 end
 
 -- 退出码落盘了就一定跑完了；没落盘才去问进程。
 local function exit_code(id)
+  if type(id) ~= "string" or id == "" or id:find("[/\\]") then return nil end
   return tonumber((host.fs.read(path_of(id, "exit")) or ""):match("%-?%d+"))
 end
 
@@ -79,6 +98,7 @@ function M.start(opts)
     error("jobs.start: 需要 command（要跑的那条命令行）", 2)
   end
   if cwd ~= nil and (type(cwd) ~= "string" or cwd == "") then error("jobs.start: cwd 要么不给，要么是非空字符串", 2) end
+  if opts.env ~= nil and type(opts.env) ~= "table" then error("jobs.start: env 要么不给，要么是 {key,value} 的列表", 2) end
 
   local exe = shell()
   local made, mkdir_err = host.fs.mkdirp(jobs_dir())
@@ -95,6 +115,7 @@ function M.start(opts)
   local spawned, spawn_err = host.proc.spawn {
     exe = exe, cwd = cwd,
     args = { "-c", RUNNER, exe, script, path_of(id, "log"), path_of(id, "exit") },
+    env = opts.env,
   }
   -- 契约说回 { pid }，宿主现在直接回数字。
   local pid = type(spawned) == "table" and spawned.pid or spawned
@@ -102,13 +123,26 @@ function M.start(opts)
     host.fs.remove(script)
     return nil, ("jobs.start: %s 起不来：%s"):format(exe, tostring(spawn_err))
   end
-  local kept, meta_err = host.fs.write(path_of(id, "meta"), table.concat({ command, cwd or "", tostring(pid) }, "\0"))
+  local me = { command, cwd or "", tostring(pid), opts.notify == true and "1" or "0",
+    type(opts.session) == "string" and opts.session or "", tostring(os.time()) }
+  local kept, meta_err = host.fs.write(path_of(id, "meta"), table.concat(me, "\0"))
   if not kept then
     host.proc.kill(pid, true)
     host.fs.remove(script)
     return nil, ("jobs.start: 写不了登记文件：%s"):format(tostring(meta_err))
   end
   return { id = id }
+end
+
+--- 一个作业的登记信息（没有就是 nil）。
+function M.meta_of(id)
+  local ok, meta = pcall(read_meta, id)
+  return ok and meta or nil
+end
+
+--- 一个作业的退出码（还没结算就是 nil）。
+function M.exit_of(id)
+  return exit_code(id)
 end
 
 function M.list()
@@ -130,6 +164,8 @@ function M.list()
         command = meta.command,
         running = code == nil and type(meta.pid) == "number" and host.proc.alive(meta.pid),
         exit = code,
+        notify = meta.notify,
+        session = meta.session,
       }
     end
   end
@@ -174,6 +210,78 @@ function M.kill(id)
     return nil, ("jobs.kill: 停不掉 pid %s：%s"):format(tostring(meta.pid), kill_err)
   end
   return true
+end
+
+--- 等一个作业结算，最多 wait_ms 毫秒。返回退出码；超时返回 nil。
+function M.wait(id, wait_ms)
+  local budget = tonumber(wait_ms) or 0
+  local clock = function() return host.now and host.now() or os.time() * 1000 end
+  local deadline = clock() + budget
+  while true do
+    local code = exit_code(id)
+    if code ~= nil then return code end
+    if clock() >= deadline then return nil end
+    if type(host.sleep) == "function" then host.sleep(50) else break end
+  end
+end
+
+--- 已结算、notify=1、还没回传过的作业（按 id 顺序）。opts.session 给了就只挑 owner 是它的。
+function M.pending(opts)
+  opts = type(opts) == "table" and opts or {}
+  local out = {}
+  for _, entry in ipairs(host.fs.list(jobs_dir()) or {}) do
+    local id = not entry.is_dir and entry.name:match("^(job%-%d+)%.meta$")
+    if id then
+      local meta = read_meta(id)
+      if meta and meta.notify and exit_code(id) ~= nil and not host.fs.exists(path_of(id, "notified")) then
+        if opts.session == nil or opts.session == "" or meta.session == opts.session then
+          out[#out + 1] = {
+            id = id, exit = exit_code(id), command = meta.command,
+            session = meta.session, log = path_of(id, "log"),
+          }
+        end
+      end
+    end
+  end
+  table.sort(out, function(a, b) return ordinal(a.id) < ordinal(b.id) end)
+  return out
+end
+
+--- 把已结算的 notify 作业按 owner 会话分组打包，并 ack（写 .notified）。
+--- 返回 { { session = "<owner 或 ''>", text = "【后台作业完成】…" }, … }。
+function M.take(opts)
+  opts = type(opts) == "table" and opts or {}
+  local groups, order = {}, {}
+  for _, job in ipairs(M.pending(opts)) do
+    local key = opts.session ~= nil and opts.session or (job.session or "")
+    local g = groups[key]
+    if not g then g = { ids = {}, lines = {} }; groups[key] = g; order[#order + 1] = key end
+    local body = ""
+    local okb, out = pcall(M.output, job.id, 40)
+    if okb and type(out) == "table" then body = tostring(out.text or "") end
+    if #body > 1200 then body = "…" .. body:sub(-1200) end
+    g.ids[#g.ids + 1] = job.id
+    g.lines[#g.lines + 1] = ("[后台作业 %s 完成，退出码 %s] %s"):format(job.id, tostring(job.exit), tostring(job.command or ""))
+    if body ~= "" then g.lines[#g.lines + 1] = "输出（末尾）：\n" .. body end
+  end
+  local wakes = {}
+  for _, key in ipairs(order) do
+    local g = groups[key]
+    for _, id in ipairs(g.ids) do
+      pcall(host.fs.write, path_of(id, "notified"), tostring(os.time()))
+    end
+    wakes[#wakes + 1] = { session = key, text = table.concat(g.lines, "\n") }
+  end
+  return wakes
+end
+
+--- take 的字符串版：给 agent.loop 用（追加合成用户消息）。没有就是 nil。
+function M.consume(opts)
+  local wakes = M.take(opts)
+  local texts = {}
+  for _, one in ipairs(wakes) do texts[#texts + 1] = one.text end
+  if #texts == 0 then return nil end
+  return table.concat(texts, "\n\n")
 end
 
 return M

@@ -120,7 +120,18 @@ local function attach_plugin(registry, protocol, id)
         -- 插件工具的名字就是它自己声明的名字（MCP 那边才加 mcp__ 前缀）：
         -- 插件作者写 fake_hello，模型看到的就该是 fake_hello。
         owner = "plugin:" .. tostring(id),
-        handler = function(args) return protocol.call(id, name, args) end,
+        -- 插件工具可能跑很久（浏览器等待、深搜、起子代理）。settings 里一直有
+        -- `plugin_timeout_secs`（默认 600），但以前没人把它传给 protocol.call —— 于是
+        -- 落到默认 5 秒：5 秒一到就报"没有回答"，而插件其实还在干活。
+        handler = function(args)
+          local store = package.loaded["settings"]
+          local timeout = nil
+          if type(store) == "table" and type(store.read) == "function" then
+            local ok, value = pcall(store.read, "plugin_timeout_secs")
+            if ok then timeout = tonumber(value) end
+          end
+          return protocol.call(id, name, args, timeout)
+        end,
       })
       count = count + 1
     end

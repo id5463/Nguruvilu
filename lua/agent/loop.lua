@@ -123,7 +123,10 @@ local function request_step(opts, schemas)
   local request = {
     model = opts.model or (route.model ~= "" and route.model) or get("model") or opts.session.model,
     messages = opts.session.messages, system = opts.system_text, tools = schemas,
-    base_url = route.base_url or get("base_url"), key = route.key or get("api_key"),
+    base_url = route.base_url or (((route.provider == "legacy" or route.provider == "") and get("base_url")) or nil),
+    -- 选了某家 provider 之后不能拿 legacy 的平铺 api_key 顶替（那是另一家网关的 key，打过去是 401）：
+    -- 只有没选 provider（legacy）时才回退到 settings.api_key。
+    key = route.key or (((route.provider == "legacy" or route.provider == "") and get("api_key")) or nil),
     -- 这一轮走哪种协议（llm.stream 按 api_name 选 llm.api/*）：
     -- 以前没传，于是全都落回默认的 openai-completions —— Anthropic / Responses / Gemini 白写。
     api_name = route.api,
@@ -362,21 +365,99 @@ end
 local function window_of(opts)
   local get = opts.get
   local configured = tonumber(get("context_window"))
-  -- 用户明确写的那一个说了算。他换过模型、或者知道某个网关卖的是 1M，
-  -- 而 `window` 那张表是照厂商文档手抄的保守估计 —— 拿它去压小用户写下的
-  -- 数字，等于把"这个模型到底多大"这个问题从用户手里抢走。
-  -- 表只在用户没写时才当兜底。返回第二个值是"这个数是谁说的"，进事件里。
+  -- 用户明确写的那一个说了算（他知道自己的网关卖多大；手抄模型表是保守估计，
+  -- 拿它去压小用户写下的数字等于把"这个模型到底多大"从用户手里抢走）。
+  -- 上一版先信模型表、把 settings 压成"只能往小改"——结果所有已知模型都被
+  -- 按手抄表缩了水（claude 200k、deepseek/gpt/qwen…128k），用户写 1M 也被盖掉。
+  -- 这里恢复成：settings.context_window > 0 就用它；没有才回退模型表。
   if configured and configured > 0 then return configured, "设置" end
-  local known = package.loaded["window"]
-  if type(known) == "table" and type(known.of) == "function" then
-    local guess = known.of(opts.model or get("model"))
-    if type(guess) == "number" and guess > 0 then return guess, "模型表" end
+  local table_mod = package.loaded["window"]
+  if type(table_mod) == "table" and type(table_mod.of) == "function" then
+    local guess, from = table_mod.of(opts.model or get("model"))
+    if type(guess) == "number" and guess > 0 then
+      return guess, (from == "reported" and "实测" or "模型表")
+    end
   end
   return nil, nil
 end
 
--- 该压就压。压不成功也不报错：一次摘要失败不该让整回合停下来，历史原样就是
--- 最好的退路。但得 emit 一声，否则「为什么没压」事后没人查得出来。
+-- 发请求前的硬保证（L3b/L4）：摘要失败或压完仍装不下时，确定性截断最早的消息 ——
+-- 不叫模型，丢最早的非保护消息直到 estimate.total(kept) <= usable，用一段占位摘要替它们。
+-- 保住：第一条（任务原话）、msg.pin==true 的、最后 keep_recent 条。
+-- 返回 kept, { dropped, tokens_after, window, window_from }；连一条都丢不得时返回 nil。
+local function fit_messages(opts, messages, estimate, usable, window, window_from, reason, facts)
+  local n = #messages
+  if n == 0 then return nil, { dropped = 0, tokens_after = 0 } end
+  local message = opts.message
+  if type(message) ~= "table" or type(message.user) ~= "function" then
+    return nil, { dropped = 0, tokens_after = estimate.total(messages) }
+  end
+  local keep_recent = 8
+  local protected = { [1] = true, [n] = true }
+  for index = n, math.max(1, n - keep_recent + 1), -1 do protected[index] = true end
+  for index, msg in ipairs(messages) do
+    if type(msg) == "table" and msg.pin == true then protected[index] = true end
+  end
+  local text = "〔窗口超限：摘要失败（" .. tostring(reason or "?") .. "），最早的若干条消息已自动省略，只保留任务原话与最近的消息。"
+  if type(facts) == "string" and facts ~= "" then text = text .. "\n" .. facts end
+  text = text .. "\n关键细节需要的话请重新查看/复述，或者重跑能安全重跑的命令。〕"
+  local placeholder = message.user(text)
+  local function build(keep)
+    local kept, dropped = {}, 0
+    kept[1] = placeholder
+    for index = 1, n do
+      if keep[index] then kept[#kept + 1] = messages[index] else dropped = dropped + 1 end
+    end
+    return kept, dropped
+  end
+  local keep = {}
+  for index = 1, n do keep[index] = true end
+  local kept, dropped = build(keep)
+
+  -- 第一轮：只丢非保护段
+  local guard = n
+  while estimate.total(kept) > usable and guard > 0 do
+    local victim = nil
+    for index = 1, n do
+      if keep[index] and not protected[index] then victim = index; break end
+    end
+    if not victim then break end
+    keep[victim] = false
+    guard = guard - 1
+    kept, dropped = build(keep)
+  end
+
+  -- 第二轮（应急）：连保护段都装不下 → 只留占位 + 任务原话 + 最后一条
+  if estimate.total(kept) > usable then
+    protected = { [1] = true, [n] = true }
+    guard = n
+    while estimate.total(kept) > usable and guard > 0 do
+      local victim = nil
+      for index = 2, n - 1 do
+        if keep[index] then victim = index; break end
+      end
+      if not victim then break end
+      keep[victim] = false
+      guard = guard - 1
+      kept, dropped = build(keep)
+    end
+  end
+
+  local after = estimate.total(kept)
+  if after > usable then return nil, { dropped = dropped, tokens_after = after } end
+  opts.session.messages = kept
+  opts.ctx.session.messages = kept
+  measured[opts.session.id] = nil
+  return kept, { dropped = dropped, tokens_after = after, window = window, window_from = window_from }
+end
+
+-- 该压就压（阶梯；触发点是 tokens >= line = usable × compact_percent）：
+--   L0 没到线什么都不做（以前 share >= 35% 就开始剪 tool 回显，工具一多天天被剪）
+--   L1 剪枝        到线先剪 tool 回显（保最近 keep_recent 条、保 spill 指针），不叫模型
+--   L2 摘要        剪完仍到线 → 八段交接单；分块预算按窗口算（<= window*0.4），不超窗
+--   L3 摘要失败    超窗类原因 → 素材再压一档重试一次；仍失败 → fit_messages 确定性兜底；
+--                  同一回合在同一量级失败过就不再每步重试（避免疯狂摘要调用）
+--   L4 发请求前    仍装不下窗口 → fit_messages 硬截断，保证不发必爆的请求
 local function compact_if_needed(opts)
   local strategy = opts.compact
   if type(strategy) ~= "table" or type(strategy.run) ~= "function" then return false end
@@ -390,6 +471,12 @@ local function compact_if_needed(opts)
   local get = opts.get
   local window, window_from = window_of(opts)
   if not window then return false end
+
+  local state = opts.compact_state
+  if type(state) ~= "table" then
+    state = {}
+    opts.compact_state = state
+  end
 
   -- token 数：真实值和估算取大的那个。
   --
@@ -411,20 +498,54 @@ local function compact_if_needed(opts)
 
   local percent = tonumber(get("compact_percent")) or 75
   local line = usable * math.min(percent, 95) / 100
-  local share = tokens / usable
 
-  -- 梯子第一层：压力不大就什么都不做。旧版与 DSH 都是 35% 以下不动 ——
-  -- 窗口还有地方的时候，让模型真的看到那 200 KB 的构建输出是有价值的。
-  if share < 0.35 then return false end
+  if tokens < line then return false end
 
-  -- 梯子第二层：先剪枝。便宜、可逆、不叫模型；剪完重测，够用就不摘要。
+  -- 失败记忆：同一回合里同一量级失败过就不再重试摘要（不然每一步都烧一次模型调用）；
+  -- 但发请求前的硬保证（L4）还是要做。
+  if type(state.fail_tokens) == "number"
+    and tokens <= state.fail_tokens + math.max(4096, math.floor(line * 0.05)) then
+    if tokens > usable then
+      local fitted, info = fit_messages(opts, messages, estimate, usable, window, window_from, state.fail_reason or "摘要失败", nil)
+      if fitted then
+        emit(opts, { ev = "compact.dropped", dropped = info.dropped, tokens_before = tokens, tokens_after = info.tokens_after })
+      end
+    end
+    return false
+  end
+
+  -- L1 剪枝：到线就先剪（tool 回显 → 头/尾 + 指针；保最近 keep_recent 条与 spill 标记）
   local prune = package.loaded["compact.prune"]
-  if share < percent / 100 and type(prune) == "table" and type(prune.prune) == "function" then
+  if type(prune) == "table" and type(prune.prune) == "function" then
     local output = package.loaded["settings"] and get("tool_output") or nil
     local head = tonumber(type(output) == "table" and output.head_chars) or 4000
     local tail = tonumber(type(output) == "table" and output.tail_chars) or 1000
-    local pruned, report = prune.prune(messages, { head_chars = head, tail_chars = tail })
+    local keep_recent = tonumber(type(output) == "table" and output.keep_recent) or 8
+    local pruned, report = prune.prune(messages, { head_chars = head, tail_chars = tail, keep_recent = keep_recent })
     if type(report) == "table" and (report.pruned or 0) > 0 then
+      -- 剪枝也落盘（append-only 记录 + 加载时按锚折叠）：原始消息一条不删，
+      -- 但重载/新进程看到的视图就是剪后的 —— 不再每次从头重剪一遍。
+      local recorder = package.loaded["compact.record"]
+      local session_mod = package.loaded["session"]
+      if type(recorder) == "table" and type(recorder.prune_entry) == "function"
+        and type(session_mod) == "table" and type(session_mod.append_prune) == "function" then
+        local items = {}
+        for index = 1, #messages do
+          local before, after = messages[index], pruned[index]
+          if type(before) == "table" and type(after) == "table" and after.pruned == true and after ~= before then
+            items[#items + 1] = { anchor = recorder.anchor(before), ["from"] = #tostring(before.content), content = after.content }
+          end
+        end
+        if #items > 0 then
+          local entry = recorder.prune_entry(items, {
+            tokens_before = estimate.total(messages), tokens_after = estimate.total(pruned),
+          })
+          if entry then
+            local wrote, write_err = session_mod.append_prune(opts.session.id, entry)
+            if not wrote then emit(opts, { ev = "prune.record_failed", reason = tostring(write_err) }) end
+          end
+        end
+      end
       opts.session.messages = pruned
       opts.ctx.session.messages = pruned
       messages = pruned
@@ -432,12 +553,17 @@ local function compact_if_needed(opts)
       tokens = estimate.total(pruned)
       emit(opts, { ev = "prune", pruned = report.pruned, saved_chars = report.saved,
         tokens = tokens, window = usable })
-      if tokens < line then return false end
     end
   end
-
-  -- 梯子第三层：摘要压缩。
   if tokens < line then return false end
+
+  -- L2 摘要：分块预算按窗口算（<= window*0.4），每条消息的重放长度按预算换算 ——
+  -- 以前 chunk_tokens 固定 30000：小窗口模型（fallback 32k）光摘要请求就可能超窗。
+  local chunk_tokens = tonumber(get("compact_chunk_tokens")) or 30000
+  local cap = math.floor(window * 0.4)
+  if cap > 0 and chunk_tokens > cap then chunk_tokens = cap end
+  if chunk_tokens < 800 then chunk_tokens = 800 end
+  local function chars_for(budget) return math.max(800, math.min(4000, math.floor((budget - 600) * 2))) end
 
   -- 旧摘要 → 增量更新（在旧交接单上补）；没有就新建。这是避免"摘要套摘要"的关键。
   local apply = package.loaded["compact.apply"]
@@ -449,44 +575,73 @@ local function compact_if_needed(opts)
     if found then previous, version = body, found end
   end
 
-  local out, report = strategy.run {
-    messages = messages,
-    tokens = tokens,
-    window = window,
-    percent = get("compact_percent"),
-    keep_tokens = tonumber(get("compact_keep_tokens")),
-    chunk_tokens = tonumber(get("compact_chunk_tokens")),
-    model = opts.model or get("model"),
-    previous = previous,
-    version = version,
-    client = function(request, on_event)
-      -- 和主请求走同一条路：协议 / 地址 / key 都从 settings.route 拿，
-      -- 否则 Anthropic 那家压缩时会拿 openai 形状发过去直接 400。
-      local store = package.loaded["settings"]
-      local r = {}
-      if type(store) == "table" and type(store.route) == "function" then
-        local ok, got = pcall(store.route, opts.session and opts.session.id or nil)
-        if ok and type(got) == "table" then r = got end
-      end
-      return opts.llm.stream {
-        model = request.model, messages = request.messages,
-        system = nil, tools = nil, on_event = on_event,
-        api_name = r.api,
-        base_url = r.base_url or get("base_url"), key = r.key or get("api_key"),
-        max_tokens = get("max_output_tokens"),
-        timeout = get("llm_timeout_secs"), idle_timeout = get("stream_idle_secs"),
-        proxy = get("proxy"),
-      }
-    end,
-  }
+  local function attempt(budget)
+    return strategy.run {
+      messages = messages,
+      tokens = tokens,
+      window = window,
+      percent = get("compact_percent"),
+      keep_tokens = tonumber(get("compact_keep_tokens")),
+      chunk_tokens = budget,
+      message_chars = chars_for(budget),
+      model = opts.model or get("model"),
+      previous = previous,
+      version = version,
+      client = function(request, on_event)
+        -- 和主请求走同一条路：协议 / 地址 / key 都从 settings.route 拿，
+        -- 否则 Anthropic 那家压缩时会拿 openai 形状发过去直接 400。
+        local store = package.loaded["settings"]
+        local r = {}
+        if type(store) == "table" and type(store.route) == "function" then
+          local ok, got = pcall(store.route, opts.session and opts.session.id or nil)
+          if ok and type(got) == "table" then r = got end
+        end
+        return opts.llm.stream {
+          model = request.model, messages = request.messages,
+          system = nil, tools = nil, on_event = on_event,
+          api_name = r.api,
+          base_url = r.base_url or (((r.provider == "legacy" or r.provider == "") and get("base_url")) or nil),
+          key = r.key or (((r.provider == "legacy" or r.provider == "") and get("api_key")) or nil),
+          max_tokens = get("max_output_tokens"),
+          timeout = get("llm_timeout_secs"), idle_timeout = get("stream_idle_secs"),
+          proxy = get("proxy"),
+        }
+      end,
+    }
+  end
 
+  local out, report = attempt(chunk_tokens)
   if type(out) ~= "table" then
-    -- 离得还近就不刷屏；超过一半窗口还没压成才值得说一句。
-    if tokens >= window * 50 / 100 then
-      emit(opts, { ev = "compact.skipped", reason = tostring(report),
-        tokens = tokens, window = window, window_from = window_from })
+    local reason = tostring(report or "")
+    local lower = reason:lower()
+    local sizeish = lower:find("context", 1, true) or lower:find("too large", 1, true)
+      or lower:find("too long", 1, true) or lower:find("length", 1, true)
+      or lower:find("token", 1, true) or lower:find("413", 1, true) or lower:find("400", 1, true)
+      or lower:find("exceed", 1, true) or lower:find("超过", 1, true) or lower:find("超窗", 1, true)
+    if sizeish then
+      -- L3a 超窗类失败：把素材再压一档（分块与每条消息长度减半 = 截断一部分内容）重试一次
+      local smaller = math.max(800, math.floor(chunk_tokens / 2))
+      out, report = attempt(smaller)
     end
-    return false
+    if type(out) ~= "table" then
+      -- L3b 确定性兜底：不叫模型，截断最早消息 + 占位摘要（保住任务原话 / 最近 / pinned / 事实栏）
+      local summary_mod = package.loaded["compact.summary"]
+      local facts = nil
+      if type(summary_mod) == "table" and type(summary_mod.facts_of) == "function" then
+        local okf, got = pcall(summary_mod.facts_of, messages)
+        if okf and type(got) == "string" then facts = got end
+      end
+      local fitted, info = fit_messages(opts, messages, estimate, usable, window, window_from, report or "摘要失败", facts)
+      state.fail_tokens, state.fail_reason = tokens, tostring(report or "")
+      if fitted then
+        emit(opts, { ev = "compact.fallback", reason = tostring(report or ""), dropped = info.dropped,
+          tokens_before = tokens, tokens_after = info.tokens_after, window = window, window_from = window_from })
+      else
+        emit(opts, { ev = "compact.skipped", reason = tostring(report or ""), tokens = tokens,
+          window = window, window_from = window_from })
+      end
+      return false
+    end
   end
 
   -- 先落盘再说：记录的描述对象是**压缩之前**的 messages，所以必须在覆盖之前算。
@@ -520,6 +675,15 @@ local function compact_if_needed(opts)
     tokens_before = report and report.tokens_before or tokens,
     tokens_after = report and report.tokens_after or nil,
   })
+
+  -- L4 发请求前的硬保证：摘要完了仍装不下窗口 → 硬截断到装得下（永远不发必爆的请求）
+  local after = estimate.total(out)
+  if after > usable then
+    local fitted, info = fit_messages(opts, out, estimate, usable, window, window_from, "摘要后仍超窗", nil)
+    if fitted then
+      emit(opts, { ev = "compact.dropped", dropped = info.dropped, tokens_before = after, tokens_after = info.tokens_after })
+    end
+  end
   return true
 end
 
@@ -582,6 +746,45 @@ function M.run(args)
     compact_if_needed(opts)
     again, stop = step(opts, schemas)
     opts.ctx.step = opts.outcome.steps
+    -- 后台作业/子代理完成自动回传（回合内）：模型本来要收尾时，把已结算的 notify
+    -- 作业合成一条用户消息塞回去继续下一步（不用人再敲"继续"）。
+    -- 消费即 ack（jobs.consume 写 .notified）：每个作业只回传一次；循环本身没有
+    -- max_steps（契约），所以靠 ack 保证有限，别在这里再加计数。
+    if not again and not stop then
+      local jobsmod = package.loaded["tools.jobs"]
+      if type(jobsmod) == "table" and type(jobsmod.consume) == "function" then
+        local okc, note = pcall(jobsmod.consume, { session = session.id })
+        if okc and type(note) == "string" and note ~= "" then
+          append(opts, opts.message.user("【后台作业完成】\n" .. note))
+          again = true
+        end
+      end
+    end
+    -- 自动继续（包的钩子）：模型本来没工具可调要收尾了，dispatch "turn.continue"
+    -- 可以拦住它 —— 返回一段文字 → 当用户消息塞回去继续下一步（长任务/目标没做完）；
+    -- 返回 { renew = true, reason = "…" } → 让调用方（cli.run）在同一会话上再开一回合
+    -- （outcome.renewed 终于有人置了：以前 agent.renew 没人调用，cli.run 的续轮分支是死的）。
+    if not again and not stop then
+      local dispatch = package.loaded["dispatch"]
+      if type(dispatch) == "table" and type(dispatch.has) == "function"
+        and type(dispatch.call) == "function" and dispatch.has("turn.continue") then
+        local okh, more = pcall(dispatch.call, "turn.continue", {
+          session = session, outcome = opts.outcome, session_id = session.id,
+        })
+        if okh and type(more) == "string" and more:match("%S") then
+          append(opts, opts.message.user(more))
+          again = true
+        elseif okh and type(more) == "table" then
+          if more.renew == true then
+            opts.outcome.renewed = true
+            opts.outcome.renew_reason = tostring(more.reason or "turn.continue")
+          elseif type(more.text) == "string" and more.text:match("%S") then
+            append(opts, opts.message.user(more.text))
+            again = true
+          end
+        end
+      end
+    end
   end
 
   emit(opts, { ev = "turn.end", steps = opts.outcome.steps,

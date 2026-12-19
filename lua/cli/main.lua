@@ -45,6 +45,24 @@ local function settings_for(flags)
     overrides.api_key = settings.read("api_key")
   end
 
+  -- 命令行层（本进程级）只影响 route()：--provider 以前只解析、没人读；--model 也会被
+  -- route.model 盖掉。现在 provider/model/base_url/api_key 全部经 settings.run_overrides
+  -- 压到会话覆盖与全局 route 之上。
+  if type(settings.run_overrides) == "function" then
+    local provider = flags.provider or host.env("NGU_PROVIDER")
+    local top_model = flags.model or host.env("NGU_MODEL")
+    local top_base = flags.base_url or host.env("NGU_BASE_URL")
+    local top_key = flags.key or flags.api_key or host.env("NGU_API_KEY") or host.env("OPENAI_API_KEY")
+    pcall(settings.run_overrides, {
+      provider = type(provider) == "string" and provider ~= "" and provider or nil,
+      model = type(top_model) == "string" and top_model ~= "" and top_model or nil,
+      base_url = type(top_base) == "string" and top_base ~= "" and top_base or nil,
+      api_key = type(top_key) == "string" and top_key ~= "" and top_key or nil,
+    })
+  end
+
+  -- 子代理步数上限：内核契约没有 max_steps（预算属于包），不再用 NGU_SUBAGENT_MAX_STEPS。
+
   return function(key)
     local given = overrides[key]
     if given ~= nil then
@@ -147,6 +165,7 @@ local function system_for(get, flags)
     parts[#parts + 1] = soul
   end
   parts[#parts + 1] = "你可以调用工具来读写文件、执行命令。用最小必要的工具完成任务。"
+  parts[#parts + 1] = "子代理（delegate）：先用 delegate_models 看可用的供应商/模型；delegate 派到后台 job 上，完成会自动回传；delegate_list 看派过哪些子代理。"
 
   -- 技能清单挂在这里而不是 `context.build`：真正发出去的系统提示是这条路径拼的
   -- （cli.run → agent.loop → llm.stream 的 `system`），`context.build` 目前没有
@@ -636,7 +655,7 @@ local EDITABLE = {
   compact_chunk_tokens = true, compact_min_summarize = true, compact_max_facts = true,
   estimate_ascii_per_token = true, estimate_per_message = true,
   max_steps = true, tool_timeout_secs = true, tool_output = true,
-  subagent_max_steps = true, subagent_wall_secs = true, subagent_max_depth = true,
+  subagent_max_depth = true, subagent_wall_secs = true,
   delegate_cli = true,
   mcp_timeout_secs = true, plugin_timeout_secs = true, job_wait_secs = true,
   download_timeout_secs = true, pack_copy_timeout_secs = true,
@@ -919,6 +938,21 @@ function M.handle_prompt(flags, wait_ms)
     return false
   end
 
+  -- 一轮跑多久：子代理进程（NGU_SUBAGENT=1）受 subagent_wall_secs 限制，到点当作被停止。
+  local wall_started = host.now and host.now() or os.time() * 1000
+  local wall_limit = 0
+  if type(host.env) == "function" and host.env("NGU_SUBAGENT") == "1" then
+    wall_limit = tonumber(get("subagent_wall_secs")) or 0
+  end
+  local function cancelled()
+    if host.cancelled() then return true end
+    if wall_limit > 0 then
+      local now_ms = host.now and host.now() or os.time() * 1000
+      if now_ms - wall_started >= wall_limit * 1000 then return true end
+    end
+    return false
+  end
+
   local run_ok, run_err = pcall(runner.run, {
     prompt = body.text,
         -- 钉住的会话优先：用 `--serve :port --session <id>` 起来的进程，
@@ -928,7 +962,7 @@ function M.handle_prompt(flags, wait_ms)
     -- 停止按钮的读端。宿主的 `/api/cancel` 翻转一块原子内存，这里每一帧问一次；
     -- 循环在两次请求之间、两段流之间、每个工具之间都会问，所以按下去之后的下一步
     -- 就停，而不是等这一轮跑完。
-    cancel = function() return host.cancelled() end,
+    cancel = cancelled,
     deps = {
       message = need("message"),
       llm = need("llm"),
@@ -1110,6 +1144,32 @@ function M.serve(flags)
     -- 一个包可以让别的对话当它的子代理，或者让自己成为别人的子代理。
     -- 把它放进核心循环，就把"平等实例"变成了"上下级" —— 那是错的位置。
     M.handle_prompt(flags, 500)
+
+    -- 后台作业/子代理完成自动回传（回合外）：结算的 notify 作业 → 合成一条提示，
+    -- POST 给自己的 /api/prompt，让这个会话自动开下一轮。
+    -- 钉住的进程只认自己的会话；入口（没钉住）才按作业 owner 的 session 转。
+    local jobsmod = package.loaded["tools.jobs"]
+    if type(jobsmod) == "table" and type(jobsmod.take) == "function"
+      and type(host.net) == "table" and type(host.net.request) == "function" then
+      local scope_filter = pinned_session ~= nil and { session = pinned_session } or {}
+      local okw, wakes = pcall(jobsmod.take, scope_filter)
+      if okw and type(wakes) == "table" then
+        for _, one in ipairs(wakes) do
+          local body = { text = one.text }
+          if type(one.session) == "string" and one.session ~= "" then body.session = one.session end
+          local okp, sent = pcall(host.net.request, {
+            url = ("http://127.0.0.1:%d/api/prompt"):format(port),
+            method = "POST",
+            headers = { { "content-type", "application/json" } },
+            body = host.json_encode(body),
+            timeout = 2,
+          })
+          if not okp or sent == nil then
+            io.stderr:write("[jobs] 自动回传唤醒失败：" .. tostring(sent) .. "\n")
+          end
+        end
+      end
+    end
 
     -- 工作进程空闲退出：能走到这一行说明没有回合在跑（handle_prompt 是阻塞的，
     -- 回合跑在它里面）；SSE 客户端为 0（shell 隐藏/关掉 iframe 后会断开）且

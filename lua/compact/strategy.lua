@@ -116,6 +116,7 @@ function M.compact(opts)
     previous = previous or opts.previous,
     version = (version or opts.version or 0) + 1,
     chunk_tokens = opts.chunk_tokens,
+    message_chars = opts.message_chars,
   })
   if not ok then return nil, ("摘要失败：%s"):format(tostring(body)) end
 
