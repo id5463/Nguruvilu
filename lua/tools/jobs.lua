@@ -13,6 +13,8 @@
 
 local M = {}
 
+local text_util = require("text")
+
 local DEFAULT_TAIL = 200
 
 -- "$0" 是壳自己，"$1" 是命令脚本；路径用参数传，省掉给命令和日志路径加引号。
@@ -259,7 +261,7 @@ function M.take(opts)
     local body = ""
     local okb, out = pcall(M.output, job.id, 40)
     if okb and type(out) == "table" then body = tostring(out.text or "") end
-    if #body > 1200 then body = "…" .. body:sub(-1200) end
+    if #body > 1200 then body = "…" .. text_util.tail(body, 1200) end
     g.ids[#g.ids + 1] = job.id
     g.lines[#g.lines + 1] = ("[后台作业 %s 完成，退出码 %s] %s"):format(job.id, tostring(job.exit), tostring(job.command or ""))
     if body ~= "" then g.lines[#g.lines + 1] = "输出（末尾）：\n" .. body end

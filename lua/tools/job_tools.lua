@@ -5,6 +5,8 @@
 
 local M = {}
 
+local text_util = require("text")
+
 local function trim(text) return (tostring(text or ""):gsub("^%s+", ""):gsub("%s+$", "")) end
 
 local function jobs()
@@ -63,7 +65,7 @@ function M.job_list()
     elseif row.exit ~= nil then state = "exit " .. tostring(row.exit)
     else state = "ended" end
     lines[#lines + 1] = ("  %s  %-8s %s%s"):format(tostring(row.id), state,
-      row.notify and "[notify] " or "", trim(row.command):sub(1, 90))
+      row.notify and "[notify] " or "", text_util.clip(trim(row.command), 90))
   end
   return table.concat(lines, "\n")
 end

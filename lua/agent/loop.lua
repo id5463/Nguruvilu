@@ -73,8 +73,11 @@ local function arguments_of(call)
   return args
 end
 
-local function request_step(opts, schemas)
+local function request_step(opts, schemas, idle_override)
   local turn = { parts = {}, calls = {}, usage = {} }
+  -- 这一轮有没有任何正文/思考/工具调用真的到了：请求重试只在"一个字都没收到"
+  -- 时做，否则界面/历史会出现重复的流式正文。
+  local got_frame = false
   -- 流式正文也落盘：事件驱动，每攒够 ~400 字符写一条 partial 记录（同一 turn 的
   -- 最终 assistant 消息一到就作废）。这样切走再切回来/刷新能看见正在吐的那段。
   local partial_id = ("p%d-%d"):format(os.time(), math.random(100000, 999999))
@@ -88,6 +91,7 @@ local function request_step(opts, schemas)
     -- 先看停再看内容：按下停止之后到的那一帧不该再进历史。
     if stopping(opts) then return nil, "stop" end
     local kind = event.kind
+    if kind == "text" or kind == "thinking" or kind == "tool_call" then got_frame = true end
     if kind == "text" then
       turn.parts[#turn.parts + 1] = event.delta
       queued = queued + #(event.delta or "")
@@ -133,7 +137,7 @@ local function request_step(opts, schemas)
     reasoning_effort = get("reasoning_effort"),
     extra_body = get("extra_body"),
     max_tokens = get("max_output_tokens"),
-    timeout = get("llm_timeout_secs"), idle_timeout = get("stream_idle_secs"),
+    timeout = get("llm_timeout_secs"), idle_timeout = idle_override or get("stream_idle_secs"),
     proxy = get("proxy"),
     on_event = on_event,
   }
@@ -156,54 +160,9 @@ local function request_step(opts, schemas)
     end
   end
 
-  -- 包可以在请求出去之前改它（换 api、塞 extra_body、改 base_url）。返回表就按
-  -- 表覆盖，返回 nil 就照原样发。整段接管一次请求不在这里 —— 那是"换掉
-  -- `agent.loop` 本身"的事，用 `package.loaded` 换模块比在这里留一个大口子清楚。
-  local dispatch = package.loaded["dispatch"]
-  if type(dispatch) == "table" and type(dispatch.has) == "function"
-    and dispatch.has("llm.request") and type(dispatch.call) == "function" then
-    local ok, changed = pcall(dispatch.call, "llm.request", { request = request })
-    if not ok then
-      return nil, ("agent.loop: llm.request 钩子抛错：%s"):format(tostring(changed))
-    end
-    if type(changed) == "table" then
-      for key, value in pairs(changed) do request[key] = value end
-    end
-  end
-
-  -- 包可以在请求出去之前改它（换 api、塞 extra_body、改 base_url）：返回表就按
-  -- 表覆盖，返回 nil 就照原样发。整段接管一次请求不在这里 —— 那是"换掉
-  -- `agent.loop` 本身"的事，用 `package.loaded` 换模块比在这里留一个大口子清楚。
-  local dispatch = package.loaded["dispatch"]
-  if type(dispatch) == "table" and type(dispatch.has) == "function"
-    and dispatch.has("llm.request") and type(dispatch.call) == "function" then
-    local ok, changed = pcall(dispatch.call, "llm.request", { request = request })
-    if not ok then
-      return nil, ("agent.loop: llm.request 钩子抛错：%s"):format(tostring(changed))
-    end
-    if type(changed) == "table" then
-      for key, value in pairs(changed) do request[key] = value end
-    end
-  end
-
-  -- 包可以在请求出去之前改它（换 api、塞 extra_body、改 base_url）。返回表就按
-  -- 表覆盖，返回 nil 就照原样发。整段接管一次请求不在这里 —— 那是"换掉
-  -- `agent.loop` 本身"的事，用 `package.loaded` 换模块比在这里留一个大口子清楚。
-  local dispatch = package.loaded["dispatch"]
-  if type(dispatch) == "table" and type(dispatch.has) == "function"
-    and dispatch.has("llm.request") and type(dispatch.call) == "function" then
-    local ok, changed = pcall(dispatch.call, "llm.request", { request = request })
-    if not ok then
-      return nil, ("agent.loop: llm.request 钩子抛错：%s"):format(tostring(changed))
-    end
-    if type(changed) == "table" then
-      for key, value in pairs(changed) do request[key] = value end
-    end
-  end
-
   -- 契约 5.5 的第二个参数和 api 实现读的 opts.on_event 都要接上。
   local summary, err = opts.llm.stream(request, on_event)
-  if summary == nil then return nil, err end
+  if summary == nil then return nil, err, got_frame end
   if #turn.calls == 0 and type(summary.tool_calls) == "table" then turn.calls = summary.tool_calls end
   if #turn.parts == 0 and type(summary.text) == "string" then turn.parts[1] = summary.text end
   -- 流里报过 usage 就用那片；收尾那份只在流里一个都没有时兜底，否则成本翻倍。
@@ -276,10 +235,48 @@ local function append(opts, messages)
   if not ok then error(("agent.run: 会话落盘失败：%s"):format(tostring(err)), 0) end
 end
 
+-- 请求失败时哪些错值得重试：空等/断流/连接被掐/限流/网关 5xx 都属于"再来一次
+-- 可能好"。400/401/403/上下文超限这类属于请求本身的问题，重试只会拖时间。
+local function transient_llm_error(err)
+  local text = tostring(err or ""):lower()
+  for _, needle in ipairs({
+    "no response within", "stream stalled", "timeout", "timed out",
+    "connection", "reset", "broken pipe", "unexpected eof", "temporarily",
+    "try again", "overloaded", "too many requests", "rate limit",
+    "http 429", "http 500", "http 502", "http 503", "http 504", "bad gateway",
+    "service unavailable",
+  }) do
+    if text:find(needle, 1, true) then return true end
+  end
+  return false
+end
+
+-- 重试用更大的空闲超时：用户设的 stream_idle_secs（常见 30s）在大 prompt 的
+-- 首字节等待上可能不够 —— 30s 没来首字就判死会把一整段对话打断。
+local function retry_idle_seconds(base, attempt)
+  local b = type(base) == "number" and base > 0 and base or 30
+  return math.min(300, math.max(b * (attempt + 1), 60 * attempt))
+end
+
 -- 一步：请求一次，把助手消息和工具结果写进历史。返回"还问吗"和停因。
+-- 可重试的请求失败在这里重试（默认 2 次，llm_retry_times 可改）：只在"一个字都
+-- 没收到"时重试，已有流式正文就不重来（避免界面重复）。
 local function step(opts, schemas)
-  local turn, err = request_step(opts, schemas)
-  local stop = stopping(opts)
+  local retries = math.max(0, math.min(6, math.floor(tonumber(opts.get("llm_retry_times")) or 2)))
+  local base_idle = tonumber(opts.get("stream_idle_secs"))
+  local turn, err, got_frame, stop
+  local attempt = 0
+  while true do
+    turn, err, got_frame = request_step(opts, schemas, attempt > 0 and retry_idle_seconds(base_idle, attempt) or nil)
+    stop = stopping(opts)
+    if turn ~= nil or stop then break end
+    if attempt >= retries or got_frame or not transient_llm_error(err) then break end
+    attempt = attempt + 1
+    local wait_ms = 1000 * attempt
+    emit(opts, { ev = "llm.retry", attempt = attempt, reason = tostring(err),
+      wait_ms = wait_ms, idle_secs = retry_idle_seconds(base_idle, attempt) })
+    if type(host.sleep) == "function" then host.sleep(wait_ms) end
+  end
   if turn == nil then
     if not stop then error(("agent.run: 第 %d 步请求失败：%s"):format(
       opts.outcome.steps + 1, tostring(err)), 0) end

@@ -29,10 +29,10 @@ local function trim(text)
   return (tostring(text or ""):gsub("^%s+", ""):gsub("%s+$", ""))
 end
 
-local function clip(text, limit)
-  text = tostring(text or "")
-  if #text <= limit then return text end
-  return text:sub(1, limit) .. "…"
+local text_util = require("text")
+
+local function clip(value, limit)
+  return text_util.clip(value, limit)
 end
 
 local function module(name)
@@ -72,7 +72,12 @@ end
 
 local function save_index(doc)
   host.fs.mkdirp(home_dir() .. "/delegate")
-  return host.fs.write(index_path(), (host.json_encode(doc) or "{}") .. "\n")
+  local ok, body = pcall(host.json_encode, doc)
+  if not ok then return nil, "编码失败：" .. tostring(body) end
+  if type(body) ~= "string" then return nil, "编码结果不是字符串" end
+  local wrote, err = host.fs.write(index_path(), body .. "\n")
+  if not wrote then return nil, tostring(err or "写文件失败") end
+  return true
 end
 
 local function id_taken(id)
@@ -307,7 +312,9 @@ function M.delegate(args)
     provider = sub_provider or "", model = sub_model or "",
     task = clip(task, 300), owner = session_now() or "", started_at = os.time(),
   }
-  save_index(doc)
+  -- 索引写失败不该让这次派发看起来失败（作业已经起来了）：记一句提醒，仍把
+  -- job / 会话 id 交给模型，它照样能 delegate_check / 续传。
+  local saved, save_err = save_index(doc)
 
   local lines = {
     ("已派出子代理 #%d（会话 %s）"):format(n, child_id),
@@ -317,6 +324,9 @@ function M.delegate(args)
     ("看进度：delegate_check { job = \"" .. job_id .. "\" }；清单：delegate_list；停：job_kill { id = \"" .. job_id .. "\" }"),
     ("再派一个任务给它（续传）：delegate { session = \"" .. child_id .. "\", task = \"…\" }"),
   }
+  if not saved then
+    lines[#lines + 1] = ("注意：索引没写进去（%s）—— delegate_list 暂时看不到这条；直接用上面的 job / 会话 id。"):format(tostring(save_err))
+  end
   return table.concat(lines, "\n")
 end
 
@@ -374,7 +384,7 @@ function M.delegate_check(args)
 
   if #events == 0 then
     local raw = tostring(body or "")
-    if #raw > tail then raw = "…" .. raw:sub(-tail) end
+    if #raw > tail then raw = "…" .. text_util.tail(raw, tail) end
     if exit ~= nil then
       return head .. ("\n进度：已结束（退出码 %s）\n日志末尾：\n%s"):format(tostring(exit), raw ~= "" and raw or "（空）")
     end
@@ -392,7 +402,7 @@ function M.delegate_check(args)
   local finished = done or exit ~= nil
 
   local answer = table.concat(texts)
-  if #answer > tail then answer = "…" .. answer:sub(-tail) end
+  if #answer > tail then answer = "…" .. text_util.tail(answer, tail) end
 
   local lines = {
     head,

@@ -18,6 +18,8 @@
 
 local M = {}
 
+local text_util = require("text")
+
 local TOTAL_BUDGET = 24000
 local DEFAULT_PER_MESSAGE = 1200
 local DEFAULT_COUNT = 12
@@ -136,7 +138,7 @@ local function calls_of(msg)
   for _, call in ipairs(msg.tool_calls) do
     if type(call) == "table" then
       local fn = type(call["function"]) == "table" and call["function"] or call
-      parts[#parts + 1] = ("%s(%s)"):format(tostring(fn.name or "?"), trim(fn.arguments or ""):sub(1, 120))
+      parts[#parts + 1] = ("%s(%s)"):format(tostring(fn.name or "?"), text_util.clip(trim(fn.arguments or ""), 120))
     end
   end
   return table.concat(parts, "; ")

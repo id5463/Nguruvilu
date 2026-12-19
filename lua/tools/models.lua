@@ -22,10 +22,10 @@ local function module(name)
   return ok and type(loaded) == "table" and loaded or nil
 end
 
-local function clip(text, limit)
-  text = tostring(text or "")
-  if #text <= limit then return text end
-  return text:sub(1, limit) .. "…"
+local text_util = require("text")
+
+local function clip(value, limit)
+  return text_util.clip(value, limit)
 end
 
 function M.delegate_models()
