@@ -618,6 +618,13 @@ function M.apply_pack_toggle(text)
   end
   M.last_pack = { name = name, enabled = patch.enabled == true, ok = true }
 
+  -- 启停改变了"哪些包该装载"：代际号必须跟着涨，否则正在跑的回合（下一次请求前
+  -- 会查代际号重建工具表/提示词）看不到这次变更，模型手里还是旧工具。
+  local pack_load = package.loaded["pack.load"]
+  if type(pack_load) == "table" and type(pack_load.bump) == "function" then
+    pcall(pack_load.bump)
+  end
+
   -- 启停会改变"哪些包的界面该上"，两份快照都要重推；设置快照也带上这次的结果，
   -- 否则界面上"停用失败"永远没有下文。
   M.publish_installed()

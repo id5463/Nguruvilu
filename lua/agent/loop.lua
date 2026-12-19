@@ -697,6 +697,10 @@ function M.run(args)
   local opts = {
     session = session, deps = args.deps, cancel = args.cancel, mission = args.mission,
     on_event = args.on_event, system = args.system, model = args.model,
+    -- 对话中途换包：调用方把这个回调传进来（cli.main 的 handle_prompt 传的是
+    -- tools_for）。以前这里**漏了转发**，branch 里的 opts.refresh 永远是 nil，
+    -- "换包后重建工具表"只是看起来存在 —— 停用/启用包在模型眼里根本不生效。
+    refresh = args.refresh,
     outcome = { text = "", steps = 0, tool_calls = 0, usage = {}, new_messages = {} },
     ctx = { session = session, cwd = session.cwd, settings = args.settings, step = 0 },
   }
@@ -724,6 +728,15 @@ function M.run(args)
 
   local again = true
   while again and not stop do
+    -- 界面提交的"停用/启用包、改设置"本来只由 serve/window 主循环取；一个长回合正
+    -- 跑着时那条循环被 handle_prompt 占着，用户点了"停用"就要等到回合结束才生效，
+    -- 而界面 700ms 后回读的还是旧快照 —— 看起来就是"包停不掉"（勾自动弹回来）。
+    -- 每一步开头（两次请求之间）代取一次：此刻重建工具表最安全。
+    local main_mod = package.loaded["cli.main"]
+    if type(main_mod) == "table" then
+      if type(main_mod.drain_settings) == "function" then pcall(main_mod.drain_settings, 0) end
+      if type(main_mod.drain_packs) == "function" then pcall(main_mod.drain_packs, 0) end
+    end
     -- 包集合变了就在这一步开头重算工具表和提示词：这正是"对话中途换包"的生效点。
     -- 放在请求之间而不是打断正在飞的请求和正在跑的工具 —— 那些在这一步里跑完，
     -- 而下一步是一次新请求，模型看到的是新的工具表。
@@ -731,7 +744,16 @@ function M.run(args)
       local now = packs.generation()
       if generation ~= nil and now ~= generation then
         generation = now
-        if type(opts.refresh) == "function" then pcall(opts.refresh) end
+        if type(opts.refresh) == "function" then
+          -- 回调返回新的工具表（tools_for 的返回值）就换上：只调 refresh 却继续问
+          -- 旧的 opts.tools 要工具，等于换了表又用旧表。
+          local okr, fresh = pcall(opts.refresh)
+          if okr and type(fresh) == "table" and type(fresh.schemas) == "function" then
+            opts.tools = fresh
+          elseif type(package.loaded["tools"]) == "table" then
+            opts.tools = package.loaded["tools"]
+          end
+        end
         if type(opts.system) == "function" then opts.system_text = opts.system() end
         schemas = opts.tools and opts.tools.schemas() or nil
         emit(opts, { ev = "packs", generation = now,
