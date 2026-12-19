@@ -169,7 +169,7 @@ function M.all()
   if list then out[#out + 1] = list end
 
   local dmodels = from("models", "delegate_models",
-    "看 delegate 能用哪些供应商（base_url/api/模型 + key 有/无/来源，不显示 key 值）。派跨供应商子代理前先调它。",
+    "看 delegate 能用哪些供应商与模型调用名（只报真实来源：当前路由、当前网关 /models 缓存的 id、settings.providers 里显式写的；另附 base_url/api 与 key 有/无/来源，不显示 key 值）。model 参数要填调用名，不是展示名。派跨供应商子代理前先调它。",
     { type = "object", properties = {} })
   if dmodels then out[#out + 1] = dmodels end
 

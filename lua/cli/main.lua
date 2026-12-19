@@ -165,7 +165,7 @@ local function system_for(get, flags)
     parts[#parts + 1] = soul
   end
   parts[#parts + 1] = "你可以调用工具来读写文件、执行命令。用最小必要的工具完成任务。"
-  parts[#parts + 1] = "子代理（delegate）：先用 delegate_models 看可用的供应商/模型；delegate 派到后台 job 上，完成会自动回传；delegate_list 看派过哪些子代理。"
+  parts[#parts + 1] = "子代理（delegate）：先用 delegate_models 看可用的供应商与模型调用名（model= 要填调用名，不是展示名）；delegate 派到后台 job 上，完成会自动回传；delegate_list 看派过哪些子代理。"
   parts[#parts + 1] = "翻旧记录（history）：压缩/剪枝只改当前视图，原文都还在会话文件里 —— grep 找被压掉的细节，at+offset+chars 分片读一条长消息；每条标出 当前可见/已剪短/已被压缩或省略。"
 
   -- 技能清单挂在这里而不是 `context.build`：真正发出去的系统提示是这条路径拼的

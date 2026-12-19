@@ -77,13 +77,48 @@ function M.delegate_models()
   end
 
   local lines = {}
-  lines[#lines + 1] = ("当前路由：provider=%s  model=%s  api=%s"):format(
-    tostring(route.provider or "?"), tostring(route.model or "?"), tostring(route.api or "?"))
+  -- 模型清单只报**调用名**（API 请求里 model= 该填的那个值）：
+  --   来源 = 当前路由的 model、网关 /models 缓存（models.json 的 id）、
+  --          settings.providers[id].models（用户显式写下的调用名）。
+  -- 手写静态清单（lua/llm/providers.lua 的 models）不再报给模型：它没 API 实测、
+  -- 也不保证在你的网关可用（真实事故：AI 照抄 deepseek-v4.1-flash，你的网关要
+  -- deepseek/deepseek-v4.1-flash —— 报了个"模型命名"，不是"调用名"）。
+  local function ids_of(base)
+    local out, seen = {}, {}
+    if type(base) ~= "string" or base == "" or type(catalog) ~= "table"
+      or type(catalog.list) ~= "function" then return out end
+    local ok, items = pcall(catalog.list, host.home, base)
+    if ok and type(items) == "table" then
+      for _, one in ipairs(items) do
+        local id = type(one) == "table" and one.id or nil
+        if type(id) == "string" and id ~= "" and not seen[id] then
+          seen[id] = true
+          out[#out + 1] = id
+        end
+      end
+    end
+    return out
+  end
+
+  lines[#lines + 1] = ("当前路由：provider=%s  api=%s"):format(
+    tostring(route.provider or "?"), tostring(route.api or "?"))
   lines[#lines + 1] = ("  base_url=%s  key=%s"):format(
     tostring(route.base_url or "（空）"),
     route.key ~= nil and tostring(route.key_from or "有") or "无")
+  lines[#lines + 1] = ("  当前模型调用名：%s（delegate 不给 provider/model 时就用它）"):format(
+    tostring(route.model or "?"))
+  local route_base = type(route.base_url) == "string" and route.base_url or ""
+  local route_ids = ids_of(route_base)
+  if #route_ids > 0 then
+    local show = {}
+    for i = 1, math.min(#route_ids, 12) do show[#show + 1] = route_ids[i] end
+    if #route_ids > 12 then show[#show + 1] = ("…共 %d 个"):format(#route_ids) end
+    lines[#lines + 1] = ("  当前网关 /models 缓存的调用名（%d 个）：%s"):format(#route_ids, table.concat(show, ", "))
+  else
+    lines[#lines + 1] = "  （当前 base_url 没有 /models 缓存：拉一次 `ngu routes --refresh`；不拉就只能用上面的当前调用名）"
+  end
   lines[#lines + 1] = ""
-  lines[#lines + 1] = ("delegate 可用的供应商（%d 家，provider 参数用 id）："):format(#head)
+  lines[#lines + 1] = ("delegate 可用的供应商（%d 家，provider 参数用 id；模型参数用调用名）："):format(#head)
 
   for _, item in ipairs(head) do
     local id = item.id
@@ -97,21 +132,13 @@ function M.delegate_models()
     local base = row.base_url or (decl and decl.base_url) or ""
     if type(base) ~= "string" then base = "" end
     local api = row.api or (decl and decl.api) or "openai-completions"
-    local models, mseen = {}, {}
-    local function addmodel(one)
-      if type(one) == "string" and one ~= "" and not mseen[one] then
-        mseen[one] = true
-        models[#models + 1] = one
+    local configured = {}
+    if type(row.models) == "table" then
+      for _, one in ipairs(row.models) do
+        if type(one) == "string" and one ~= "" then configured[#configured + 1] = one end
       end
     end
-    if type(row.models) == "table" then for _, one in ipairs(row.models) do addmodel(one) end end
-    if decl and type(decl.models) == "table" then for _, one in ipairs(decl.models) do addmodel(one) end end
-    if base ~= "" and catalog and type(catalog.list) == "function" then
-      local ok, items = pcall(catalog.list, host.home, base)
-      if ok and type(items) == "table" then
-        for _, one in ipairs(items) do addmodel(type(one) == "table" and one.id or nil) end
-      end
-    end
+    local cached = ids_of(base)
     local keystate = "无"
     if type(creds[id]) == "string" and creds[id] ~= "" then
       keystate = "有（credentials:" .. id .. "）"
@@ -122,16 +149,28 @@ function M.delegate_models()
     if route.provider == id and route.key ~= nil then
       keystate = "有（当前路由：" .. tostring(route.key_from or "?") .. "）"
     end
-    local show = {}
-    for i = 1, math.min(#models, 12) do show[#show + 1] = models[i] end
-    if #models > 12 then show[#show + 1] = ("…共 %d 个"):format(#models) end
+    local parts = {}
+    if #configured > 0 then
+      parts[#parts + 1] = "settings.providers." .. id .. ".models：" .. table.concat(configured, ", ")
+    end
+    if #cached > 0 then
+      local show = {}
+      for i = 1, math.min(#cached, 12) do show[#show + 1] = cached[i] end
+      if #cached > 12 then show[#show + 1] = ("…共 %d 个"):format(#cached) end
+      parts[#parts + 1] = ("网关 /models 缓存（%d 个）：%s"):format(#cached, table.concat(show, ", "))
+    end
     lines[#lines + 1] = ("  %s %s（%s） base=%s api=%s key=%s"):format(
       route.provider == id and "*" or "-", id, tostring(name),
       base ~= "" and base or "（空，未配）", tostring(api), keystate)
-    lines[#lines + 1] = "      模型：" .. (#show > 0 and table.concat(show, ", ") or "（未声明；可用 ngu routes --refresh 拉 /models）")
+    if #parts > 0 then
+      lines[#lines + 1] = "      模型调用名：" .. table.concat(parts, "；")
+    else
+      lines[#lines + 1] = ("      模型调用名：（没有真实来源：未配 settings.providers.%s.models，也没有这个 base_url 的 /models 缓存；"
+        .. "先 `ngu routes --refresh` 或配 providers —— 内置手写示例清单不作为可用调用名报给你）"):format(id)
+    end
   end
   lines[#lines + 1] = ""
-  lines[#lines + 1] = "用法：delegate { task=\"…\", provider=\"<id>\", model=\"<模型名>\" }；不给 provider 就按当前路由。"
+  lines[#lines + 1] = "用法：delegate { task=\"…\", provider=\"<id>\", model=\"<调用名>\" }；不给 provider/model 就按当前路由（即上面的当前模型调用名）。"
   return clip(table.concat(lines, "\n"), 8000)
 end
 
