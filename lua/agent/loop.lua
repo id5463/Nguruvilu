@@ -73,7 +73,7 @@ local function arguments_of(call)
   return args
 end
 
-local function request_step(opts, schemas, idle_override)
+local function request_step(opts, schemas, idle_override, effort_override)
   local turn = { parts = {}, calls = {}, usage = {} }
   -- 这一轮有没有任何正文/思考/工具调用真的到了：请求重试只在"一个字都没收到"
   -- 时做，否则界面/历史会出现重复的流式正文。
@@ -134,7 +134,7 @@ local function request_step(opts, schemas, idle_override)
     -- 这一轮走哪种协议（llm.stream 按 api_name 选 llm.api/*）：
     -- 以前没传，于是全都落回默认的 openai-completions —— Anthropic / Responses / Gemini 白写。
     api_name = route.api,
-    reasoning_effort = get("reasoning_effort"),
+    reasoning_effort = effort_override or get("reasoning_effort"),
     extra_body = get("extra_body"),
     max_tokens = get("max_output_tokens"),
     timeout = get("llm_timeout_secs"), idle_timeout = idle_override or get("stream_idle_secs"),
@@ -171,6 +171,8 @@ local function request_step(opts, schemas, idle_override)
   end
   turn.text = table.concat(turn.parts)
   turn.partial_id = partial_id
+  -- 收尾原因（stop / length / tool_calls…）：用来区分"正常说完了"和"输出预算被思考吃光"。
+  turn.stop = type(summary.stop) == "string" and summary.stop or nil
   return turn
 end
 
@@ -261,26 +263,63 @@ end
 -- 一步：请求一次，把助手消息和工具结果写进历史。返回"还问吗"和停因。
 -- 可重试的请求失败在这里重试（默认 2 次，llm_retry_times 可改）：只在"一个字都
 -- 没收到"时重试，已有流式正文就不重来（避免界面重复）。
+-- 只思考没正文时降一档 reasoning_effort：max → high → medium → low。设置本来就没写
+-- （nil/空）或已是 low 的，返回 nil 表示不覆盖请求里的值。
+local function lower_effort(effort, tries)
+  if type(effort) ~= "string" or effort == "" then return nil end
+  local low = effort:lower()
+  if low == "max" then return tries <= 1 and "high" or "medium" end
+  if low == "high" then return tries <= 1 and "medium" or "low" end
+  if low == "medium" then return "low" end
+  return effort
+end
+
 local function step(opts, schemas)
   local retries = math.max(0, math.min(6, math.floor(tonumber(opts.get("llm_retry_times")) or 2)))
   local base_idle = tonumber(opts.get("stream_idle_secs"))
+  local base_effort = opts.get("reasoning_effort")
   local turn, err, got_frame, stop
   local attempt = 0
+  local effort_override = nil
   while true do
-    turn, err, got_frame = request_step(opts, schemas, attempt > 0 and retry_idle_seconds(base_idle, attempt) or nil)
+    turn, err, got_frame = request_step(opts, schemas,
+      attempt > 0 and retry_idle_seconds(base_idle, attempt) or nil, effort_override)
     stop = stopping(opts)
-    if turn ~= nil or stop then break end
-    if attempt >= retries or got_frame or not transient_llm_error(err) then break end
-    attempt = attempt + 1
-    local wait_ms = 1000 * attempt
-    emit(opts, { ev = "llm.retry", attempt = attempt, reason = tostring(err),
-      wait_ms = wait_ms, idle_secs = retry_idle_seconds(base_idle, attempt) })
-    if type(host.sleep) == "function" then host.sleep(wait_ms) end
+    if stop then break end
+    if turn == nil then
+      if attempt >= retries or got_frame or not transient_llm_error(err) then break end
+      attempt = attempt + 1
+      local wait_ms = 1000 * attempt
+      emit(opts, { ev = "llm.retry", attempt = attempt, reason = tostring(err),
+        wait_ms = wait_ms, idle_secs = retry_idle_seconds(base_idle, attempt) })
+      if type(host.sleep) == "function" then host.sleep(wait_ms) end
+    else
+      -- 只思考没正文：不是"说完了"，是输出预算被思考吃光 / 模型漏了正文。
+      -- 以前这里直接 append 一条空助手消息然后收尾 —— 界面上就是"想了很久什么都没说"。
+      -- 先降一档 reasoning_effort 重试（最多 retries 次）；都不行就明确报错。
+      local empty = #turn.calls == 0 and (turn.text == nil or turn.text:match("^%s*$") ~= nil)
+      if not empty then break end
+      if attempt >= retries then break end
+      attempt = attempt + 1
+      local next_effort = lower_effort(base_effort, attempt)
+      effort_override = next_effort
+      local wait_ms = 500 * attempt
+      emit(opts, { ev = "llm.retry", attempt = attempt,
+        reason = ("只输出思考、没有正文（stop=%s，思考 %d 字符）"):format(
+          tostring(turn.stop or "?"), #tostring(turn.thinking or "")),
+        wait_ms = wait_ms, effort = next_effort or tostring(base_effort or "（默认）") })
+      if type(host.sleep) == "function" then host.sleep(wait_ms) end
+    end
   end
   if turn == nil then
     if not stop then error(("agent.run: 第 %d 步请求失败：%s"):format(
       opts.outcome.steps + 1, tostring(err)), 0) end
     return false, stop
+  end
+  if not stop and #turn.calls == 0 and (turn.text == nil or turn.text:match("^%s*$") ~= nil) then
+    error(("agent.run: 第 %d 步模型只输出了思考、没有正文（stop=%s，思考 %d 字符）。"
+      .. "把 max_output_tokens 调大（openai-completions 现在会把它发给网关），或把 reasoning_effort 调低再试"):format(
+      opts.outcome.steps + 1, tostring(turn.stop or "?"), #tostring(turn.thinking or "")), 0)
   end
 
   local outcome, message = opts.outcome, opts.message

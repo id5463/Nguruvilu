@@ -277,6 +277,11 @@ function M.stream(opts)
   if type(effort) == "string" and effort ~= "" then
     body.reasoning = { effort = effort }
   end
+  -- Responses API 的输出上限字段名是 max_output_tokens（Chat Completions 是 max_tokens）。
+  local max_tokens = tonumber(opts.max_tokens)
+  if max_tokens and max_tokens > 0 then
+    body.max_output_tokens = math.floor(max_tokens)
+  end
 
   local net = type(opts.deps) == "table" and opts.deps.net or host.net
   if type(net) ~= "table" or type(net.stream) ~= "function" then

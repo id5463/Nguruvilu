@@ -205,6 +205,14 @@ function M.build(req)
     messages = wire,
     stream = req.stream and true or false,
   }
+  -- 输出上限：以前 openai-completions 这条路根本没把 max_output_tokens 发出去（只有
+  -- Anthropic / Gemini 发了），设置里的数字对它们是死的。后果很具体：reasoning_effort
+  -- 一高，长思考直接吃光网关默认的输出上限 → finish_reason=length、正文为空，Agent
+  -- 收到一条"只思考没正文"的回复。max_tokens 是 Chat Completions 的通用字段。
+  local max_tokens = tonumber(req.max_tokens)
+  if max_tokens and max_tokens > 0 then
+    body.max_tokens = math.floor(max_tokens)
+  end
   -- reasoning_effort 一直是个"只写进设置、从没发出去"的键（全库没人用它）。
   -- DeepSeek 官方文档里它是顶层参数（none/low/high/max），OpenAI 系同名。
   if type(req.reasoning_effort) == "string" and req.reasoning_effort ~= "" then

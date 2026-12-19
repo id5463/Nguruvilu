@@ -189,6 +189,7 @@ function M.stream(opts)
     system = opts.system,
     tools = opts.tools,
     stream = true,
+    max_tokens = opts.max_tokens,
     reasoning_effort = opts.reasoning_effort,
     extra_body = opts.extra_body,
   })
