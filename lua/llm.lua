@@ -64,19 +64,19 @@ function M.stream(opts)
   deps.wire = deps.wire or dep("wire")
 
   local api = M.api_of(opts.api or { api = opts.api_name }, { deps = deps })
-  local request = {
-    model = model,
-    messages = opts.messages,
-    system = opts.system,
-    tools = opts.tools,
-    key = opts.key,
-    base_url = opts.base_url,
-    timeout = opts.timeout,
-    idle_timeout = opts.idle_timeout,
-    proxy = opts.proxy,
-    deps = deps,
-    on_event = opts.on_event,
-  }
+  -- 整张 opts 浅拷贝过去，而不是手写白名单。
+  --
+  -- 之前这里是显式 11 个字段的 request 表，把 loop 从设置读出来并传下来的
+  -- max_tokens（max_output_tokens）、reasoning_effort、extra_body 全漏掉了：
+  -- 上层传了、设置里也写了，api 实现（anthropic / google / wire）里也都写了对应的
+  -- 字段逻辑，但到他们手里 opts.max_tokens 永远是 nil —— 设置对请求体等于没生效
+  -- （"reasoning_effort 一直没发出去"、"max_tokens 发不出去"那两条就是这么来的）。
+  -- 白名单每加一个请求字段就得改一次，漏一次就静默失效；改成透传，协议实现各取所需。
+  local request = {}
+  for key, value in pairs(opts) do request[key] = value end
+  request.model = model
+  request.deps = deps
+  request.on_event = opts.on_event
   return api.stream(request)
 end
 
