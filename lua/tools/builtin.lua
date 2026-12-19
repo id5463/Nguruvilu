@@ -227,6 +227,26 @@ function M.all()
     })
   if read_image then out[#out + 1] = read_image end
 
+  -- 翻这段对话的原始记录：压缩/剪枝只改当前视图，原文都在会话文件里。
+  local history = from("history", "history",
+    "翻这段对话的原始记录（含被压缩/剪枝掉的旧消息，原文一直在会话文件里）。默认读最近窗口；grep 按子串找被压掉的细节（tool 输出/命令/路径）；at+offset+chars 分片读一条长消息（比如被剪掉的 tool 输出中间段）。每条会标出它在你当前视图里是 当前可见 / 已剪短 / 已被压缩或省略。",
+    {
+      type = "object",
+      properties = {
+        grep = { type = "string", description = "按子串找（整条记录：正文/命令/路径/工具名）" },
+        from = { type = "integer", description = "从第几条开始（原始消息序号，1-based；默认 1）" },
+        count = { type = "integer", description = "读几条（默认 12，最多 50）" },
+        around = { type = "string", description = "以这条消息为中心：消息序号（写成数字）或消息 id / tool_call_id" },
+        radius = { type = "integer", description = "around 的前后条数（默认 3）" },
+        max_chars = { type = "integer", description = "每条正文最多显示多少字符（默认 1200）" },
+        full = { type = "boolean", description = "true=尽量不截断（仍受总输出预算 24000 字符限制）" },
+        at = { type = "integer", description = "只看第 N 条消息（配合 offset/chars 分片读）" },
+        offset = { type = "integer", description = "与 at 连用：正文里从第几个字节开始（0-based，默认 0）" },
+        chars = { type = "integer", description = "与 at 连用：读多少字节（默认 4000，最大 20000）" },
+      },
+    })
+  if history then out[#out + 1] = history end
+
   return out
 end
 
