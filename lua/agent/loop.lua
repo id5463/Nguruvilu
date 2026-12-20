@@ -364,6 +364,13 @@ local function step(opts, schemas)
   if type(turn.partial_id) == "string" then batch[1].turn = turn.partial_id end
   -- 停掉时给每个调用补一条"没跑"的结果，历史才闭合。
   if stop or #calls == 0 then
+    -- 停止（取消 / mission 挂起）时如果连一句正文、一个工具调用都还没产出来，就别落
+    -- 一条空助手消息：它只会变成界面上的空白回复（思考到一半按停止就会这样；桌面
+    -- s1797707528 与服务端 s1797667328 里那些 reasoning 很短/为 0 的"空回复"全是这条路）。
+    -- 有正文就照常落（保留已说出的半截回答），有工具调用也照常落并补"已取消，没有执行"。
+    if stop and #calls == 0 and (turn.text == nil or turn.text:match("^%s*$") ~= nil) then
+      return false, stop
+    end
     for _, call in ipairs(stop and calls or {}) do
       batch[#batch + 1] = message.tool_result(call.id, call.name, "已取消，没有执行")
     end
