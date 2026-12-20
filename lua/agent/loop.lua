@@ -491,30 +491,65 @@ local function fit_messages(opts, messages, estimate, usable, window, window_fro
   for index = 1, n do keep[index] = true end
   local kept, dropped = build(keep)
 
-  -- 第一轮：只丢非保护段
-  local guard = n
+  -- 按"组"丢：带 tool_calls 的 assistant + 紧跟的 tool 结果是一个不可拆的单位。
+  -- 以前逐条丢最早的消息：丢掉 assistant（tool_calls）却留下它的 tool 结果 → 请求体里
+  -- 出现孤立的 role=tool（或 assistant 的调用没有对应结果）→ 网关直接
+  -- HTTP 400 invalid_request_error（服务端 s1797667328 的 compact.fallback dropped=5
+  -- 之后紧跟着 400，正是这种形状）。
+  local function is_calls(msg)
+    return type(msg) == "table" and msg.role == "assistant"
+      and type(msg.tool_calls) == "table" and #msg.tool_calls > 0
+  end
+  local groups = {}
+  do
+    local index = 1
+    while index <= n do
+      local first = index
+      if is_calls(messages[index]) then
+        index = index + 1
+        while index <= n and type(messages[index]) == "table" and messages[index].role == "tool" do
+          index = index + 1
+        end
+      else
+        index = index + 1
+      end
+      groups[#groups + 1] = { first = first, last = index - 1 }
+    end
+  end
+  local function guarded(group)
+    for index = group.first, group.last do
+      if protected[index] then return true end
+    end
+    return false
+  end
+  local function drop_group(group)
+    for index = group.first, group.last do keep[index] = false end
+  end
+
+  -- 第一轮：只丢非保护段（整组丢）
+  local guard = #groups
   while estimate.total(kept) > usable and guard > 0 do
     local victim = nil
-    for index = 1, n do
-      if keep[index] and not protected[index] then victim = index; break end
+    for _, group in ipairs(groups) do
+      if keep[group.first] and not guarded(group) then victim = group; break end
     end
     if not victim then break end
-    keep[victim] = false
+    drop_group(victim)
     guard = guard - 1
     kept, dropped = build(keep)
   end
 
-  -- 第二轮（应急）：连保护段都装不下 → 只留占位 + 任务原话 + 最后一条
+  -- 第二轮（应急）：连保护段都装不下 → 只留占位 + 首组（含 1）+ 尾组（含 n）
   if estimate.total(kept) > usable then
     protected = { [1] = true, [n] = true }
-    guard = n
+    guard = #groups
     while estimate.total(kept) > usable and guard > 0 do
       local victim = nil
-      for index = 2, n - 1 do
-        if keep[index] then victim = index; break end
+      for _, group in ipairs(groups) do
+        if keep[group.first] and not guarded(group) then victim = group; break end
       end
       if not victim then break end
-      keep[victim] = false
+      drop_group(victim)
       guard = guard - 1
       kept, dropped = build(keep)
     end
