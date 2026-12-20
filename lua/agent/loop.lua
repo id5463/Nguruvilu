@@ -129,6 +129,34 @@ local function request_step(opts, schemas, idle_override, effort_override)
     if ok and type(got) == "table" then route = got end
   end
 
+  -- 输出上限再按剩余窗口动态封顶：估算器（字符/4）对代码/LaTeX 会低估，紧贴窗口
+  -- 发请求就是 HTTP 400 invalid_request_error（服务端 s1797667328：预估 697,211 +
+  -- max_output_tokens 302,400 ≈ 999.6k/1M，真实 token 一超就整轮不回复）。
+  -- 估算值乘 1.25 留低估余量、再留 5% 窗口；只在会贴着窗口时才把 max_tokens 压小。
+  local max_tokens = tonumber(get("max_output_tokens"))
+  if max_tokens and max_tokens > 0 then
+    local window = tonumber(get("context_window"))
+    if not (window and window > 0) then
+      local table_mod = package.loaded["window"]
+      if type(table_mod) == "table" and type(table_mod.of) == "function" then
+        local guess = table_mod.of(opts.model or get("model"))
+        if type(guess) == "number" and guess > 0 then window = guess end
+      end
+    end
+    local estimate = package.loaded["compact.estimate"]
+    if window and window > 0 and type(estimate) == "table" and type(estimate.total) == "function" then
+      local used = tonumber(estimate.total(opts.session.messages)) or 0
+      local real = measured[opts.session.id]
+      if type(real) == "number" and real > used then used = real end
+      if used > 0 then
+        local margin = math.max(4096, math.floor(window * 0.05))
+        local cap = math.floor(window - used * 1.25 - margin)
+        if cap < 1024 then cap = 1024 end
+        if max_tokens > cap then max_tokens = cap end
+      end
+    end
+  end
+
   local request = {
     model = opts.model or (route.model ~= "" and route.model) or get("model") or opts.session.model,
     messages = opts.session.messages, system = opts.system_text, tools = schemas,
@@ -141,7 +169,7 @@ local function request_step(opts, schemas, idle_override, effort_override)
     api_name = route.api,
     reasoning_effort = effort_override or get("reasoning_effort"),
     extra_body = get("extra_body"),
-    max_tokens = get("max_output_tokens"),
+    max_tokens = max_tokens,
     timeout = get("llm_timeout_secs"), idle_timeout = idle_override or get("stream_idle_secs"),
     proxy = get("proxy"),
     on_event = on_event,
@@ -542,11 +570,23 @@ local function compact_if_needed(opts)
   local reserve = tonumber(get("max_output_tokens")) or 0
   if reserve < 0 then reserve = 0 end
   reserve = math.min(reserve, math.floor(window / 2))
-  local usable = window - reserve
+  -- 估算器（字符/4）对代码/LaTeX 会低估。只扣 reserve 的话，fit 兜底会刚好贴着
+  -- usable 停下，再把 max_output_tokens 原样发出去：窗口 1M、reserve 302,400、
+  -- tokens 697,211 → 999.6k/1M，真实 token 一超网关就回 HTTP 400 invalid_request_error
+  -- （服务端 s1797667328 从此"长对话不回复"）。这里再留 5% 窗口做安全余量。
+  local margin = math.max(4096, math.floor(window * 0.05))
+  local usable = window - reserve - margin
+  if usable < 1024 then usable = window - reserve end
   if usable < 1024 then usable = window end
 
   local percent = tonumber(get("compact_percent")) or 75
   local line = usable * math.min(percent, 95) / 100
+  -- 策略层的 plan.should 用 window 当分母算触发线（window × percent）。这里把 percent
+  -- 折算成相对 window 的等效值，两层才是同一条线。以前直接传 settings 的 percent：
+  -- 服务端 tokens=697,211、usable=697,600、percent=74 → 循环算 697,211 ≥ 516,224 该压，
+  -- 策略却算 697,211 < 740,000 说"不该压"（reason=占了 697211/1000000（阈值 740000））
+  -- → 直接掉进 fit 硬截断、只丢 5 条，紧贴窗口发请求 → 400。
+  local strategy_percent = (window > 0) and (percent * usable / window) or percent
 
   if tokens < line then return false end
 
@@ -629,7 +669,7 @@ local function compact_if_needed(opts)
       messages = messages,
       tokens = tokens,
       window = window,
-      percent = get("compact_percent"),
+      percent = strategy_percent,
       keep_tokens = tonumber(get("compact_keep_tokens")),
       chunk_tokens = budget,
       message_chars = chars_for(budget),
