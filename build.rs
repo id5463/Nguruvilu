@@ -56,6 +56,12 @@ fn main() {
                 || key.ends_with(".json")
                 || key.ends_with(".md")
                 || key.ends_with(".txt")
+                // KaTeX 的公式字体（woff2/woff/ttf）：不编进去的话，单个 exe 展开的界面
+                // 里公式会掉回系统字体（根号、花体、括号全变形）。
+                || key.ends_with(".woff2")
+                || key.ends_with(".woff")
+                || key.ends_with(".ttf")
+                || key.ends_with(".otf")
         })
         .collect();
 

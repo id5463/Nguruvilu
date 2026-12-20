@@ -1,3 +1,4 @@
+import 'katex/dist/katex.min.css';
 import { createRoot } from 'react-dom/client';
 import App from './app/App';
 import { apply, tokens } from './app/theme';

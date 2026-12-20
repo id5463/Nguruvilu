@@ -36,7 +36,7 @@ function Think({ text }: { text: string }) {
         <span>{k(text.length)} 字</span>
         <span style={S.hint}>{open ? '收起' : '展开'}</span>
       </button>
-      {open ? <div style={S.thinkBody}>{text}</div> : null}
+      {open ? <div style={{ ...S.thinkBody, whiteSpace: 'normal' }}><Markdown text={text} /></div> : null}
     </div>
   );
 }
@@ -128,7 +128,7 @@ export const ChatMessage = memo(function ChatMessage({ message, onBranch }: Chat
   if (user) {
     return (
       <div className="ngu-msg" data-role="user" style={S.wrapUser}>
-        <div style={S.bubble}>{message.text}</div>
+        <div style={S.bubble}><Markdown text={message.text} /></div>
         {message.error ? (
           <div role="alert" style={S.error}>
             {message.error}

@@ -1,4 +1,5 @@
 import { memo, useCallback, useMemo, useState, type CSSProperties, type ReactNode } from 'react'
+import katex from 'katex'
 import { copyText } from '../services/clipboard'
 
 // 组件目录约定不配 .module.css，所以样式走内联；颜色全取 app/theme.ts 写在 :root 上的变量，
@@ -15,6 +16,9 @@ const S: Record<string, CSSProperties> = {
   copy: { font: 'inherit', color: 'inherit', background: 'transparent', border: '1px solid var(--border, #e4e4e7)', borderRadius: 6, padding: '1px 8px', cursor: 'pointer' },
   list: { margin: '0.4em 0', paddingLeft: '1.5em' },
   table: { borderCollapse: 'collapse', fontSize: '0.95em', margin: '0.6em 0' }, cell: { border: '1px solid var(--border, #e4e4e7)', padding: '4px 10px' },
+  // KaTeX 的行内公式自带 display:inline-block，不需要额外外边距；块级公式横向可滚（宽矩阵/长推导）。
+  mathInline: { display: 'inline', padding: '0 0.05em' },
+  mathBlock: { display: 'block', margin: '0.7em 0', overflowX: 'auto', overflowY: 'hidden', maxWidth: '100%' },
 }
 
 const H_SIZE = ['', '1.5em', '1.3em', '1.15em', '1.05em', '1em', '0.95em']; type Align = 'left' | 'center' | 'right'
@@ -22,6 +26,7 @@ type Item = { depth: number; ordered: boolean; start: number; text: string }
 type Group = { depth: number; ordered: boolean; start: number; items: Item[] }
 type Block = { t: 'code'; lang: string; code: string } | { t: 'h'; level: number; text: string } | { t: 'p'; text: string }
   | { t: 'hr' } | { t: 'list'; items: Item[] } | { t: 'table'; head: string[]; align: Align[]; rows: string[][] }
+  | { t: 'math'; tex: string; display: boolean }
 
 const FENCE = /^\s{0,3}(`{3,}|~{3,})\s*(\S*)/
 const HEADING = /^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/
@@ -29,8 +34,36 @@ const HR = /^\s{0,3}(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})$/
 const ITEM = /^(\s*)(?:[-*+]|(\d{1,9})[.)])\s+(.*)$/
 const SEP = /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/
 const LINK = /^\[([^\]]*)\]\(\s*([^\s()]*(?:\([^()\s]*\)[^\s()]*)*)\s*\)/
-const ESCAPABLE = /[\\`*_{}[\]()#+\-.!>|~]/
+const ESCAPABLE = /[\\`*_{}\[\]()#+\-.!>|~$]/
+// 块级 LaTeX：行首 `$$`（可跨多行到 `$$`）或 `\[` … `\]`（常见于 ChatGPT/LaTeX 输出）。
+const MATH_DOLLAR = /^\s{0,3}\$\$/
+const MATH_BRACKET = /^\s{0,3}\\\[/
 const startsBlock = (l: string) => FENCE.test(l) || HEADING.test(l) || HR.test(l) || ITEM.test(l)
+  || MATH_DOLLAR.test(l) || MATH_BRACKET.test(l)
+
+/** 把 `$$…$$` / `\[…\]` 夹住的整段数学文本收成一个块；没闭合返回 null（当普通段落处理）。 */
+function mathBlock(L: string[], i: number): { block: Block; next: number } | null {
+  const line = L[i]
+  const display = MATH_DOLLAR.test(line)
+  const open = display ? '$$' : '\\['
+  const close = display ? '$$' : '\\]'
+  const start = line.indexOf(open)
+  const rest = line.slice(start + open.length)
+  const same = rest.indexOf(close)
+  if (same >= 0) return { block: { t: 'math', tex: rest.slice(0, same), display: true }, next: i + 1 }
+  const body: string[] = rest.trim() === '' ? [] : [rest]
+  for (let j = i + 1; j < L.length; j++) {
+    const at = L[j].indexOf(close)
+    if (at >= 0) {
+      const before = L[j].slice(0, at)
+      if (before.trim() !== '') body.push(before)
+      if (body.join('').trim() === '') return null
+      return { block: { t: 'math', tex: body.join('\n'), display: true }, next: j + 1 }
+    }
+    body.push(L[j])
+  }
+  return null
+}
 
 function cells(line: string): string[] {
   let s = line.trim()
@@ -44,6 +77,7 @@ function parse(src: string): Block[] {
   const out: Block[] = []
   for (let i = 0; i < L.length; ) {
     const f = FENCE.exec(L[i]), h = HEADING.exec(L[i])
+    const mb = (MATH_DOLLAR.test(L[i]) || MATH_BRACKET.test(L[i])) ? mathBlock(L, i) : null
     if (!L[i].trim()) i++
     else if (f) {
       const close = new RegExp('^\\s{0,3}' + f[1][0] + '{' + f[1].length + ',}\\s*$')
@@ -51,7 +85,8 @@ function parse(src: string): Block[] {
       for (i++; i < L.length && !close.test(L[i]); i++) code.push(L[i])
       out.push({ t: 'code', lang: f[2], code: code.join('\n') })
       i++
-    } else if (h) { out.push({ t: 'h', level: h[1].length, text: h[2] }); i++ }
+    } else if (mb) { out.push(mb.block); i = mb.next }
+    else if (h) { out.push({ t: 'h', level: h[1].length, text: h[2] }); i++ }
     else if (HR.test(L[i])) { out.push({ t: 'hr' }); i++ }
     else if (L[i].includes('|') && SEP.test(L[i + 1] ?? '')) {
       const head = cells(L[i])
@@ -80,6 +115,28 @@ function parse(src: string): Block[] {
   return out
 }
 
+// KaTeX 输出的是 HTML 字符串（自带 MathML 供读屏/复制用）。trust 保持默认 false：
+// \href / \htmlClass 这类会生成可点链接或任意属性的命令一律不执行；语法错误时
+// throwOnError:false 让 KaTeX 把原始 TeX 标红显示，不会整条消息崩掉。
+function MathTex({ tex, display }: { tex: string; display: boolean }) {
+  const html = useMemo(() => {
+    try {
+      return katex.renderToString(tex, { displayMode: display, throwOnError: false, strict: 'ignore', trust: false })
+    } catch {
+      return ''
+    }
+  }, [tex, display])
+  if (html === '') return <span>{display ? `$$${tex}$$` : `$${tex}$`}</span>
+  return (
+    <span
+      className={display ? 'ngu-math ngu-math-block' : 'ngu-math'}
+      style={display ? S.mathBlock : S.mathInline}
+      // eslint-disable-next-line react/no-danger -- 来源是 KaTeX 的输出，trust:false 下不允许任意属性/链接
+      dangerouslySetInnerHTML={{ __html: html }}
+    />
+  )
+}
+
 // href 是这里唯一能把外部字符串变成"点了去别处"的地方，所以只放行 http/https/mailto/相对路径；
 // javascript:/data:/vbscript: 一律降级成纯文字，不进 DOM。
 const hrefOk = (url: string) => !/^(javascript|vbscript|data|file):/i.test(url.trim().replace(/[\u0000-\u0020]/g, ''))
@@ -91,6 +148,39 @@ function inline(text: string, kp: string, depth = 0): ReactNode[] {
   const put = (node: ReactNode) => { if (buf) out.push(buf); buf = ''; out.push(node) }
   while (i < text.length) {
     const c = text[i]
+    // LaTeX 行内/显示公式：\(…\)、\[…\]、$…$、$$…$$。
+    // 必须在 `\` 转义与 `*`/`_` 强调之前认出来，否则 x_1、\frac 里的符号先被 markdown 吃掉。
+    if (c === '\\' && (text[i + 1] === '(' || text[i + 1] === '[')) {
+      const close = text[i + 1] === '(' ? '\\)' : '\\]'
+      const end = text.indexOf(close, i + 2)
+      if (end > i + 2) {
+        put(<MathTex key={key()} tex={text.slice(i + 2, end)} display={text[i + 1] === '['} />)
+        i = end + 2
+        continue
+      }
+    }
+    if (c === '$') {
+      if (text[i + 1] === '$') {
+        const end = text.indexOf('$$', i + 2)
+        if (end > i + 2) {
+          put(<MathTex key={key()} tex={text.slice(i + 2, end)} display />)
+          i = end + 2
+          continue
+        }
+      } else if (text[i + 1] !== undefined && !/\s/.test(text[i + 1] ?? '')) {
+        // 行内 $…$：只认同一行内、两边不贴空白的闭合；闭合 $ 后面不能紧跟数字，
+        // 否则 "$5 和 $10" 会被当成公式（典型货币误判）。
+        const stop = text.indexOf('\n', i + 1) < 0 ? text.length : text.indexOf('\n', i + 1)
+        let j = i + 1
+        while (j < stop && text[j] !== '$') j++
+        const tex = text.slice(i + 1, j)
+        if (j < stop && j > i + 1 && !/\s$/.test(tex) && !/[0-9]/.test(text[j + 1] ?? '')) {
+          put(<MathTex key={key()} tex={tex} display={false} />)
+          i = j + 1
+          continue
+        }
+      }
+    }
     if (c === '\\' && ESCAPABLE.test(text[i + 1] ?? '')) { buf += text[i + 1]; i += 2; continue }
     if (c === '\n') { put(<br key={key()} />); i++; continue }
     if (c === '`') {
@@ -153,6 +243,7 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
 }
 
 function BlockView({ b }: { b: Block }) {
+  if (b.t === 'math') return <MathTex tex={b.tex} display={b.display} />
   if (b.t === 'code') return <CodeBlock lang={b.lang} code={b.code} />
   if (b.t === 'h') {
     const Tag = ('h' + b.level) as 'h1'
