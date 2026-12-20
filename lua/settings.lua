@@ -81,9 +81,6 @@ local DEFAULTS = {
   -- 请求失败（空等/断流/连接/429/5xx）自动重试几次：只在"一个字都没收到"时重试，
   -- 重试时空闲超时按 (base*(attempt+1)) 放大（30 → 60 → 120s）。0 = 不重试。
   llm_retry_times = 2,
-  -- 只有思考帧、超过这么多秒没有任何正文/工具调用 → 判为"没有进行"，主动中止这条流并
-  -- 走"空正文"重试（stream_idle_secs 只管"有没有任何数据"，一直吐思考就永远不会触发它）。0 = 不启用。
-  thinking_only_secs = 300,
   mcp_timeout_secs = 60,
   plugin_timeout_secs = 600,
   job_wait_secs = 30,

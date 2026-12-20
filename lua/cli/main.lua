@@ -667,7 +667,7 @@ local EDITABLE = {
   delegate_cli = true,
   mcp_timeout_secs = true, plugin_timeout_secs = true, job_wait_secs = true,
   download_timeout_secs = true, pack_copy_timeout_secs = true,
-  stream_idle_secs = true, llm_retry_times = true, thinking_only_secs = true, network = true, search = true,
+  stream_idle_secs = true, llm_retry_times = true, network = true, search = true,
   session_list_count = true, session_open_radius = true,
   -- 提供方目录与路由：形状是表，界面要能整块写
   providers = true, route = true,
