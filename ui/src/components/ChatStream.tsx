@@ -12,6 +12,8 @@ export type ChatStreamProps = {
   /** 当前会话启用了哪些包（消息级插槽也按它过滤）。 */
   packs?: string[];
   onBranch?: (messageId: string) => void;
+  /** 从这里分支：新建独立会话（到这条消息为止）；缺省不显示按钮。 */
+  onFork?: (messageId: string) => void;
   /** 这个会话一共多少条、已加载多少条。两者不等就在顶部提示"还能往上看"。 */
   total?: number;
   loaded?: number;
@@ -95,6 +97,7 @@ export default function ChatStream({
   session,
   packs,
   onBranch,
+  onFork,
   total = 0,
   loaded = 0,
   onLoadOlder,
@@ -203,7 +206,7 @@ export default function ChatStream({
                   containIntrinsicSize: '120px',
                 }}
               >
-                <ChatMessage message={message} onBranch={onBranch ?? NOOP} />
+                <ChatMessage message={message} onBranch={onBranch ?? NOOP} onFork={onFork} />
                 <Slot
                   name="message.actions"
                   ctx={{

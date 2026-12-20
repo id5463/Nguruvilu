@@ -149,3 +149,19 @@ export async function cancel(session: string): Promise<void> {
   // 只放在请求体里的话，转发那一层看不到（它按路径分派）。
   await post(`${CANCEL_PATH}?session=${encodeURIComponent(session)}`, { session })
 }
+
+/**
+ * 从某条消息处开一条**独立的新对话**（不是同一文件里的兄弟分支）：
+ * 新 session id + 新 jsonl（只复制到这条消息为止的历史），旧会话文件不动，
+ * 新会话不继承旧会话的会话级设置（sessions/<旧>/settings.json 里的 packs 等）。
+ */
+export async function forkSession(session: string, at: string): Promise<{ session: string }> {
+  requiredId('forkSession', session)
+  requiredId('forkSession', at)
+  const body = await post('/api/fork', { session, at })
+  const record = body as { ok?: boolean; session?: string; error?: string }
+  if (record?.ok !== true || typeof record.session !== 'string' || record.session === '') {
+    throw new Error(`forkSession 失败：${record?.error ?? JSON.stringify(body)?.slice(0, 200)}`)
+  }
+  return { session: record.session }
+}

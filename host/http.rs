@@ -863,6 +863,45 @@ fn answer(
         return write_response(stream, 200, "application/json; charset=utf-8", reply.into_bytes());
     }
 
+    // 会话分支：从某条消息处复制出一个**新的独立会话**（新 jsonl 文件；旧文件不动；
+    // 不继承 sessions/<旧>/settings.json 里的 packs/设置；只复制到此条为止的消息）。
+    // 与 /api/shell/new 同理，入口与工作进程都能处理（都看得见同一个 home）。
+    if path.split('?').next() == Some("/api/fork") && method == "POST" {
+        let text = String::from_utf8_lossy(&body).to_string();
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+        let session = parsed.get("session").and_then(|v| v.as_str()).unwrap_or("");
+        let at = parsed.get("at").and_then(|v| v.as_str()).unwrap_or("");
+        let home = crate::home_dir().to_string_lossy().to_string();
+        let reply = match crate::session_fork::fork(&home, session, at) {
+            Ok(forked) => {
+                // 新会话文件刚落盘：让会话清单快点推出来（壳的侧栏才会出现这一条）。
+                // 入口进程自己置脏位；工作进程 POST 给入口（它继承的 NGU_ENTRY_URL）。
+                let worker_mode = std::env::var("NGU_WORKER").map(|v| v == "1").unwrap_or(false);
+                if worker_mode {
+                    if let Ok(entry) = std::env::var("NGU_ENTRY_URL") {
+                        if !entry.is_empty() {
+                            let _ = reqwest::blocking::Client::builder()
+                                .timeout(std::time::Duration::from_millis(1500))
+                                .build()
+                                .and_then(|client| {
+                                    client
+                                        .post(format!("{entry}/api/internal/changed"))
+                                        .header("content-type", "application/json")
+                                        .body("{}")
+                                        .send()
+                                });
+                        }
+                    }
+                } else {
+                    SESSIONS_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                serde_json::json!({ "ok": true, "session": forked.id, "messages": forked.messages }).to_string()
+            }
+            Err(why) => serde_json::json!({ "ok": false, "error": format!("{why:#}") }).to_string(),
+        };
+        return write_response(stream, 200, "application/json; charset=utf-8", reply.into_bytes());
+    }
+
     // 子代理的日志（delegate 写在 <home>/delegate/<name>.log）。
     // 界面展开一个子代理时读它 —— 那就是那个子代理自己的对话。
     if path.split('?').next() == Some("/api/log") {

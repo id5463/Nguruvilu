@@ -9,6 +9,8 @@ export type ChatMessageProps = {
   message: Msg;
   /** 参数是这条消息的 id，由上层决定是「编辑后另开分支」还是「重新生成」。 */
   onBranch: (id: string) => void;
+  /** 从这里分支：开一条独立的新对话（新文件、旧对话不动、不继承本对话的包/设置）；可选，缺省不显示按钮。 */
+  onFork?: (id: string) => void;
 };
 
 /**
@@ -100,7 +102,7 @@ const usageLabel = (u: Usage): string => {
   return u.cached > 0 ? `${base}，缓存命中 ${u.cached}` : base;
 };
 
-export const ChatMessage = memo(function ChatMessage({ message, onBranch }: ChatMessageProps) {
+export const ChatMessage = memo(function ChatMessage({ message, onBranch, onFork }: ChatMessageProps) {
   // 流式思考时正文还没开始，默认展开更好读；历史消息（已有正文）默认折叠。
   const user = message.role === 'user';
   const thinking = typeof message.thinking === 'string' ? message.thinking : '';
@@ -122,6 +124,15 @@ export const ChatMessage = memo(function ChatMessage({ message, onBranch }: Chat
       <Button kind="ghost" onClick={() => onBranch(message.id)} title="删掉这条及其之后，并把用户那句话重新发一遍">
         从这里重写
       </Button>
+      {onFork && /^m-/.test(message.id) ? (
+        <Button
+          kind="ghost"
+          onClick={() => onFork(message.id)}
+          title="从这里分支：新开一条独立对话，只保留到此条为止的消息；新文件、旧对话不动、不继承本对话的包/设置"
+        >
+          分支
+        </Button>
+      ) : null}
     </div>
   );
 

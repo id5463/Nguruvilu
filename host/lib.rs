@@ -18,6 +18,7 @@ pub mod procs;
 pub mod registry;
 pub mod worker;
 pub mod session_read;
+pub mod session_fork;
 pub mod sq;
 #[cfg(feature = "gui")]
 pub mod window;

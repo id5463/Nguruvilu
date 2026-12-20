@@ -6,7 +6,7 @@ import Layout from '../components/Layout';
 import { Sidebar } from '../components/Sidebar';
 import ChatStream from '../components/ChatStream';
 import Composer from '../components/Composer';
-import { base, cancel, openSession, prompt, sessions as listSessions } from '../services/api';
+import { base, cancel, forkSession, openSession, prompt, sessions as listSessions } from '../services/api';
 import { connect } from '../services/sse';
 import type { LinkState } from '../services/sse';
 import { initial, reduce as applyEvent } from '../services/events';
@@ -481,6 +481,21 @@ export function App() {
     }
   }, [state.messages, fail]);
 
+  // 从这里分支 = 新建一条独立对话（新 session id + 新 sessions/<新id>.jsonl；旧对话一个字节不改；
+  // 不继承旧会话的 sessions/<旧id>/settings.json（packs/模型覆盖等））。只把此条消息为止的历史
+  // 复制进新文件（内核 /api/fork 处理）；完成后把壳/窗口整页切到新会话（壳启动时认 #s=<id>）。
+  const fork = useCallback((id: string) => {
+    const from = active.current;
+    if (from === '') return;
+    forkSession(from, id)
+      .then((ack) => {
+        const target = `/#s=${encodeURIComponent(ack.session)}`;
+        const top = window.top ?? window;
+        top.location.href = target;
+      })
+      .catch(fail);
+  }, [fail]);
+
   // 要更早的：每次都按"已加载 + 40"整段重取，而不是拼接 —— 拼接要先对齐
   // 两条数据的边界，而边界在压缩之后本来就不直观。
   const loadOlder = useCallback(() => {
@@ -626,6 +641,7 @@ export function App() {
             messages={visible(state.messages)}
             running={state.running}
             onBranch={cut}
+            onFork={fork}
             total={window_.total}
             loaded={window_.loaded}
             onLoadOlder={loadOlder}
