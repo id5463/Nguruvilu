@@ -75,9 +75,14 @@ end
 
 local function request_step(opts, schemas, idle_override, effort_override)
   local turn = { parts = {}, calls = {}, usage = {} }
-  -- 这一轮有没有任何正文/思考/工具调用真的到了：请求重试只在"一个字都没收到"
-  -- 时做，否则界面/历史会出现重复的流式正文。
-  local got_frame = false
+  -- 这一轮有没有"给出过东西"（正文或工具调用）：请求重试只在还没有可见产出时做，
+  -- 否则界面/历史会出现重复的正文。
+  --
+  -- 思考帧不算产出：思考到一半连接被掐（peer closed connection / TLS unexpected-eof /
+  -- stream stalled）时，会话里还没写任何 assistant 消息，重发一次既不会重复显示，
+  -- 也不会污染历史。以前把思考也算"收到过帧"，于是一次中途断流就把整轮判死（桌面
+  -- s1797707528：思考 547 字截在半句，随后 agent.run: 第 33 步请求失败 … unexpected-eof）。
+  local got_output = false
   -- 流式正文也落盘：事件驱动，每攒够 ~400 字符写一条 partial 记录（同一 turn 的
   -- 最终 assistant 消息一到就作废）。这样切走再切回来/刷新能看见正在吐的那段。
   local partial_id = ("p%d-%d"):format(os.time(), math.random(100000, 999999))
@@ -91,7 +96,7 @@ local function request_step(opts, schemas, idle_override, effort_override)
     -- 先看停再看内容：按下停止之后到的那一帧不该再进历史。
     if stopping(opts) then return nil, "stop" end
     local kind = event.kind
-    if kind == "text" or kind == "thinking" or kind == "tool_call" then got_frame = true end
+    if kind == "text" or kind == "tool_call" then got_output = true end
     if kind == "text" then
       turn.parts[#turn.parts + 1] = event.delta
       queued = queued + #(event.delta or "")
@@ -162,7 +167,7 @@ local function request_step(opts, schemas, idle_override, effort_override)
 
   -- 契约 5.5 的第二个参数和 api 实现读的 opts.on_event 都要接上。
   local summary, err = opts.llm.stream(request, on_event)
-  if summary == nil then return nil, err, got_frame end
+  if summary == nil then return nil, err, got_output end
   if #turn.calls == 0 and type(summary.tool_calls) == "table" then turn.calls = summary.tool_calls end
   if #turn.parts == 0 and type(summary.text) == "string" then turn.parts[1] = summary.text end
   -- 流里报过 usage 就用那片；收尾那份只在流里一个都没有时兜底，否则成本翻倍。
@@ -243,7 +248,8 @@ local function transient_llm_error(err)
   local text = tostring(err or ""):lower()
   for _, needle in ipairs({
     "no response within", "stream stalled", "timeout", "timed out",
-    "connection", "reset", "broken pipe", "unexpected eof", "temporarily",
+    "connection", "reset", "broken pipe", "unexpected eof", "unexpected-eof",
+    "peer closed", "close_notify", "decoding response body", "temporarily",
     "try again", "overloaded", "too many requests", "rate limit",
     "http 429", "http 500", "http 502", "http 503", "http 504", "bad gateway",
     "service unavailable",
@@ -278,16 +284,16 @@ local function step(opts, schemas)
   local retries = math.max(0, math.min(6, math.floor(tonumber(opts.get("llm_retry_times")) or 2)))
   local base_idle = tonumber(opts.get("stream_idle_secs"))
   local base_effort = opts.get("reasoning_effort")
-  local turn, err, got_frame, stop
+  local turn, err, got_output, stop
   local attempt = 0
   local effort_override = nil
   while true do
-    turn, err, got_frame = request_step(opts, schemas,
+    turn, err, got_output = request_step(opts, schemas,
       attempt > 0 and retry_idle_seconds(base_idle, attempt) or nil, effort_override)
     stop = stopping(opts)
     if stop then break end
     if turn == nil then
-      if attempt >= retries or got_frame or not transient_llm_error(err) then break end
+      if attempt >= retries or got_output or not transient_llm_error(err) then break end
       attempt = attempt + 1
       local wait_ms = 1000 * attempt
       emit(opts, { ev = "llm.retry", attempt = attempt, reason = tostring(err),
