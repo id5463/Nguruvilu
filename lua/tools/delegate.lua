@@ -147,14 +147,23 @@ local function provider_ok(provider)
   return false
 end
 
--- 按 job / session / name / id 在索引里找一条记录（兼容"名字写在 session 参数里"）。
+-- 按任意一个句柄在索引里找"最新的"那条记录：
+--   id / name / session / job 四个参数里任意一个，和记录的 id / name / job 任意一个相等都认。
+-- 以前从前往后返回第一条：delegate { session = "cleanup", task = … } 续聊后索引里有两条
+-- cleanup（job-232 已结束、job-237 刚起），delegate_check { id = "cleanup" } 总是命中旧的
+-- job-232 → 模型看到"已结束"就以为新任务也完了。现在从后往前找，永远拿最新一条。
 local function find_record(args, doc)
-  local want_job, want_s, want_name, want_id = trim(args.job), trim(args.session), trim(args.name), trim(args.id)
-  if want_id == "" then want_id = want_name end
-  for _, r in ipairs(doc.records) do
-    if want_job ~= "" and r.job == want_job then return r end
-    if want_s ~= "" and (r.id == want_s or r.name == want_s) then return r end
-    if want_id ~= "" and (r.id == want_id or r.name == want_id) then return r end
+  local handles = {}
+  for _, key in ipairs({ "id", "name", "session", "job" }) do
+    local want = trim(args[key])
+    if want ~= "" then handles[#handles + 1] = want end
+  end
+  if #handles == 0 then return nil end
+  for index = #doc.records, 1, -1 do
+    local r = doc.records[index]
+    for _, want in ipairs(handles) do
+      if r.id == want or r.name == want or r.job == want then return r end
+    end
   end
   return nil
 end
@@ -172,19 +181,12 @@ local function command_of(spec)
   return table.concat(parts, " ")
 end
 
--- 从日志里认出一个事件行。
-local function events_of(text)
-  local out = {}
-  for line in (text or ""):gmatch("[^\n]+") do
-    local trimmed = line:match("^%s*(.-)%s*$")
-    if trimmed:sub(1, 1) == "{" then
-      local ok, decoded = pcall(host.json_decode, trimmed)
-      if ok and type(decoded) == "table" and type(decoded.ev) == "string" then
-        out[#out + 1] = decoded
-      end
-    end
-  end
-  return out
+-- 日志尾段读取/解析（只读尾部、跳过 thinking）：见 tools/jobread.lua。
+local function jobread_module()
+  local found = package.loaded["tools.jobread"]
+  if type(found) == "table" then return found end
+  local ok, loaded = pcall(require, "tools.jobread")
+  return ok and type(loaded) == "table" and loaded or nil
 end
 
 -- 老 delegate/ 目录里的日志/task/指针只留最近 keep 个（新日志都在 jobs/ 下）。
@@ -301,6 +303,8 @@ function M.delegate(args)
   local command = command_of(spec) .. " < " .. shell_quote(taskfile)
   local okj, started, start_err = pcall(jobs.start, {
     command = command, cwd = cwd, env = spec.env, notify = true, session = session_now(),
+    -- 结算回传时用这个短标签（"子代理「cleanup」完成，退出码 0"），而不是一串带引号的启动命令。
+    label = "子代理「" .. child_id .. "」",
   })
   if not okj then return "起不来子代理作业：" .. tostring(started) end
   if not started then return "起不来子代理作业：" .. tostring(start_err) end
@@ -317,12 +321,10 @@ function M.delegate(args)
   local saved, save_err = save_index(doc)
 
   local lines = {
-    ("已派出子代理 #%d（会话 %s）"):format(n, child_id),
-    ("job：%s（后台跑，完成会自动回传到这个对话）"):format(job_id),
-    ("日志：%s"):format(job_log(job_id)),
+    ("已派出子代理「%s」（之后统一用 id=%s；job=%s；第 %d 次派出）"):format(child_id, child_id, job_id, n),
     ("模型：%s"):format((sub_provider and (sub_provider .. "/") or "") .. (sub_model or "（跟全局设置）")),
-    ("看进度：delegate_check { job = \"" .. job_id .. "\" }；清单：delegate_list；停：job_kill { id = \"" .. job_id .. "\" }"),
-    ("再派一个任务给它（续传）：delegate { session = \"" .. child_id .. "\", task = \"…\" }"),
+    ("完成会自动回传；看进度：delegate_check { id = \"" .. child_id .. "\" }；清单：delegate_list；停：job_kill { id = \"" .. job_id .. "\" }"),
+    ("续聊同一只：delegate { session = \"" .. child_id .. "\", task = \"…\" }"),
   }
   if not saved then
     lines[#lines + 1] = ("注意：索引没写进去（%s）—— delegate_list 暂时看不到这条；直接用上面的 job / 会话 id。"):format(tostring(save_err))
@@ -330,20 +332,30 @@ function M.delegate(args)
   return table.concat(lines, "\n")
 end
 
---- 读一个子代理的进度：是否结束、退出码、调了几次工具、它最后说了什么。
---- 参数 `{ job, session, name, id, log, tail }` 任意一个能定位就行。
+--- 读一个子代理的进度：是否结束、退出码、尾段的工具活动、它最后说了什么。
+--- 参数只需一个句柄（填进 id）：delegate 返回的 name，或 job 号（job-232）；
+--- job / session / name / log 四个老参数也兼容（任意一个能定位就行）。
+--- 只读日志尾段 1MB（跳过 thinking 行，不解 JSON）：60MB 的老日志也是毫秒级。
 function M.delegate_check(args)
   args = type(args) == "table" and args or {}
   local doc = load_index()
   local rec = find_record(args, doc)
   local job = trim(args.job)
   local log = trim(args.log)
-  if job == "" and rec and type(rec.job) == "string" and rec.job ~= "" then job = rec.job end
+  if rec and type(rec.job) == "string" and rec.job ~= "" and job == "" then job = rec.job end
+  -- 只有 id/name/session 且值像 job 号：也当 job 用（find_record 已按 job 匹配过）。
+  if job == "" then
+    local key = trim(args.id)
+    if key == "" then key = trim(args.session) end
+    if key == "" then key = trim(args.name) end
+    if key:match("^job%-%d+$") then job = key end
+  end
   if log == "" and job ~= "" then log = job_log(job) end
   if log == "" then
     -- 老路径：<home>/delegate/<id>.json 指针，或按文件名找含 id 的最新日志
     local session = trim(args.session)
     if session == "" then session = trim(args.id) end
+    if session == "" then session = trim(args.name) end
     if session ~= "" then
       local pointer = host.fs.read(home_dir() .. "/delegate/" .. session .. ".json")
       if type(pointer) == "string" then
@@ -363,7 +375,7 @@ function M.delegate_check(args)
     end
   end
   if log == "" then
-    return "要给 job / session / name / id / log 里任意一个（delegate_list 能看清单）。"
+    return "要给一个句柄：把 delegate 返回的 name（或 job 号，如 job-232）填进 id（delegate_list 能看清单）。"
   end
 
   local jobs = module("tools.jobs")
@@ -374,46 +386,43 @@ function M.delegate_check(args)
   end
 
   local head = rec
-    and ("子代理 #%s（%s，会话 %s，job %s）"):format(tostring(rec.n or "?"), tostring(rec.name or rec.id), tostring(rec.id), tostring(rec.job or job))
+    and ("子代理 #%s「%s」（会话 %s，job %s）"):format(tostring(rec.n or "?"), tostring(rec.name or rec.id), tostring(rec.id), tostring(rec.job or job))
     or ("子代理（job %s）"):format(job ~= "" and job or "?")
 
-  local body = host.fs.read(log)
-  if type(body) ~= "string" then return ("读不了 %s"):format(log) end
-  local events = events_of(body)
-  local tail = tonumber(args.tail) or 1200
+  local jr = jobread_module()
+  if not jr then return "内核里缺 tools.jobread，读不了日志尾段。" end
+  local sum, err = jr.summary(log, { bytes = 1024 * 1024 })
+  if not sum then return ("读不了 %s：%s"):format(log, tostring(err)) end
 
-  if #events == 0 then
-    local raw = tostring(body or "")
-    if #raw > tail then raw = "…" .. text_util.tail(raw, tail) end
-    if exit ~= nil then
-      return head .. ("\n进度：已结束（退出码 %s）\n日志末尾：\n%s"):format(tostring(exit), raw ~= "" and raw or "（空）")
-    end
-    return head .. ("\n%s 里还没有事件（可能刚起来）；日志路径：%s"):format(log, log)
-  end
-
-  local done, failure, texts, tools, session = false, nil, {}, 0, nil
-  for _, event in ipairs(events) do
-    if event.ev == "session.start" then session = event.session end
-    if event.ev == "text" and type(event.delta) == "string" then texts[#texts + 1] = event.delta end
-    if event.ev == "tool.start" then tools = tools + 1 end
-    if event.ev == "session.end" or event.ev == "turn.end" then done = true end
-    if event.ev == "error" then failure = tostring(event.message or "错误") end
-  end
-  local finished = done or exit ~= nil
-
-  local answer = table.concat(texts)
-  if #answer > tail then answer = "…" .. text_util.tail(answer, tail) end
+  local tail = math.tointeger(tonumber(args.tail)) or 1200
+  if tail < 200 then tail = 200 end
+  if tail > 8000 then tail = 8000 end
+  local finished = sum.done or exit ~= nil
 
   local lines = {
     head,
-    ("进度：%s"):format(finished and (exit ~= nil and ("已结束（退出码 %s）"):format(tostring(exit)) or "已结束") or "还在跑"),
-    ("会话：%s"):format(tostring(session or (rec and rec.id) or args.session or "?")),
-    ("工具调用：%d 次，事件 %d 条"):format(tools, #events),
+    ("进度：%s"):format(finished
+      and (exit ~= nil and ("已结束（退出码 %s）"):format(tostring(exit)) or "已结束")
+      or "还在跑（只读了日志尾段 1MB）"),
+    ("会话：%s"):format(tostring(sum.session or (rec and rec.id) or args.session or args.id or "?")),
   }
-  if failure then lines[#lines + 1] = ("失败：%s"):format(failure) end
-  if answer ~= "" then
-    lines[#lines + 1] = "它说的话（末尾）："
+  local recent = ("尾段里：工具调用 %d 次"):format(sum.tools)
+  if sum.last_tool then recent = recent .. ("，最近的工具 %s"):format(tostring(sum.last_tool)) end
+  if sum.steps ~= nil then
+    recent = recent .. ("；最近一轮 %s 步 / %s 次工具"):format(tostring(sum.steps), tostring(sum.calls))
+  end
+  if sum.thinking > 0 and sum.answer == "" then
+    recent = recent .. ("；尾段只有思考事件 %d 条（还没正文）"):format(sum.thinking)
+  end
+  lines[#lines + 1] = recent
+  if sum.failure then lines[#lines + 1] = ("失败：%s"):format(sum.failure) end
+  if sum.answer ~= "" then
+    local answer = sum.answer
+    if #answer > tail then answer = "…" .. text_util.tail(answer, tail) end
+    lines[#lines + 1] = "它最后的回答（末尾）："
     lines[#lines + 1] = answer
+  elseif not finished then
+    lines[#lines + 1] = "还没有正文；等自动回传，或稍后再 delegate_check。"
   end
   return table.concat(lines, "\n")
 end
@@ -467,7 +476,7 @@ function M.delegate_list(args)
       tostring(os.date("%m-%d %H:%M", tonumber(r.started_at) or os.time())))
     lines[#lines + 1] = "    任务：" .. clip(r.task or "", 100)
   end
-  return ("这个对话派过 %d 个子代理（%d 个还在跑）：\n%s"):format(#rows, running, table.concat(lines, "\n"))
+  return ("这个对话派过 %d 个子代理（%d 个还在跑）：\n%s\n（看某一只的进度/最后回答：delegate_check { id = \"<name>\" }）"):format(#rows, running, table.concat(lines, "\n"))
 end
 
 M.prune_logs = prune_legacy_logs

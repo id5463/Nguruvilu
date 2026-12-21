@@ -6,7 +6,10 @@ import Layout from '../components/Layout';
 import { Sidebar } from '../components/Sidebar';
 import ChatStream from '../components/ChatStream';
 import Composer from '../components/Composer';
-import { base, cancel, forkSession, openSession, prompt, sessions as listSessions } from '../services/api';
+import {
+  base, cancel, forkSession, openSession, prompt, sessions as listSessions,
+  listAgents, agentLog, type AgentRow,
+} from '../services/api';
 import { connect } from '../services/sse';
 import type { LinkState } from '../services/sse';
 import { initial, reduce as applyEvent } from '../services/events';
@@ -225,11 +228,32 @@ export function App() {
   const [openAgent, setOpenAgent] = useState('');
   const [logs, setLogs] = useState<Record<string, string>>({});
   const calls = useMemo(() => state.messages.flatMap((m) => m.tools ?? []), [state.messages]);
-  // 子代理：名字里带 delegate / subagent / spawn 的调用。
-  const agents = useMemo(
-    () => calls.filter((c) => /delegate|subagent|agent\.spawn/i.test(c.name ?? '')),
-    [calls],
-  );
+  // 子代理（不是工具调用！）：/api/agents 读 delegate/index.json + jobs/<job>.{meta,exit,log}。
+  // 以前这里是 calls.filter(/delegate|subagent|spawn/)：26 次 delegate_check 被当成 26 个
+  // "子代理"挂在左栏，日志又去 delegate/ 目录找（新版 delegate 跑在 jobs/ 下）→ 永远显示
+  // "（没找到这份日志）"。现在一行=一只真的子代理，状态来自 job 的退出码/进程存活。
+  const [agents, setAgents] = useState<AgentRow[]>([]);
+  const refreshAgents = useCallback(async () => {
+    const id = state.session;
+    if (!embedded || id === '') {
+      setAgents([]);
+      return;
+    }
+    try {
+      setAgents(await listAgents(id));
+    } catch {
+      /* 保留上一次的列表；断网/旧后端不该把面板清空 */
+    }
+  }, [embedded, state.session]);
+  useEffect(() => {
+    void refreshAgents();
+    if (!embedded) return undefined;
+    const timer = window.setInterval(() => { void refreshAgents(); }, 3000);
+    return () => window.clearInterval(timer);
+  }, [embedded, refreshAgents]);
+  useEffect(() => {
+    void refreshAgents();
+  }, [refreshAgents, state.messages.length]);
   const listRef = useRef<Session[]>([]);
 
   listRef.current = list;
@@ -326,20 +350,22 @@ export function App() {
     [linkOn, linkKey, refresh],
   );
 
-  // 展开一个子代理时拉它的日志（子代理自己的对话就在里面）。
+  // 展开一个子代理：读它日志尾段的可读版（/api/agents/log：只读 1MB、跳过 thinking、
+  // 把事件流渲染成正文+工具行）。跑着的时候每 3 秒刷新一次；收起/换一只就停。
   useEffect(() => {
-    if (openAgent === '') return;
-    const call = agents.find((one) => one.id === openAgent);
-    const body = String(call?.body ?? '');
-    const matched = /日志：([^\n]+)/.exec(body);
-    if (matched === null) return;
-    const file = matched[1].trim().split(/[\\/]/).pop();
-    if (file === undefined || logs[openAgent] !== undefined) return;
-    void fetch(base() + '/api/log?name=' + encodeURIComponent(file))
-      .then((r) => r.text())
-      .then((text) => setLogs((old) => ({ ...old, [openAgent]: text })))
-      .catch(() => {});
-  }, [openAgent, agents, logs]);
+    if (openAgent === '') return undefined;
+    let alive = true;
+    const load = () => {
+      void agentLog(openAgent)
+        .then((text) => { if (alive) setLogs((old) => ({ ...old, [openAgent]: text })); })
+        .catch((e: unknown) => {
+          if (alive) setLogs((old) => ({ ...old, [openAgent]: '读不到：' + (e instanceof Error ? e.message : String(e)) }));
+        });
+    };
+    load();
+    const timer = window.setInterval(load, 3000);
+    return () => { alive = false; window.clearInterval(timer); };
+  }, [openAgent]);
 
   // 壳 ↔ 小前端：hide = 标签被隐藏（停 SSE、停轮询）；show = 又切回来了
   // （重连 SSE + 从磁盘重读一遍，拿最新的正文 —— 正在流式的部分也会在文件里）。
@@ -550,33 +576,47 @@ export function App() {
                 <>
                   <div style={PANEL.head}>
                     <button style={PANEL.fold} onClick={() => setLeftOpen(false)} title="收起">⟨</button>
-                    <span>子代理{agents.length > 0 ? ` · ${agents.length}` : ''}</span>
+                    <span>
+                      子代理{agents.length > 0
+                        ? ` · ${agents.length}${agents.some((a) => a.status === 'running') ? `（${agents.filter((a) => a.status === 'running').length} 跑着）` : ''}`
+                        : ''}
+                    </span>
                   </div>
                   <div style={PANEL.body}>
                     {agents.length === 0 ? (
-                      <div style={PANEL.empty}>还没有子代理</div>
+                      <div style={PANEL.empty}>还没有子代理（模型调用 delegate 后会出现在这里）</div>
                     ) : (
-                        agents.map((c) => (
-                          <div key={c.id}>
+                      agents.map((a) => {
+                        const key = a.job || a.id;
+                        const running = a.status === 'running';
+                        const stale = a.status === 'stale';
+                        const failed = a.status === 'done' && a.exit !== null && a.exit !== 0;
+                        const tint = running
+                          ? 'var(--accent,#2f6feb)'
+                          : failed ? 'var(--danger,#d33a3a)'
+                            : stale ? 'var(--muted,#71717a)' : 'var(--ok,#1f9254)';
+                        const state = running ? '跑着' : stale ? '已停（无退出码）' : `退出 ${a.exit ?? '?'}`;
+                        return (
+                          <div key={key + '-' + a.n}>
                             <button style={PANEL.rowBtn}
-                              onClick={() => setOpenAgent((cur) => (cur === c.id ? '' : c.id))}
-                              title={String(c.args?.prompt ?? c.args?.task ?? '')}>
-                              <span style={{ color: c.ok === undefined ? 'var(--accent,#2f6feb)' : c.ok === false ? 'var(--danger,#d33a3a)' : 'var(--ok,#1f9254)' }}>●</span>
-                              <span style={PANEL.name}>{c.name}</span>
-                              <span style={PANEL.meta}>{c.ms !== undefined ? `${c.ms}ms` : c.ok === undefined ? '跑着' : ''} {openAgent === c.id ? '▾' : '▸'}</span>
+                              onClick={() => setOpenAgent((cur) => (cur === key ? '' : key))}
+                              title={a.task}>
+                              <span style={{ color: tint }}>{running ? '●' : failed ? '✗' : stale ? '○' : '✓'}</span>
+                              <span style={PANEL.name}>{a.name || a.id}</span>
+                              <span style={PANEL.meta}>{state} {openAgent === key ? '▾' : '▸'}</span>
                             </button>
-                            {openAgent === c.id && (
+                            {openAgent === key && (
                               <div style={PANEL.detail}>
-                                <div style={PANEL.kv}>任务：{String(c.args?.prompt ?? c.args?.task ?? '') || '（没写）'}</div>
-                                {(() => {
-                                  const m = /会话：([^\n]+)/.exec(String(c.body ?? ''));
-                                  return m !== null ? <div style={PANEL.kv}>会话：{m[1]}</div> : null;
-                                })()}
-                                <pre style={PANEL.pre}>{(logs[c.id] ?? '（还没有日志）').slice(-4000)}</pre>
+                                <div style={PANEL.kv}>任务：{a.task || '（没记）'}</div>
+                                <div style={PANEL.kv}>
+                                  id：{a.id} · job：{a.job || '?'} · 模型：{a.model || '跟全局'} · 日志 {Math.max(1, Math.round(a.log_bytes / 1024))}KB
+                                </div>
+                                <pre style={PANEL.pre}>{logs[key] ?? '（读取中…）'}</pre>
                               </div>
                             )}
                           </div>
-                        ))
+                        );
+                      })
                     )}
                   </div>
                 </>

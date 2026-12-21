@@ -150,6 +150,48 @@ export async function cancel(session: string): Promise<void> {
   await post(`${CANCEL_PATH}?session=${encodeURIComponent(session)}`, { session })
 }
 
+export type AgentRow = {
+  n: number
+  id: string
+  name: string
+  job: string
+  provider: string
+  model: string
+  task: string
+  owner: string
+  started_at: number
+  updated_at: number
+  status: 'running' | 'done' | 'stale'
+  exit: number | null
+  pid: number | null
+  log_bytes: number
+  label: string
+}
+
+/** 这个对话派过的子代理（读 delegate/index.json + jobs 状态；新的在前）。 */
+export async function listAgents(session: string): Promise<AgentRow[]> {
+  requiredId('listAgents', session)
+  const path = `/api/agents?session=${encodeURIComponent(session)}`
+  const body = await send(path, { method: 'GET' })
+  const record = body as { ok?: boolean; agents?: unknown; error?: string }
+  if (record?.ok !== true || !Array.isArray(record.agents)) {
+    throw new Error(`${path} 失败：${record?.error ?? JSON.stringify(body)?.slice(0, 200)}`)
+  }
+  return record.agents as AgentRow[]
+}
+
+/** 一个子代理日志尾段的可读版（正文 + 工具 + 结束；只读尾 1MB、跳过 thinking）。 */
+export async function agentLog(id: string, chars = 8000): Promise<string> {
+  requiredId('agentLog', id)
+  const path = `/api/agents/log?id=${encodeURIComponent(id)}&chars=${chars}`
+  const body = await send(path, { method: 'GET' })
+  const record = body as { ok?: boolean; readable?: string; error?: string }
+  if (record?.ok !== true || typeof record.readable !== 'string') {
+    throw new Error(`${path} 失败：${record?.error ?? JSON.stringify(body)?.slice(0, 200)}`)
+  }
+  return record.readable
+}
+
 /**
  * 从某条消息处开一条**独立的新对话**（不是同一文件里的兄弟分支）：
  * 新 session id + 新 jsonl（只复制到这条消息为止的历史），旧会话文件不动，

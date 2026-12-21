@@ -902,8 +902,35 @@ fn answer(
         return write_response(stream, 200, "application/json; charset=utf-8", reply.into_bytes());
     }
 
-    // 子代理的日志（delegate 写在 <home>/delegate/<name>.log）。
-    // 界面展开一个子代理时读它 —— 那就是那个子代理自己的对话。
+    // 子代理列表（给界面左栏和 delegate_list 的同一份数据）：delegate/index.json +
+    // jobs/<job>.{meta,exit,log}。旧的 /api/log 只找 delegate/ 目录，而新版 delegate 跑在
+    // jobs/ 下 → 界面一直显示"（没找到这份日志）"（服务端 /api/log?name=job-240.log 实测）。
+    if path.split('?').next() == Some("/api/agents") && method == "GET" {
+        let session = query_value(&path, "session").unwrap_or_default();
+        let home = crate::home_dir().to_string_lossy().to_string();
+        let reply = match crate::agents::list(&home, &session) {
+            Ok(rows) => serde_json::json!({ "ok": true, "agents": rows }).to_string(),
+            Err(why) => serde_json::json!({ "ok": false, "agents": [], "error": format!("{why:#}") }).to_string(),
+        };
+        return write_response(stream, 200, "application/json; charset=utf-8", reply.into_bytes());
+    }
+
+    // 一个子代理的日志尾段（可读版：正文 + 工具 + 结束标记；只读尾 1MB，跳过 thinking）。
+    if path.split('?').next() == Some("/api/agents/log") && method == "GET" {
+        let id = query_value(&path, "id").unwrap_or_default();
+        let chars = query_value(&path, "chars")
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(8000);
+        let home = crate::home_dir().to_string_lossy().to_string();
+        let reply = match crate::agents::transcript(&home, &id, chars) {
+            Ok(value) => value.to_string(),
+            Err(why) => serde_json::json!({ "ok": false, "error": format!("{why:#}") }).to_string(),
+        };
+        return write_response(stream, 200, "application/json; charset=utf-8", reply.into_bytes());
+    }
+
+    // 兼容旧入口：/api/log?name=<文件>&tail=<字节>。现在是 jobs/ 优先再 delegate/，
+    // 并且只读尾部（以前整份 read_to_string：60MB 日志会把浏览器/服务器拖死）。
     if path.split('?').next() == Some("/api/log") {
         let name = query_value(&path, "name").unwrap_or_default();
         let safe = !name.is_empty()
@@ -915,10 +942,23 @@ fn answer(
             return write_response(stream, 400, "text/plain; charset=utf-8",
                 b"bad name".to_vec());
         }
-        let file = crate::home_dir().join("delegate").join(&name);
-        let text = match std::fs::read_to_string(&file) {
+        let home = crate::home_dir();
+        let jobs_file = home.join("jobs").join(&name);
+        let delegate_file = home.join("delegate").join(&name);
+        let file = if jobs_file.is_file() {
+            jobs_file
+        } else if delegate_file.is_file() {
+            delegate_file
+        } else {
+            return write_response(stream, 200, "text/plain; charset=utf-8",
+                "（没找到这份日志）".as_bytes().to_vec());
+        };
+        let tail = query_value(&path, "tail")
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(512 * 1024);
+        let text = match crate::fs::read_tail(&file.to_string_lossy(), tail) {
             Ok(text) => text,
-            Err(_) => "（没找到这份日志）".to_string(),
+            Err(error) => format!("（读不了这份日志：{error:#}）"),
         };
         return write_response(stream, 200, "text/plain; charset=utf-8", text.into_bytes());
     }

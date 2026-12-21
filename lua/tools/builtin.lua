@@ -126,44 +126,44 @@ function M.all()
 
   -- 派子任务：落到后台 job 上（delegate_models 看供应商/模型，delegate_list 看历史）。
   local delegate = from("delegate", "delegate",
-    "把一件能独立说清的任务派给一个干净的子代理（后台 job 上跑，立刻返回；子进程是完整 agent，有自己的会话/工具/回合）。它看不到这段对话，任务必须自带全部背景。完成会自动回传；看进度用 delegate_check，清单用 delegate_list，供应商/模型用 delegate_models。",
+    "派一个子代理做一件独立任务（独立后台进程 + 自己的会话/工具/回合；它看不到本对话，task 要自带全部背景）。立刻返回，完成会自动回传结果。之后统一用一个 id（= 你给的 name；没给就是短号 1,2,…）：delegate_check { id } 看进度/最后回答；续聊同一只 delegate { session = id, task }；停 job_kill { id = job }。",
     {
       type = "object",
       properties = {
-        task = { type = "string", description = "完整任务，自成一体" },
-        cwd = { type = "string", description = "它在哪里跑" },
-        packs = { type = "string", description = "它看得见哪些包：none / all / 逗号分隔（默认 all，跟父对话启用的一样）" },
+        task = { type = "string", description = "完整任务，自成一体（做什么、在哪、约束、做完算什么）" },
+        name = { type = "string", description = "给子代理起短名（1~24 字、无空格/斜杠）；这也是之后用的 id；续聊填同一个名字" },
+        session = { type = "string", description = "续聊同一只：填它的 id（name）或 job 号；不带=新派一只" },
+        cwd = { type = "string", description = "它在哪里跑（默认继承当前目录）" },
+        packs = { type = "string", description = "它看得见哪些包：none / all / 逗号分隔（默认跟父对话一样 all）" },
         provider = { type = "string", description = "供应商 id（先 delegate_models 看；不给跟当前路由）" },
-        model = { type = "string", description = "这个子代理用哪个模型（不给跟全局设置一样；不会动 settings.json）" },
-        name = { type = "string", description = "给子代理起名，同时当会话 id（1~24 字、无空格/斜杠；不给就用默认短号 1,2,3…）" },
-        session = { type = "string", description = "续传/再对话：子代理的会话 id（短号或名字）" },
-        job = { type = "string", description = "同上，用 job 号续到同一个子代理" },
+        model = { type = "string", description = "子代理用哪个模型调用名（不给跟全局设置；不会动 settings.json）" },
+        job = { type = "string", description = "同 session：用 job 号续到同一只" },
       },
       required = { "task" },
     })
   if delegate then out[#out + 1] = delegate end
 
   local check = from("delegate", "delegate_check",
-    "读一个子代理的进度：是否结束、退出码、调了几次工具、它最后说了什么。参数 job / session / name / id / log 任意一个能定位就行。",
+    "查一个子代理的进度（秒回：只读日志尾段 1MB，不解 thinking）：是否结束/退出码、最近在调什么工具、它最后的回答。只需要一个 id：delegate 返回的 name，或 job 号（如 job-232）；session/name/job 也兼容。",
     {
       type = "object",
       properties = {
-        job = { type = "string", description = "delegate 返回的 job 号，如 job-7" },
-        session = { type = "string", description = "子代理的会话 id（短号/名字）" },
-        name = { type = "string", description = "子代理的名字" },
-        id = { type = "string", description = "会话 id 或名字（同 session/name）" },
-        log = { type = "string", description = "或者直接给日志路径" },
-        tail = { type = "integer", description = "只显示末尾多少字，默认 1200" },
+        id = { type = "string", description = "子代理的 id（name，如 cleanup）或 job 号（如 job-232）" },
+        job = { type = "string", description = "兼容：只给 job 号" },
+        session = { type = "string", description = "兼容：子代理会话 id（短号/名字）" },
+        name = { type = "string", description = "兼容：子代理的名字" },
+        log = { type = "string", description = "兼容：直接给日志路径" },
+        tail = { type = "integer", description = "最后回答最多显示多少字（默认 1200，最大 8000）" },
       },
     })
   if check then out[#out + 1] = check end
 
   local list = from("delegate", "delegate_list",
-    "看这个对话派过多少个子代理、分别是什么、还在跑还是结束（退出码）。",
+    "列出这个对话派过的子代理（id、job、是否还在跑/退出码、模型、任务）。看某一只是否结束、最后说了什么用 delegate_check { id }。",
     {
       type = "object",
       properties = {
-        all = { type = "boolean", description = "列全部（默认只看当前对话派的）" },
+        all = { type = "boolean", description = "列全部对话派的（默认只看当前对话）" },
       },
     })
   if list then out[#out + 1] = list end

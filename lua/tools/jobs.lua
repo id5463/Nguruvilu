@@ -82,6 +82,9 @@ local function read_meta(id)
     notify = field[4] == "1",
     session = field[5] or "",
     started_at = started,
+    -- 第 7 段（新加）：给人/模型看的短标签，比如 delegate 的"子代理「cleanup」"。
+    -- 老 meta 只有 6 段，读出来是 nil → ""。
+    label = field[7] or "",
   }
 end
 
@@ -126,7 +129,8 @@ function M.start(opts)
     return nil, ("jobs.start: %s 起不来：%s"):format(exe, tostring(spawn_err))
   end
   local me = { command, cwd or "", tostring(pid), opts.notify == true and "1" or "0",
-    type(opts.session) == "string" and opts.session or "", tostring(os.time()) }
+    type(opts.session) == "string" and opts.session or "", tostring(os.time()),
+    type(opts.label) == "string" and opts.label or "" }
   local kept, meta_err = host.fs.write(path_of(id, "meta"), table.concat(me, "\0"))
   if not kept then
     host.proc.kill(pid, true)
@@ -183,13 +187,28 @@ function M.output(id, tail)
   -- 日志还没建出来是"作业刚起、一个字没说"，不是读失败。
   local log = path_of(id, "log")
   if not host.fs.exists(log) then return { text = "" } end
+  -- tail 是"最后多少行"而不是字节：一行一条输出，人和模型都按行数说。
+  local keep = math.tointeger(tail)
+  if not keep or keep <= 0 then keep = DEFAULT_TAIL end
+  -- 只读尾部：后台作业的日志能到 60MB（子代理的 --json 事件流），整份 read_lines
+  -- 每次 job_output / 结算回传都要扫几十 MB。512KB 尾段足够取最后 keep 行。
+  if type(host.fs.read_tail) == "function" then
+    local raw, err = host.fs.read_tail(log, 512 * 1024)
+    if type(raw) ~= "string" then
+      return nil, ("jobs.output: 读不了 %s：%s"):format(log, tostring(err))
+    end
+    local lines = {}
+    for line in raw:gmatch("[^\r\n]+") do lines[#lines + 1] = line end
+    local kept = {}
+    for index = math.max(1, #lines - keep + 1), #lines do
+      kept[#kept + 1] = lines[index]
+    end
+    return { text = table.concat(kept, "\n") }
+  end
   local lines, read_err = host.fs.read_lines(log, 1, 0)
   if not lines then
     return nil, ("jobs.output: 读不了 %s：%s"):format(log, tostring(read_err))
   end
-  -- tail 是"最后多少行"而不是字节：一行一条输出，人和模型都按行数说。
-  local keep = math.tointeger(tail)
-  if not keep or keep <= 0 then keep = DEFAULT_TAIL end
   local kept = {}
   for index = math.max(1, #lines - keep + 1), #lines do
     kept[#kept + 1] = lines[index]
@@ -239,7 +258,7 @@ function M.pending(opts)
         if opts.session == nil or opts.session == "" or meta.session == opts.session then
           out[#out + 1] = {
             id = id, exit = exit_code(id), command = meta.command,
-            session = meta.session, log = path_of(id, "log"),
+            session = meta.session, log = path_of(id, "log"), label = meta.label,
           }
         end
       end
@@ -253,17 +272,34 @@ end
 --- 返回 { { session = "<owner 或 ''>", text = "【后台作业完成】…" }, … }。
 function M.take(opts)
   opts = type(opts) == "table" and opts or {}
+  local jobread = package.loaded["tools.jobread"]
+  if type(jobread) ~= "table" then
+    local ok, mod = pcall(require, "tools.jobread")
+    jobread = ok and type(mod) == "table" and mod or nil
+  end
   local groups, order = {}, {}
   for _, job in ipairs(M.pending(opts)) do
     local key = opts.session ~= nil and opts.session or (job.session or "")
     local g = groups[key]
     if not g then g = { ids = {}, lines = {} }; groups[key] = g; order[#order + 1] = key end
     local body = ""
-    local okb, out = pcall(M.output, job.id, 40)
-    if okb and type(out) == "table" then body = tostring(out.text or "") end
-    if #body > 1200 then body = "…" .. text_util.tail(body, 1200) end
+    -- 子代理的日志是事件流（每行 {"ev":…}）：渲染成可读的正文/工具，而不是把最后 40 行
+    -- 原始 JSON 增量糊到回传消息里（以前回传的就是 40 条 {"delta":…}）。
+    if jobread and type(jobread.readable) == "function" then
+      local okr, text = pcall(jobread.readable, job.log, { chars = job.label ~= "" and 1600 or 1200 })
+      if okr and type(text) == "string" then body = text end
+    end
+    if body == "" then
+      local okb, out = pcall(M.output, job.id, 40)
+      if okb and type(out) == "table" then body = tostring(out.text or "") end
+    end
+    if #body > 1600 then body = "…" .. text_util.tail(body, 1600) end
     g.ids[#g.ids + 1] = job.id
-    g.lines[#g.lines + 1] = ("[后台作业 %s 完成，退出码 %s] %s"):format(job.id, tostring(job.exit), tostring(job.command or ""))
+    if type(job.label) == "string" and job.label ~= "" then
+      g.lines[#g.lines + 1] = ("[%s完成，退出码 %s，job=%s]"):format(job.label, tostring(job.exit), job.id)
+    else
+      g.lines[#g.lines + 1] = ("[后台作业 %s 完成，退出码 %s] %s"):format(job.id, tostring(job.exit), tostring(job.command or ""))
+    end
     if body ~= "" then g.lines[#g.lines + 1] = "输出（末尾）：\n" .. body end
   end
   local wakes = {}

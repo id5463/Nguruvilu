@@ -8,7 +8,7 @@ pub mod write;
 
 pub use hash::hash;
 pub use list::{list, Entry};
-pub use read::{read, read_lines};
+pub use read::{read, read_lines, read_tail};
 pub use unzip::unzip;
 pub use write::{append, mkdirp, remove, write};
 
@@ -33,6 +33,12 @@ pub fn install(lua: &Lua, host: &Table) -> Result<()> {
     let table = lua.create_table()?;
 
     table.set("read", lua.create_function(|_, path: String| outcome(read(&path)))?)?;
+    table.set(
+        "read_tail",
+        lua.create_function(|_, (path, max_bytes): (String, Option<usize>)| {
+            outcome(read_tail(&path, max_bytes.unwrap_or(1024 * 1024)))
+        })?,
+    )?;
     table.set(
         "read_lines",
         lua.create_function(|lua, (path, from, count): (String, Option<usize>, Option<usize>)| {

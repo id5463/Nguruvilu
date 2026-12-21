@@ -5,6 +5,7 @@
 //! are Lua's. If a function here mentions any of them, it belongs in `lua/`.
 
 pub mod assets;
+pub mod agents;
 pub mod base64;
 pub mod cancel;
 pub mod forward;
