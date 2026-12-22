@@ -390,6 +390,24 @@ function M.publish_settings()
 
   local has_key = has["api_key"] ~= nil
 
+  -- 界面「存 key」写的是 credentials.json（`apply_settings` 的 `patch.credential` 分支），
+  -- 那只进独立密钥表、不进 settings.json。上面 has[] 只扫了 settings.json 文件那一层，
+  -- 于是按推荐做法存 key 之后设置页永远显示"还没设置"。这里把凭据表并进来：
+  -- 只要 credentials 里有任意一家的 key，或当前路由解析得出的 key 来自 credentials，
+  -- 就算已设置（提示里只说"已配置"，不把凭据值传出去）。
+  local key_from_credentials = false
+  if type(store.credentials) == "function" then
+    local okc, creds = pcall(store.credentials)
+    if okc and type(creds) == "table" then
+      for _, value in pairs(creds) do
+        if type(value) == "string" and value ~= "" then key_from_credentials = true break end
+      end
+    end
+  end
+  if not has_key and key_from_credentials then
+    has_key = true
+  end
+
   -- 默认值要单独一个变量：下面那段会把 `options` 这个名字再定义一次，用来装
   -- "模型候选"数组 —— 以前两处同名，`local seen, options = {}, {}` 把上一行的
   -- `store.defaults()` 整份盖掉，于是发出去的 `defaults` 永远是那张候选数组
@@ -459,7 +477,8 @@ function M.publish_settings()
     file = store.path(),
     last_pack = M.last_pack,
     has_api_key = has_key,
-    api_key_hint = has["api_key"] or "",
+    -- 凭据表里存的那份没有 hint 可报（我们确实不读它的值来拼提示）；只说"已配置"。
+    api_key_hint = has["api_key"] or (has_key and key_from_credentials and "已配置" or ""),
     has_search_key = has["search.apiKey"] ~= nil or has["search.api_key"] ~= nil,
     search_key_hint = has["search.apiKey"] or has["search.api_key"] or "",
     last_apply = M.last_apply,
@@ -1535,7 +1554,9 @@ ngu —— 单个 exe 的 AI 对话 Agent（Rust 宿主 + Lua 5.5 内核 + 一�
       ["session.append"] = need("session.append"),
     },
     -- 函数而不是字符串：`agent.loop` 在包集合变化时会再问一次（对话中途换包）。
-    system = function() return system_for(get) end,
+    -- 必须带上 flags —— `system_for` 靠它读 `--system`（以前这行只传了 get：
+    -- 一元 -p 模式下 `--system <文本>` 被解析、被接受、然后完全无效）。
+    system = function() return system_for(get, parsed.flags) end,
     model = get("model"),
     -- 代际号变了就重建工具表：`tools_for` 会 reset 再重新装一遍包的工具。
     refresh = function() tools_for(parsed.flags, parsed.flags.session) end,

@@ -172,7 +172,16 @@ Write-Host ''
 Write-Host '== 自检'
 Push-Location -LiteralPath $target
 try {
-  $version = & $exePath --version 2>&1 | Out-String
+  # PS 5.1 的 `$ErrorActionPreference = 'Stop'` 会把**原生命令**写到 stderr 的任何一行
+  # 当成终止错误：新版 exe 首次启动会往 stderr 打一行 `[kernel] 内核来自二进制…`
+  # （仅第一次展开时打），`& $exePath --version 2>&1` 于是变成 NativeCommandError，
+  # 装完最后一步红字报错。--version 走的是 stdout，stderr 只是提示音 ——
+  # 这里临时放宽为 Continue 并只取 stdout，提示单独打出来。
+  $prev = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try {
+    $version = & $exePath --version 2>$null | Out-String
+  } finally { $ErrorActionPreference = $prev }
   Write-Host ("  {0}" -f $version.Trim())
 } finally { Pop-Location }
 
