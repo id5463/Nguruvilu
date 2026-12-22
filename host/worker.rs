@@ -15,7 +15,6 @@
 //! 起完之后就不管了：`setsid` 让它脱离本进程的会话组，入口退出它也不死（这正是
 //! "平级"的意思）。入口只负责"第一次把它叫起来"和记下端口。
 
-use std::io::Write;
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::Mutex;
 

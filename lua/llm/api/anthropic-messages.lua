@@ -10,6 +10,21 @@ local VERSION = "2023-06-01"
 local BASE = "https://api.anthropic.com/v1"
 -- max_tokens 在 Anthropic 必填而契约的入参里没有它，缺了整个请求 400。
 local MAX_TOKENS = 8192
+-- 收尾原因 → 内部词汇（与 OpenAI 的 `finish_reason` 同一套：loop.lua 只认这套词）。
+--
+-- 不转的话 Anthropic 的 `max_tokens` 会原样流到上层，而 loop.lua 判"输出预算被思考
+-- 吃光"时要的是 `length`：截断会被当正常说完，重试也不会降 reasoning_effort。
+local STOP_REASONS = {
+  end_turn = "stop", stop_sequence = "stop", max_tokens = "length",
+  tool_use = "tool_calls", refusal = "stop", model_context_window_exceeded = "length",
+}
+
+-- 不认识的收尾原因原样留着：上层拿它打日志（`stop=…`），比一个吞掉的 nil 有用。
+local function map_stop(reason)
+  if type(reason) ~= "string" or reason == "" then return nil end
+  return STOP_REASONS[reason] or reason
+end
+
 -- 无参工具也要给空对象 schema：`input_schema: null` 会被拒。
 local NO_ARGS = { type = "object", properties = {} }
 -- message_start 只报输入、message_delta 只报输出，两边合起来才是一份完整成本。
@@ -103,11 +118,17 @@ local function image_block(img)
 end
 
 -- 历史里的 arguments 是 JSON 字符串，Anthropic 的 input 是对象。
+--
+-- pcall：`arguments` 是模型自己产出的串，历史上攒下来的偶尔就是坏 JSON（截断、
+-- 或老版本拼接 bug 留下的 `{...}{...}`）。没有 pcall 时 host.json_decode 会**抛**，
+-- 于是"history 里有一条坏参数"就让整个请求发不出去 —— 而那本该是这一条
+-- arguments 的错，报出来是 `不是 JSON 对象`，不是一句内核栈回溯。
 local function tool_use(call)
-  local input, why = host.json_decode(call.arguments or "{}")
+  local ok, input, why = pcall(host.json_decode, call.arguments or "{}")
+  if not ok then input, why = nil, input end
   if type(input) ~= "table" then
     error(("anthropic-messages: %s 的 arguments 不是 JSON 对象（%s）"):format(
-      tostring(call.name), tostring(why)), 0)
+      tostring(call.name), tostring(why):match("^[^\n]*") or ""), 0)
   end
   return { type = "tool_use", id = call.id, name = call.name, input = input }
 end
@@ -165,23 +186,47 @@ local function add_text(st, kind, text)
   return emit(st, { kind = kind, delta = text })
 end
 
+-- 脏 arguments 不能把整轮搞死：网关断流会让 `partial_json` 拼出半截 JSON，
+-- 而 loop.lua 的 `arguments_of` 拿到坏串时只补一条 ok=false 的 tool 结果继续走。
+-- 这里再兜一层是防"发出去之前就崩"——直通 `{}` 让模型看得到"参数没拼出来"，
+-- 比整轮失败可恢复得多。
+local function valid_arguments(text)
+  if type(text) ~= "string" or text == "" then return "{}" end
+  local ok, parsed = pcall(host.json_decode, text)
+  if ok and type(parsed) == "table" then return text end
+  return "{}"
+end
+
 -- message_delta 和 message_stop 各会收束一次；再发一遍会让上层把收尾跑两次。
 local function finish(st)
   if st.stopped then return true end
   st.stopped = true
   st.calls = st.toolcalls.finish(st.acc)
   for i, call in ipairs(st.calls) do
-    emit(st, { kind = "tool_call", index = i - 1, id = call.id, name = call.name, arguments = call.arguments })
+    -- 事件和返回值必须是同一份：只改事件会让上层（turn.calls）拿到的还是坏串，
+    -- 而它下一步就是 json_decode。
+    call.arguments = valid_arguments(call.arguments)
+    emit(st, { kind = "tool_call", index = i - 1, id = call.id, name = call.name,
+      arguments = call.arguments })
   end
   return emit(st, { kind = "stop", reason = st.reason })
 end
 
 local function handle(st, frame)
   local data = type(frame.data) == "string" and frame.data:match("^%s*(.-)%s*$") or ""
+  -- 空 data 行是代理/网关插的 keepalive（sse.lua 一样跳过）：它不是坏帧，
+  -- 当坏帧处理会让一次本可成功的请求在 keepalive 上当场判死。
+  if data == "" then return true end
   if data == "[DONE]" then return finish(st) end
-  local parsed, why = host.json_decode(data)
+  -- pcall：JSON 坏掉时 host.json_decode 是抛而不是返回 nil（同 sse.lua 那条）。
+  -- 网关吐半截帧 / HTML 404 页时不该让整个回合崩掉，而该落成一条可读的失败。
+  local ok, parsed, why = pcall(host.json_decode, data)
+  if not ok then parsed, why = nil, parsed end
   if type(parsed) ~= "table" then
-    st.failure = ("anthropic-messages: 这一帧解不成 JSON（%s）：%s"):format(tostring(why), data)
+    -- 宿主抛的错带整段栈回溯，只要第一行（"哪一行第几列"），否则一条帧错误
+    -- 会变成十几行栈。
+    st.failure = ("anthropic-messages: 这一帧解不成 JSON（%s）：%s"):format(
+      tostring(why):match("^[^\n]*") or "", data:sub(1, 200))
     return false
   end
   -- 有的网关不发 `event:` 行，事件名只能看 payload 自己的 type。
@@ -194,7 +239,8 @@ local function handle(st, frame)
   elseif kind == "message_stop" then
     return finish(st)
   elseif kind == "message_start" or kind == "message_delta" then
-    st.reason = delta.stop_reason or st.reason
+    -- 内部词汇（`length` / `tool_calls`），loop.lua 按它判"输出预算被思考吃光"。
+    st.reason = map_stop(delta.stop_reason) or st.reason
     local usage = (kind == "message_start" and parsed.message or parsed).usage or {}
     local event = usage_event(st, usage)
     if event then
@@ -233,7 +279,12 @@ function M.stream(opts)
   local st = { opts = opts, toolcalls = toolcalls_of(opts), acc = {}, text = {}, thinking = {},
     usage = {}, total = {}, sent = {} }
   local body, sys = { model = opts.model, stream = true }, {}
-  body.max_tokens = math.floor(tonumber(opts.max_tokens) or MAX_TOKENS)
+  -- `max_tokens` 在 Anthropic 是必填，而且**不收 0**：`tonumber(0)` 是真值，`or`
+  -- 不会落到默认值，于是设置里写了 0（"不封顶"的直觉写法）发出的就是
+  -- `"max_tokens": 0` → HTTP 400。别的协议那边 `> 0` 才发，这条规矩在这里也得守：
+  -- 不是正数就当没给，落回默认。
+  local asked = tonumber(opts.max_tokens)
+  body.max_tokens = asked and asked > 0 and math.floor(asked) or MAX_TOKENS
   blocks(opts.system, sys)
   body.messages = wire_messages(opts.messages, sys)
   body.system = #sys > 0 and sys or nil

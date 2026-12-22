@@ -309,12 +309,19 @@ function M.summary(opts)
 
   -- 装得下：一次重放全部被压段（前面那条 user 就是完整的原前缀）。
   if used <= budget then
-    local messages = with_instruction(replay_of)
+    local messages
     if opts.previous then
-      messages[1] = { role = "user",
-        content = "An existing handoff summary:\n\n" .. opts.previous .. "\n\n---\n\nWhat happened since:" }
-      messages[2] = { role = "user", content = instruction }
-      for index = 3, #with_instruction(replay_of) do messages[index] = replay_of[index - 2] end
+      -- 模板要自己拼，不能拿 with_instruction 再覆盖前两项：那样长度是 N+1，
+      -- 循环却按 N+1 写回 N-1 条，**被压段最后一条会静默不进摘要**（增量压缩是
+      -- 最常走的路，等于每压一次就丢掉一段最新的事实）。
+      messages = {
+        { role = "user",
+          content = "An existing handoff summary:\n\n" .. opts.previous .. "\n\n---\n\nWhat happened since:" },
+        { role = "user", content = instruction },
+      }
+      for index = 1, #replay_of do messages[index + 2] = replay_of[index] end
+    else
+      messages = with_instruction(replay_of)
     end
     local body, why = ask(opts.client, model, messages, attempts)
     if not body then

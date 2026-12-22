@@ -72,7 +72,12 @@ local function read_doc()
   local body = host.fs.read(path)
   if type(body) ~= "string" or not body:match("%S") then return { version = 1, bundles = {} } end
   local ok, doc = pcall(host.json_decode, body)
-  if not ok or type(doc) ~= "table" then return { version = 1, bundles = {} } end
+  if not ok or type(doc) ~= "table" then
+    -- 文件在但读不懂。**绝不**在这里返回一张空表让 `append_doc` 整表写回：那等于
+    -- 把用户还能手工救回来的字节换成一份看着正常的空记录，此后谁也看不出曾经装过
+    -- 哪些整合包。和 `pack.ledger` 的"坏文件拒绝覆盖"同一条理由。
+    return nil, ("整合包账本 %s 不是合法 JSON：%s"):format(path, tostring(doc))
+  end
   if type(doc.bundles) ~= "table" then doc.bundles = {} end
   return doc
 end
@@ -85,6 +90,32 @@ local function write_doc(doc)
   local wrote, why = host.fs.write(ledger_path(), body .. "\n")
   if not wrote then return nil, ("整合包账本写不进去：%s"):format(tostring(why)) end
   return true
+end
+
+-- 一条记录追加进 bundles.json。和 `pack.ledger` 的 mutate_file 同一条道理，也同一
+-- 种做法：读→改→写期间别人可能也写了这份文件，所以每轮重读原始字节、重算新表、
+-- 落盘前再比一次；变了就整轮重来。（宿主没有原子 CAS，所以窗口缩到最小而不是零；
+-- 这里不写"锁文件"——没有 O_EXCL 的锁在并发下是假的，比不做更坏，见 pack/ledger。）
+local APPEND_TRIES = 8
+
+local function append_doc(record)
+  local path = ledger_path()
+  local last_why
+  for _ = 1, APPEND_TRIES do
+    local before = host.fs.exists(path) and host.fs.read(path) or nil
+    local doc, read_err = read_doc()
+    if not doc then return nil, read_err end
+    doc.bundles[#doc.bundles + 1] = record
+    local now = host.fs.exists(path) and host.fs.read(path) or nil
+    if now == before then
+      local wrote, why = write_doc(doc)
+      if not wrote then return nil, why end
+      return true
+    end
+    last_why = "bundles.json 在读和写之间变了"
+  end
+  return nil, ("整合包账本在 %d 次重试里一直变（%s），这条记录没写"):format(
+    APPEND_TRIES, tostring(last_why))
 end
 
 -- 远程还是本地：和 `pack.install` 用同一套判据。
@@ -307,13 +338,15 @@ function M.install(opts)
   end
 
   -- 记账：这份清单装了哪一批。写不进去不该让整次安装失败，但要说出来。
-  local doc = read_doc()
-  doc.bundles[#doc.bundles + 1] = {
+  --
+  -- 走 `append_doc` 而不是 read→改→write：一份整合包里的包是一条条装的，装到第
+  -- 五个时另一次 `ngu pack bundle` 可能正好在写同一份 bundles.json；各自读一份旧
+  -- 表再整表写回，后写的那个会把前一条记录抹掉，而两边都报"装上"。
+  local wrote, write_err = append_doc {
     name = report.name, version = report.version,
     installed_at = stamp(), packs = report.packs, requires = report.requires,
     scope = opts.scope or "global",
   }
-  local wrote, write_err = write_doc(doc)
   if not wrote and host.log then
     host.log { level = "warn", text = tostring(write_err) }
   end
@@ -323,7 +356,8 @@ end
 
 --- 已经装过的整合包，最近的在前面。
 function M.list()
-  local doc = read_doc()
+  local doc, read_err = read_doc()
+  if not doc then return {}, read_err end
   local out = {}
   for _, one in ipairs(doc.bundles) do out[#out + 1] = one end
   table.sort(out, function(a, b) return tostring(a.installed_at) > tostring(b.installed_at) end)

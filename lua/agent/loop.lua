@@ -55,7 +55,36 @@ end
 -- provider 每一个响应都告诉我们真实值 —— 旧版 nguruvilu 就是这么做的
 -- （`last_prompt_tokens = out.usage.input`），注释里写着"估算在 tool output 上
 -- 漂得厉害"。压缩是唯一需要准确数字的地方，所以这里把它留下来。
+--
+-- 这张表活到进程退出（它是模块级的），所以必须有清理路径：`--serve` 一个进程会
+-- 跑很多条对话，会话被删掉之后它的那一项永远留着 —— 而旧版连"写进去"都只在
+-- 压缩发生时顺手清一下，等于只增不减。这里给了两条：条目数到上限时按写入先后
+-- 淘汰最旧的那几个（被淘汰的会话只是回到"用估算值"，那本来就是这里的兜底），
+-- 以及压缩把历史改写过之后照旧就地清（那个数已经不描述新 prompt 了）。
 local measured = {}
+local measured_order = {}
+local MEASURED_KEEP = 64
+
+local function measured_set(id, value)
+  if type(id) ~= "string" or id == "" then return end
+  if value == nil then
+    measured[id] = nil
+    for index = #measured_order, 1, -1 do
+      if measured_order[index] == id then table.remove(measured_order, index) end
+    end
+    return
+  end
+  if measured[id] == nil then
+    -- 只在"新出现"时记一次先后：同一个会话反复写不该把它顶到队尾，否则一条长
+    -- 对话会把别人挤出去、自己反而永远留着。
+    measured_order[#measured_order + 1] = id
+  end
+  measured[id] = value
+  while #measured_order > MEASURED_KEEP do
+    local oldest = table.remove(measured_order, 1)
+    if oldest ~= nil and oldest ~= id then measured[oldest] = nil end
+  end
+end
 
 local function add_usage(total, event)
   for key, value in pairs(event) do
@@ -68,7 +97,14 @@ local function arguments_of(call)
   if type(raw) ~= "string" or raw == "" then
     return type(raw) == "table" and raw or {}
   end
-  local args = host.json_decode(raw)
+  -- `host.json_decode` 解析失败时是**抛**不是返回 nil,"err"（见 lua/session.lua 的同一条
+  -- 注释）。一段被截断的 arguments —— 取消正好落在拼装一半、网关中途断流、模型自己写了
+  -- 半个 JSON —— 抛出去就会把整轮对话连历史一起打断：模型连"我那个调用参数坏了"都看不到。
+  -- 这里接住并交给 run_tools，它会补一条 ok=false 的 tool 结果，历史闭合、下一轮照常继续。
+  local ok, args = pcall(host.json_decode, raw)
+  if not ok then
+    return nil, ("参数不是合法 JSON：%s（%s）"):format(raw, tostring(args))
+  end
   if type(args) ~= "table" then return nil, ("参数不是 JSON 对象：%s"):format(raw) end
   return args
 end
@@ -87,10 +123,29 @@ local function request_step(opts, schemas, idle_override, effort_override)
   -- 最终 assistant 消息一到就作废）。这样切走再切回来/刷新能看见正在吐的那段。
   local partial_id = ("p%d-%d"):format(os.time(), math.random(100000, 999999))
   local queued = 0
+  -- 草稿写不下去不该打断正在吐的正文（那才是主要产出），但**也不能一句都不留**：
+  -- 以前这里 `pcall` 把返回值整个丢掉，磁盘满/权限/会话目录被删时界面看起来一切
+  -- 正常，只是"切走再回来草稿没了"—— 而草稿正是这条路径唯一的用途，事后没人查得
+  -- 出它从什么时候开始不写的。所以失败留一行日志（host.log 是仓库里已有的写法，
+  -- 见 cli/main.lua 的"切包失败"；没有 host.log 的宿主退回 stderr）。
+  -- 只在第一次失败时说一声：每 400 字一条日志会把 stderr 刷满，而原因不会变。
+  local partial_failed = false
   local function flush_partial()
     local sink = opts.sink
     if type(sink) ~= "table" or type(sink.partial) ~= "function" then return end
-    pcall(sink.partial, opts.session, partial_id, table.concat(turn.parts), turn.thinking or "")
+    local ok, wrote, why = pcall(sink.partial, opts.session, partial_id,
+      table.concat(turn.parts), turn.thinking or "")
+    if ok and wrote then return end
+    if partial_failed then return end
+    partial_failed = true
+    local text = ("agent.loop: 流式草稿写不下去（%s）：%s"):format(
+      tostring(partial_id), ok and tostring(why) or tostring(wrote))
+    if type(host.log) == "function" then
+      host.log { level = "warn", text = text }
+    else
+      io.stderr:write("[warn] " .. text .. "\n")
+      io.stderr:flush()
+    end
   end
   local function on_event(event)
     -- 先看停再看内容：按下停止之后到的那一帧不该再进历史。
@@ -360,7 +415,7 @@ local function step(opts, schemas)
   outcome.steps, outcome.text = outcome.steps + 1, turn.text
   add_usage(outcome.usage, turn.usage)
   if type(turn.usage.input) == "number" and turn.usage.input > 0 then
-    measured[opts.session.id] = turn.usage.input
+    measured_set(opts.session.id, turn.usage.input)
   end
   if next(turn.usage) ~= nil then
     emit(opts, { ev = "usage", ["in"] = turn.usage.input,
@@ -491,6 +546,38 @@ local function fit_messages(opts, messages, estimate, usable, window, window_fro
   for index = 1, n do keep[index] = true end
   local kept, dropped = build(keep)
 
+  -- 每条的 token 只算一次，之后丢组时从总数里减 —— 不再每丢一组就把整份历史重算一遍。
+  --
+  -- 以前这里（和发请求前的 L4）每次判 while 条件都调一次 estimate.total(kept)：一份
+  -- 600 条、30 万 token 的历史要丢 200 多条消息，就是 100 多次整份重扫（每次还要
+  -- 逐条回调 estimate.message）—— 实测 600 条 / 30 万 token 的一次兜底花了 18.4 秒、
+  -- 34 MB 的字符串被反复数过（探针 h-lua-agent-loop-perf.lua）。而这条路的调用时机
+  -- 恰恰是"窗口已经爆了、这一轮正等着发请求"，它该是毫秒级而不是十几秒。
+  --
+  -- 只有首次要 per[]；estimate.message 缺了（包换掉了估计器）就退回老写法，宁可变慢
+  -- 也不能把"装不下"判错 —— 判错的后果是发一个必爆的请求。
+  local per, sum
+  if type(estimate.message) == "function" then
+    per, sum = {}, 0
+    for index = 1, n do
+      local one = tonumber(estimate.message(messages[index])) or 0
+      per[index] = one
+      sum = sum + one
+    end
+  end
+  -- 占位摘要本身也占 token：以前它藏在每轮 total(kept) 里被一起数，改成增量之后
+  -- 必须显式加回来，否则"刚好差 20 token"的历史会被判成装得下、发出去照样 400。
+  local placeholder_tokens = 0
+  if per then
+    placeholder_tokens = tonumber(estimate.message(placeholder)) or 0
+  end
+  local left = nil
+  if per then left = sum + placeholder_tokens end
+  local function kept_tokens()
+    if left then return left end
+    return estimate.total(kept)
+  end
+
   -- 按"组"丢：带 tool_calls 的 assistant + 紧跟的 tool 结果是一个不可拆的单位。
   -- 以前逐条丢最早的消息：丢掉 assistant（tool_calls）却留下它的 tool 结果 → 请求体里
   -- 出现孤立的 role=tool（或 assistant 的调用没有对应结果）→ 网关直接
@@ -523,12 +610,23 @@ local function fit_messages(opts, messages, estimate, usable, window, window_fro
     return false
   end
   local function drop_group(group)
-    for index = group.first, group.last do keep[index] = false end
+    for index = group.first, group.last do
+      if keep[index] then
+        if left then left = left - (tonumber(per[index]) or 0) end
+        keep[index] = false
+      end
+    end
+  end
+  -- `kept` / `dropped` 只在最后重建一次：增量路径下循环里没人读它们（`kept` 的唯一
+  -- 用途是最后返回 / 写进 session，以及老写法下 estimate.total 要读的那份）。
+  -- 丢组的循环里每轮都 build 一遍同样是白费 —— 一次兜底丢 200 组就是 200 次 O(n)。
+  local function rebuild()
+    if not per then kept, dropped = build(keep) end
   end
 
   -- 第一轮：只丢非保护段（整组丢）
   local guard = #groups
-  while estimate.total(kept) > usable and guard > 0 do
+  while kept_tokens() > usable and guard > 0 do
     local victim = nil
     for _, group in ipairs(groups) do
       if keep[group.first] and not guarded(group) then victim = group; break end
@@ -536,14 +634,14 @@ local function fit_messages(opts, messages, estimate, usable, window, window_fro
     if not victim then break end
     drop_group(victim)
     guard = guard - 1
-    kept, dropped = build(keep)
+    rebuild()
   end
 
   -- 第二轮（应急）：连保护段都装不下 → 只留占位 + 首组（含 1）+ 尾组（含 n）
-  if estimate.total(kept) > usable then
+  if kept_tokens() > usable then
     protected = { [1] = true, [n] = true }
     guard = #groups
-    while estimate.total(kept) > usable and guard > 0 do
+    while kept_tokens() > usable and guard > 0 do
       local victim = nil
       for _, group in ipairs(groups) do
         if keep[group.first] and not guarded(group) then victim = group; break end
@@ -551,15 +649,20 @@ local function fit_messages(opts, messages, estimate, usable, window, window_fro
       if not victim then break end
       drop_group(victim)
       guard = guard - 1
-      kept, dropped = build(keep)
+      rebuild()
     end
   end
 
-  local after = estimate.total(kept)
+  -- 最后的数是增量的那份（left），不再重扫一遍：它就是 kept 的和（占位 + 留下的各
+  -- 条），而 kept 的内容正是由 keep[] 决定的。老写法（没有 per）才回落到 total。
+  local after = kept_tokens()
+  -- 增量路径下循环里没重建过 kept/dropped，这里补一次：调用方要拿到 kept 这份数组
+  -- （写进 session.messages）和 dropped 这个计数（进事件给前端看"丢了几条"）。
+  if per then kept, dropped = build(keep) end
   if after > usable then return nil, { dropped = dropped, tokens_after = after } end
   opts.session.messages = kept
   opts.ctx.session.messages = kept
-  measured[opts.session.id] = nil
+  measured_set(opts.session.id, nil)
   return kept, { dropped = dropped, tokens_after = after, window = window, window_from = window_from }
 end
 
@@ -673,7 +776,7 @@ local function compact_if_needed(opts)
       opts.session.messages = pruned
       opts.ctx.session.messages = pruned
       messages = pruned
-      measured[opts.session.id] = nil
+      measured_set(opts.session.id, nil)
       tokens = estimate.total(pruned)
       emit(opts, { ev = "prune", pruned = report.pruned, saved_chars = report.saved,
         tokens = tokens, window = usable })
@@ -790,7 +893,7 @@ local function compact_if_needed(opts)
   opts.session.messages = out
   opts.ctx.session.messages = out
   -- 那个测量已经不描述新 prompt 了，留着会让下一次判定用过期的数。
-  measured[opts.session.id] = nil
+  measured_set(opts.session.id, nil)
   emit(opts, {
     ev = "compact", from = #messages, to = #out,
     version = report and report.version or nil,

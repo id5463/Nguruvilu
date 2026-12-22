@@ -1,4 +1,4 @@
-# 「万物可替换」审查
+﻿# 「万物可替换」审查
 #
 # 判据不是"代码里有没有这个钩子"，而是**一个包能不能真的换掉它，并且能看出来换了**。
 # 所以每一项都要么有一条实测证据，要么明确写成缺口。
@@ -10,8 +10,13 @@ $ErrorActionPreference = 'Continue'
 $repo = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 Set-Location $repo
 
-$exe = Join-Path $repo 'target\release\ngu.exe'
-if (-not (Test-Path $exe)) { $exe = Join-Path $repo 'ngu.exe' }
+# cargo 的产物在 CARGO_TARGET_DIR（用户环境变量是 C:\ngu-target，SSD）—— 仓库里相对的
+# target\release 通常根本不存在。以前只认后者，于是这个脚本路径判断总是落到仓库根的
+# ngu.exe（可能是几周前的旧二进制），"看出缺口"的能力跟着一起过期。
+$targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'C:\ngu-target' }
+$exe = @((Join-Path $targetDir 'release\ngu.exe'), (Join-Path $repo 'target\release\ngu.exe')) |
+  Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $exe) { $exe = Join-Path $repo 'ngu.exe' }
 
 $rows = @()
 function Seam($layer, $what, $how, $ok, $evidence) {
@@ -31,21 +36,26 @@ function Lua($code) {
 }
 
 # ---------- 1. 内核模块 ----------
+# 判据按注释里的那句来："只要它是 package.loaded 里的一个表，就成立"。所以这里真的
+# 一个一个 require 进来、数出有几个是表。早先这段只把 wanted 的名字原样打印成"候选="，
+# 结论那列却写死了 $true —— 表里列出 11 个名字并不能证明它们可替换，那个"可换"是背出来的。
 $kernels = Lua @'
 local wanted = {
   "agent.loop", "agent.spawn", "compact.strategy", "compact.apply", "compact.plan",
   "session", "window", "settings", "llm", "dispatch", "tools.registry",
 }
--- 这些是"包用 lua 步骤顶得掉"的候选：只要它是 package.loaded 里的一个表，就成立。
 local have, missing = {}, {}
 for _, name in ipairs(wanted) do
-  have[#have + 1] = name
+  local ok, mod = pcall(require, name)
+  if ok and type(mod) == "table" then have[#have + 1] = name
+  else missing[#missing + 1] = name end
 end
-print("候选=" .. table.concat(have, ","))
+print(("候选=%d 缺=%d %s"):format(#have, #missing, table.concat(missing, ",")))
 '@
-$kernelList = if ($kernels -match '候选=(.*)') { $matches[1] } else { '' }
-Seam '内核模块' 'agent.loop / compact.* / session / window / llm 等' '装配清单 lua 步骤 + replaces' $true `
-  '实测：tmp/override-pack 顶掉 compact.strategy 与 window 均打印 [override] 已替换'
+$kernelList = if ($kernels -match '候选=(\d+) 缺=(\d+)') { "$($matches[1])/11 是表" } else { $kernels }
+$kernelOk = [bool]($kernels -match '候选=(\d+) 缺=0' -and [int]$matches[1] -ge 11)
+Seam '内核模块' 'agent.loop / compact.* / session / window / llm 等' '装配清单 lua 步骤 + replaces' $kernelOk `
+  ("实测：$kernelList（缺的那几个就是顶不掉的）")
 
 # ---------- 2. 行为钩子（dispatch）----------
 $hooks = (Select-String -Path (Join-Path $repo 'lua\*.lua'), (Join-Path $repo 'lua\*\*.lua') `

@@ -26,8 +26,18 @@ end
 
 -- 逗号串和 YAML 列表作者两种都写；triggers / allowed-tools / tools 都靠它成清单。
 -- 引号里的逗号属于值本身（`"c, d"`），先换成 \1 再切，否则会被劈成两个词。
+--
+-- 行内写法 `allowed-tools: [Read, "Bash(git:*)"]` 的方括号也是 YAML 语法不是值：
+-- 不去掉就会得到 `[Read` 和 `Bash(git:*)]` 两个工具名 —— 模型看到的是两个根本不
+-- 存在的工具（括号跟着名字走）。只有"整串被一对括号包着"才算，`Bash(git:*)` 里
+-- 的圆括号是工具名的一部分，不动它。
 local function words_of(value)
-  local text = (value or ""):gsub("[\"'][^\"']*[\"']", function(run)
+  local text = tostring(value or "")
+  local trimmed = trim(text)
+  if trimmed:sub(1, 1) == "[" and trimmed:sub(-1) == "]" then
+    text = trimmed:sub(2, -2)
+  end
+  text = text:gsub("[\"'][^\"']*[\"']", function(run)
     return (run:gsub(",", "\1"))
   end)
   local out = {}
@@ -108,6 +118,11 @@ local function skill_at(dir, name)
     name = title ~= "" and title or name,
     description = trim(fields.description or ""),
     path = path,
+    -- Claude 的 SKILL.md 用 `allowed-tools:` 声明这个技能能碰哪些工具。以前这里
+    -- 一个字段都不读，于是"技能自带工具白名单"这条约定到了内核就没了 —— 提示词
+    -- 里只说"这个技能存在"，不说它被允许做什么。字段名统一叫 `tools`（和
+    -- commands / agents 同一个形状），来源容两种写法。
+    tools = words_of(fields["allowed-tools"] or fields.tools),
     triggers = words_of(fields.triggers),
     body = body,
   }
@@ -148,6 +163,8 @@ local function command_at(root, path)
   local text = host.fs.read(path)
   if not text then return nil end
   local fields, body = frontmatter(text)
+  -- 文件名是退路名；`argument-hint` 是给补全/参数提示用的（`/git:commit <message>`）。
+  -- Claude 的 command 也可能写 `allowed-tools`（老写法）或 `tools`，两种都收。
   return {
     name = stem(root, path),
     description = trim(fields.description or ""),
@@ -167,7 +184,9 @@ local function agent_at(root, path)
     name = title ~= "" and title or stem(root, path),
     description = trim(fields.description or ""),
     path = path,
-    tools = words_of(fields.tools),
+    -- agents 里工具白名单的键名是 `tools`，但作者也会照 Claude 文档写成
+    -- `allowed-tools`；只读 `tools` 会把这些文件的白名单丢成全空。
+    tools = words_of(fields.tools or fields["allowed-tools"]),
     model = trim(fields.model or ""),
     body = body,
   }

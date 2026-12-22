@@ -23,6 +23,16 @@ local function trim(t) return (t:gsub("^%s+", ""):gsub("%s+$", "")) end
 local function slash(p) return (p:gsub("\\", "/")) end
 local function base(p) return slash(p):gsub("/+$", ""):match("([^/]+)$") or p end
 
+-- 技能名的比较键：折叠空白 + 小写。
+--
+-- 名字是人写的，`Ticket-Protocol` 和 `ticket-protocol`、`a  b` 和 `a b` 在模型眼里
+-- 是同一个技能（`read_skill` 也按小写匹配），而按字节比会把它们当成两个 —— 于是
+-- 提示词里出现两条一样的名字，模型抄回来的那次读落到谁身上不由这里决定。
+-- 提示词那一段用的是同一个键，天平的这一头在 `skills.prompt`。
+local function key_of(name)
+  return (tostring(name or ""):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")):lower()
+end
+
 -- 带冒号的值只能靠引号保住，而扁平解析器按第一个冒号切，所以切完再去引号。
 local function unquote(v)
   local q = v:sub(1, 1)
@@ -89,32 +99,44 @@ local function entry(text, path, fallback)
   }
 end
 
-local function has_manifest(entries)
+-- 清单文件认名字（不分大小写）：Windows 上落盘成了 `Skill.md` 的目录是真会有的，
+-- 而按字节比只会得出"这个目录没有 SKILL.md"，接着往下一层走，最后这个技能凭空消失。
+-- 路径用**真实的那一条**，不拼一个 `SKILL.md` 出来去读一个不存在的文件。
+local function manifest_of(entries)
   for _, item in ipairs(entries) do
-    if item.name == "SKILL.md" and not item.is_dir then
-      return true
+    if not item.is_dir and type(item.name) == "string"
+      and item.name:lower() == "skill.md" then
+      return item.name
     end
   end
-  return false
+  return nil
+end
+
+-- 名录条目自身能不能拼进路径：`host.fs.list` 只给 basename，但这条假设不该只由
+-- 宿主的实现保证 —— 一个带分隔符或 `..` 的条目名能让遍历走出根去。
+local function safe_child(name)
+  return type(name) == "string" and name ~= "" and name ~= "." and name ~= ".."
+    and not name:find("[/\\]")
 end
 
 -- 目录里有 SKILL.md 就是技能，不再往下走：技能自己的 references/ 不是技能。
 local function walk(dir, depth, out)
-  local entries = host.fs.list(dir)
-  if not entries then
+  local listed, entries = pcall(host.fs.list, dir)
+  if not listed or type(entries) ~= "table" then
     return
   end
-  if has_manifest(entries) then
-    local path = dir .. "/SKILL.md"
+  local manifest = manifest_of(entries)
+  if manifest then
+    local path = dir .. "/" .. manifest
     -- 读不了的一个文件只丢这一个技能，不该丢掉整个根。
-    local text = host.fs.read(path)
-    if text then
+    local ok, text = pcall(host.fs.read, path)
+    if ok and type(text) == "string" then
       out[#out + 1] = entry(text, path, base(dir))
     end
   elseif depth > 0 then
     for _, item in ipairs(entries) do
       local hidden = item.name:match("^%.") ~= nil
-      if item.is_dir and not hidden and not SKIP[item.name] then
+      if item.is_dir and safe_child(item.name) and not hidden and not SKIP[item.name] then
         walk(dir .. "/" .. item.name, depth - 1, out)
       end
     end
@@ -183,20 +205,47 @@ function M.roots_for(opts)
     allowed = {}
     for _, name in ipairs(only) do allowed[tostring(name)] = true end
   end
-  local ok_entries, entries = pcall(ledger.entries, { session = session })
+  -- pcall 收了三个值：`entries` 的失败原因在第二个返回里，只收前两个就把它丢了，
+  -- 外面看到的是"账本出问题"却没有说什么问题。
+  local ok_entries, entries, entries_err = pcall(ledger.entries, { session = session })
   if not ok_entries or type(entries) ~= "table" then
-    return { home .. "/skills", home .. "/packs" }
+    -- 账本读不出来时**不**退回 `home/packs`：白名单和停用都在账本这条路上，绕过去
+    -- 等于把一段对话看不见的包技能又塞回提示词（读数的人只会以为"隔离不管用"）。
+    -- 少给几个包技能是保守的失败，多给是破了隔离。
+    local why = tostring(ok_entries and entries_err or entries)
+    if type(host.log) == "function" then
+      host.log { level = "warn", text = "skills.scan: 读不了账本，这个根只给用户自己的技能：" .. why }
+    end
+    return { home .. "/skills" }
   end
   local names = {}
   for name in pairs(entries) do names[#names + 1] = name end
   table.sort(names)
+
+  -- 同一个目录只给一次：账本里两个包指向同一个目录（升级残留、软链）会扫两遍，
+  -- 第二遍的朗读全被同名去重丢掉，白白读一倍的磁盘。
+  local seen_root = { [roots[1]] = true }
   for _, name in ipairs(names) do
     if allowed == nil or allowed[name] then
       local entry = entries[name]
       local dir = type(entry) == "table" and entry.dir and slash(entry.dir):gsub("/+$", "") or ""
-      if dir ~= "" then
-        local called, off = pcall(ledger.disabled, name, { session = session })
-        if not (called and off) then
+      if dir ~= "" and not seen_root[dir] then
+        -- `disabled` 返回 `nil, 原因`（读不了停用名单/分层）时，`pcall` 的第一个返回
+        -- 是真而第二个是 nil：既不是"停用了"也不是"没停用"。以前只取第一个值，
+        -- 于是判定失败静默算成"没停用"，停用标记读不到就等于全部启用。
+        local called, off, off_err = pcall(ledger.disabled, name, { session = session })
+        local known = called and type(off) == "boolean"
+        if not known then
+          -- 判不了就**当作停用**：多给技能会破隔离，少给只会少一个技能，而且这里会报。
+          local why = tostring((not called) and off or off_err)
+          if type(host.log) == "function" then
+            host.log {
+              level = "warn",
+              text = ("skills.scan: %s 的停用状态判不了，按停用处理（%s）"):format(name, why),
+            }
+          end
+        elseif not off then
+          seen_root[dir] = true
           roots[#roots + 1] = dir
         end
       end
@@ -224,15 +273,24 @@ function M.scan(roots)
     end
   end
   -- 根按优先级排列，先到的同名技能赢：用户自己的不该被仓库里那份顶掉。
+  --
+  -- 去重的键是 `key_of` 而不是逐字节的名字：`Own-Skill` 和自己的 `own-skill` 在模型
+  -- 眼里是一个（`read_skill` 也按小写找），以前算两个，提示词里就并列两条。
   local found, seen = {}, {}
   for _, skill in ipairs(all) do
-    local id = skill.name:lower()
-    if not seen[id] then
+    local id = key_of(skill.name)
+    if id ~= "" and not seen[id] then
       seen[id] = true
       found[#found + 1] = skill
     end
   end
+  -- 名字（小写折叠后）相同再比路径：不做这个兜底，`Ticket` 与 `ticket` 的先后就由
+  -- sort 的实现和输入顺序决定，而这份顺序会进系统提示词。
   table.sort(found, function(a, b)
+    local an, bn = key_of(a.name), key_of(b.name)
+    if an ~= bn then
+      return an < bn
+    end
     if a.name ~= b.name then
       return a.name < b.name
     end

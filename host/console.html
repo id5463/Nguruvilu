@@ -127,7 +127,7 @@ function row(p) {
   tr.innerHTML =
     '<td><span class="dot ' + cls + '"></span>' + text + '</td>' +
     '<td class="title" title="' + (p.session || '') + '">' +
-      '<a href="/?s=' + encodeURIComponent(p.session) + '">' +
+      '<a href="/#s=' + encodeURIComponent(p.session) + '">' +
       (p.title ? p.title.replace(/[<>&]/g, '') : p.session) + '</a>' +
       ' <span class="muted">· ' + ago(p.mtime ? p.mtime * 1000 : 0) + '</span>' +
     '</td>' +
@@ -136,7 +136,7 @@ function row(p) {
     '<td></td>';
   const cell = tr.lastElementChild;
   const open = document.createElement('a');
-  open.href = '/?s=' + encodeURIComponent(p.session);
+  open.href = '/#s=' + encodeURIComponent(p.session);
   open.textContent = '打开';
   open.style.marginRight = '8px';
   cell.appendChild(open);

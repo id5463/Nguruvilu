@@ -166,6 +166,23 @@ local function read_file(path)
   return doc
 end
 
+-- 读—改—写不是原子的：两个进程（或同一进程的两个协程）各读一份旧表、各写回一
+-- 一份新表，后写的那份就把先写那一个包抹掉 —— 而两处调用都返回成功。
+--
+-- # 为什么不做锁文件
+--
+-- 宿主的 fs 没有独占创建（O_EXCL）也没有 rename/lockf，`host.fs.write` 是无条件
+-- 覆盖。Lua 侧拿 exists→write 拼出来的"锁"在两边同一毫秒进来时两边都判"空"，
+-- 那不是锁，那是一个看起来像锁的竞态 —— 写一套假的互斥比不写更坏，因为读代码
+-- 的人会以为这里安全。
+--
+-- # 为什么是"写前重读一次 + 重试"
+--
+-- 真正需要保证的只有一件事：我这份新表是基于别人最新那份算出来的。所以每轮重
+-- 试都重新读原始字节、重算新表、再比一次原始字节有没有变；变了就整轮重来。单写
+-- 者时它退化成一次普通写；两写者撞上时后一个重算，两个包都在。
+local MUTATE_TRIES = 8
+
 -- 原子性是 host.fs.write 的责任（临时文件 + rename），这里不造第二套。目录要自己建：
 -- 会话层的 `sessions/<id>/` 在第一次记账时才存在。
 local function write_file(path, doc)
@@ -180,6 +197,32 @@ local function write_file(path, doc)
     return nil, ("pack.ledger: 写不了 %s：%s"):format(path, tostring(write_err))
   end
   return true
+end
+
+--- 读—改—写：`mutate(doc)` 在拿到最新 doc 之后就地改它，返回 `doc` 或 `nil, 原因`。
+--- 只在原始字节和读完时一致的情况下才落盘，否则整轮重来（见上面的理由）。
+local function mutate_file(path, mutate)
+  local last_why
+  for _ = 1, MUTATE_TRIES do
+    local before = host.fs.exists(path) and host.fs.read(path) or nil
+    local doc, read_err = read_file(path)
+    if not doc then return nil, read_err end
+
+    local replaced, why = mutate(doc)
+    if not replaced then return nil, why end
+
+    -- 重新读字节再比：这一步和 write 之间还是有一个毫秒级的窗口，但它把"整个读—
+    -- 改—写都在竞态里"缩成了"最后一次比较之后"；缩不到零是因为宿主没有原子 CAS。
+    local now = host.fs.exists(path) and host.fs.read(path) or nil
+    if now == before then
+      local wrote, write_err = write_file(path, doc)
+      if not wrote then return nil, write_err end
+      return doc
+    end
+    last_why = "账本在读和写之间变了"
+  end
+  return nil, ("pack.ledger: %s 在 %d 次重试里一直变（最后一次：%s），这次没写")
+    :format(path, MUTATE_TRIES, tostring(last_why))
 end
 
 local function layers(session)
@@ -292,11 +335,6 @@ function M.record(spec)
   local layer, layer_err = layer_of(list, wanted, "，而当前没有会话（给 session 或 NGU_SESSION）")
   if not layer then return nil, layer_err end
 
-  local doc, read_err = read_file(layer.ledger)
-  if not doc then return nil, read_err end
-
-  local existing = doc.packs[name]
-  local entry = type(existing) == "table" and copy_of(existing) or {}
   -- 只有调用方**确实知道**目录时才写它。
   --
   -- 两个调用方的知识不一样：`pack.install` 知道自己把它放在哪（`spec.dir`），
@@ -305,37 +343,47 @@ function M.record(spec)
   -- `<home>/packs/<名字>-<版本>`，而它手里没有版本 → `<名字>-`。磁盘上明明好着，
   -- 下一次装载却报"目录不存在 …/packs/fake-plugin-"，看起来像包坏了。
   local known = type(spec.dir) == "string" and tidy(spec.dir) ~= "" and tidy(spec.dir) or nil
-  local existing_version = type(existing) == "table" and type(existing.version) == "string"
-    and existing.version or ""
-  local fallback_version = version ~= "" and version or existing_version
-  local root = known or (tidy(host.home or "") .. ("/packs/%s-%s"):format(name, fallback_version))
 
-  entry.name = name
-  if version ~= "" or entry.version == nil then entry.version = version end
-  entry.scope = layer.scope
-  entry.dir = known or entry.dir or root
-  entry.installed_at = entry.installed_at or stamped()
+  -- 算好的那一条，交给下面按层过滤的扫描自己用（`pack.list` 要 scope 和 disabled）。
+  -- 放在外面是为了让 `mutate_file` 多轮重试时每次都用同一份输入算出新表，而返回值
+  -- 仍然是最终落盘的那一条。
+  local chosen
+  local doc, mutate_err = mutate_file(layer.ledger, function(current)
+    local existing = current.packs[name]
+    local entry = type(existing) == "table" and copy_of(existing) or {}
+    local existing_version = type(existing) == "table" and type(existing.version) == "string"
+      and existing.version or ""
+    local fallback_version = version ~= "" and version or existing_version
+    local root = known
+      or (tidy(host.home or "") .. ("/packs/%s-%s"):format(name, fallback_version))
 
-  if spec.files ~= nil then
-    local names, paths_err = paths(spec.files)
-    if not names then return nil, paths_err end
-    local files, hash_err = fingerprint(names, root)
-    if not files then return nil, hash_err end
-    entry.files = files
-  elseif entry.files == nil then
-    entry.files = {}
-  end
+    entry.name = name
+    if version ~= "" or entry.version == nil then entry.version = version end
+    entry.scope = layer.scope
+    entry.dir = known or entry.dir or root
+    entry.installed_at = entry.installed_at or stamped()
 
-  if spec.steps ~= nil then
-    entry.steps = steps_of(spec.steps)
-  end
+    if spec.files ~= nil then
+      local names, paths_err = paths(spec.files)
+      if not names then return nil, paths_err end
+      local files, hash_err = fingerprint(names, root)
+      if not files then return nil, hash_err end
+      entry.files = files
+    elseif entry.files == nil then
+      entry.files = {}
+    end
 
-  doc.version = VERSION
-  doc.packs[name] = entry
+    if spec.steps ~= nil then
+      entry.steps = steps_of(spec.steps)
+    end
 
-  local wrote, write_err = write_file(layer.ledger, doc)
-  if not wrote then return nil, write_err end
-  return entry
+    current.version = VERSION
+    current.packs[name] = entry
+    chosen = entry
+    return current
+  end)
+  if not doc then return nil, mutate_err end
+  return chosen
 end
 
 --- 一段对话看得见的全部包，`name -> entry`。会话层同名覆盖全局层。

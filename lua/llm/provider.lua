@@ -46,6 +46,14 @@ for id in pairs(APIS) do KNOWN[#KNOWN + 1] = id end
 table.sort(KNOWN)
 KNOWN = table.concat(KNOWN, ", ")
 
+-- 查表之前先把名字归一：首尾空白去掉、小写化。见 `resolve` 的注释。
+local function trim_lower(text)
+  if type(text) ~= "string" then return nil end
+  local one = text:match("^%s*(.-)%s*$")
+  if one == nil or one == "" then return nil end
+  return one:lower()
+end
+
 -- `require` 会把本文件绑死在装配那一刻的那份兄弟模块上，包换掉就不生效，
 -- 所以只查 `package.loaded`，并允许调用方从 deps 直接传。
 local function declaration(name, deps)
@@ -58,9 +66,19 @@ local function declaration(name, deps)
 end
 
 -- 厂商变体优先于形状默认：Azure 的凭据头只有在这里才查得到。
+--
+-- 大小写与首尾空白不决定认不认得：`providers.lua` 的 `get` 已经这么做了（"名字来自
+-- 配置、命令行和包，大小写与首尾空格不该决定认不认得"），同一条规矩得管到这里 ——
+-- 设置的 `api` 写着 `"Azure"`、`"Claude"` 的人不该收到一句"缺 Azure 的实现
+-- llm.api.Azure"。之前这里直接拿原串查表，于是 `api="Azure"` 一把抛错。
 local function resolve(api, provider)
-  local id = ALIAS[api] or api
-  local pair = provider and (provider .. "/" .. id)
+  local id = trim_lower(api)
+  id = ALIAS[id] or id
+  -- provider 也要归一：`"  "` 在 Lua 里是真值，直接拼会得到 "  /anthropic-messages"，
+  -- 查不到表 —— 更糟的是 `trim_lower` 返回 nil 时 `..` 直接抛（试过：
+  -- `attempt to concatenate a nil value`）。空白 provider 等于"没指定"。
+  local who = trim_lower(provider)
+  local pair = who and (who .. "/" .. id)
   return (pair and APIS[pair]) and pair or id
 end
 

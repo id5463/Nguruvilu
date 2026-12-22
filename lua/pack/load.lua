@@ -123,12 +123,34 @@ local function attach_plugin(registry, protocol, id)
         -- 插件工具可能跑很久（浏览器等待、深搜、起子代理）。settings 里一直有
         -- `plugin_timeout_secs`（默认 600），但以前没人把它传给 protocol.call —— 于是
         -- 落到默认 5 秒：5 秒一到就报"没有回答"，而插件其实还在干活。
+        --
+        -- # 0 是什么意思
+        --
+        -- 和 settings 里其它 `*_secs` 一个约定（`subagent_wall_secs` 的 `> 0` 才生效、
+        -- `llm_retry_times` 的 0 = 不重试）：**0 = 不设上限**。这个值不能原样交给
+        -- `plugin.protocol.call` —— 它内部是 `deadline = now + (timeout or 5) * 1000`，
+        -- 0 在 Lua 里是真值，于是 deadline 就是"现在"，调用当场超时并报"0 秒内没有
+        -- 回答"，看起来像插件坏了。所以 0 在这里换成一个"够久"的整秒数（约 24.8 天）
+        -- 递过去。真正的修法在 `plugin.protocol`（它该把 0 当无上限）——那一侧由
+        -- lua-skills-plugin 改；这里先保证**调用方**不会把"无上限"翻成"立刻超时"。
+        --
+        -- 读不到设置（没装 settings 模块的探针）时用 600 而不是留 nil：留 nil 会让
+        -- protocol 掉回它自己的 5 秒默认，和 settings 里写着的默认值不一致。
         handler = function(args)
+          local NO_LIMIT_SECS = 2147483
+          local FALLBACK_SECS = 600
           local store = package.loaded["settings"]
-          local timeout = nil
+          local timeout = FALLBACK_SECS
           if type(store) == "table" and type(store.read) == "function" then
             local ok, value = pcall(store.read, "plugin_timeout_secs")
-            if ok then timeout = tonumber(value) end
+            local seconds = ok and tonumber(value) or nil
+            if seconds == nil then
+              timeout = FALLBACK_SECS
+            elseif seconds <= 0 then
+              timeout = NO_LIMIT_SECS
+            else
+              timeout = math.floor(seconds)
+            end
           end
           return protocol.call(id, name, args, timeout)
         end,

@@ -77,6 +77,9 @@ export type CompactEv = EvBase & {
   pinned?: number
   tokens_before?: number
   tokens_after?: number
+  // loop.lua:801 还发了这两个（消息条数，压缩前后）。
+  from?: number
+  to?: number
 }
 
 /** 没压成。reason 是给人看的一句话（"占了 3/128000"这种）。 */
@@ -101,6 +104,41 @@ export type PruneEv = EvBase & {
   saved_chars?: number
   tokens?: number
   window?: number
+}
+
+/** 剪枝生效了，但剪枝记录没写进会话文件。 */
+export type PruneRecordFailedEv = EvBase & {
+  ev: 'prune.record_failed'
+  reason?: string
+}
+
+/** 摘要失败，退回裁剪（loop.lua:768 发的）。 */
+export type CompactFallbackEv = EvBase & {
+  ev: 'compact.fallback'
+  reason?: string
+  dropped?: number
+  tokens_before?: number
+  tokens_after?: number
+  window?: number
+  window_from?: string
+}
+
+/** 摘要后仍超窗，硬截断到装得下（loop.lua:815 发的）。 */
+export type CompactDroppedEv = EvBase & {
+  ev: 'compact.dropped'
+  dropped?: number
+  tokens_before?: number
+  tokens_after?: number
+}
+
+/** 请求失败/只思考没正文后按退避重试（loop.lua:334 / :348 发的）。 */
+export type LlmRetryEv = EvBase & {
+  ev: 'llm.retry'
+  attempt?: number
+  reason?: string
+  wait_ms?: number
+  idle_secs?: number
+  effort?: string
 }
 
 /** 包集合变了（对话中途换包），下一步请求会带新的工具表。 */
@@ -139,8 +177,12 @@ export type Ev =
   | CompactEv
   | CompactSkippedEv
   | CompactRecordFailedEv
+  | CompactFallbackEv
+  | CompactDroppedEv
   | PruneEv
+  | PruneRecordFailedEv
   | PacksEv
+  | LlmRetryEv
   | TurnEndEv
   | ErrorEv
   | SessionEndEv

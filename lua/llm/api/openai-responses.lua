@@ -150,6 +150,13 @@ local function wire_tools(tools)
   return out
 end
 
+-- `finish` 在 `handle` 之后才定义，但 `handle` 里要调它（response.completed /
+-- response.incomplete 就是收尾）。没有这句前置声明，`handle` 里那个 `finish` 会被
+-- 当成**全局变量**去调 —— 运行时会抛 "attempt to call a nil value (global 'finish')"，
+-- 也就是每一条走到 completed 的 Responses 流都崩在收尾那一帧上。
+-- 本仓库的 Lua 5.5 内核不许有隐式全局，所以这里显式声明，后面用 `finish =` 赋值。
+local finish
+
 -- 一帧事件 → 内部事件。返回 false 表示停止读流。
 local function handle(st, event)
   local kind = type(event.type) == "string" and event.type or ""
@@ -173,7 +180,24 @@ local function handle(st, event)
   elseif kind == "response.function_call_arguments.delta" then
     local index = type(event.output_index) == "number" and event.output_index
       or st.items[event.item_id] or 0
+    -- 记下"这个 index 的参数是流式拼出来的"：done 帧里往往还会带一份**整串**
+    -- arguments，已经拼过就再拼一遍会得到 `{...}{...}` 这种坏 JSON。
+    st.streamed[index] = true
     st.toolcalls.push(st.acc, { index = index, ["function"] = { arguments = event.delta } })
+    return true
+  elseif kind == "response.function_call_arguments.done" then
+    -- 官方文档里这个名字是"参数发完了，整串在这里"。OpenAI 自己发 delta 之后也发它，
+    -- 但有的网关**只发 done**（不发 delta，也不发 output_item.done 里的 item.arguments）
+    -- —— 不认这一帧，模型收到的调用就是 `{}`（实测：added + arguments.done 两个事件
+    -- 走过去，arguments 变成了 `{}`）。已经流式拼过就不补，补了会得到 `{...}{...}`。
+    if type(event.arguments) == "string" and event.arguments ~= "" then
+      local index = type(event.output_index) == "number" and event.output_index
+        or st.items[event.item_id] or 0
+      if not st.streamed[index] then
+        st.streamed[index] = true
+        st.toolcalls.push(st.acc, { index = index, ["function"] = { arguments = event.arguments } })
+      end
+    end
     return true
   elseif kind == "response.output_item.done" then
     local item = type(event.item) == "table" and event.item or {}
@@ -182,12 +206,17 @@ local function handle(st, event)
       if type(item.arguments) == "string" and item.arguments ~= "" then
         local index = type(event.output_index) == "number" and event.output_index or 0
         local have = st.items[item.id or item.call_id]
-        if have == nil or st.acc._tc == nil then
+        if have == nil then
           st.toolcalls.push(st.acc, {
             index = index, id = item.call_id or item.id,
             ["function"] = { name = item.name, arguments = item.arguments },
           })
           st.items[item.id or item.call_id] = index
+        elseif not st.streamed[have or index] then
+          -- 头在 added 帧里给过（名字有了），参数全在这里：**只补 arguments**。
+          -- 上一版这段整条跳过了（`have ~= nil` 就什么都不做），于是"先 added
+          -- 后 done、中间没有 delta"的网关丢掉全部参数，模型收到的调用是 `{}`。
+          st.toolcalls.push(st.acc, { index = have, ["function"] = { arguments = item.arguments } })
         end
       end
     end
@@ -205,6 +234,11 @@ local function handle(st, event)
       local odetails = type(usage.output_tokens_details) == "table" and usage.output_tokens_details or {}
       if type(odetails.reasoning_tokens) == "number" then ev.reasoning = odetails.reasoning_tokens end
       if next(ev, "kind") and not emit(st, ev) then return false end
+      -- 返回值里的 `usage` 是收尾汇总，不是事件：openai-completions 那条路也是
+      -- 把最后一帧的 usage 存进 `st.usage` 再放进返回值，这里之前**没存**，
+      -- 于是 `M.stream` 的 `usage = st.usage` 永远是 nil —— 上层（agent.loop）
+      -- 的"流里一个 usage 都没收到就用返回值兜底"这条路对 Responses 等于死的。
+      st.usage = ev
     end
     local reason = kind == "response.incomplete" and "incomplete" or "stop"
     return finish(st, reason)
@@ -218,7 +252,7 @@ local function handle(st, event)
   return true
 end
 
-local function finish(st, reason)
+finish = function(st, reason)
   if st.stopped then return true end
   st.stopped = true
   st.reason = st.reason or reason
@@ -238,7 +272,7 @@ function M.stream(opts)
     error("openai-responses: 需要 {model, on_event}", 2)
   end
   local st = { opts = opts, toolcalls = dep(opts, "toolcalls"), acc = {}, text = {},
-    thinking = {}, items = {} }
+    thinking = {}, items = {}, streamed = {} }
 
   local system_parts = {}
   local input = wire_input(opts.messages, system_parts)
@@ -299,10 +333,13 @@ function M.stream(opts)
       if st.stopped then return false end
       local data = type(frame.data) == "string" and frame.data:match("^%s*(.-)%s*$") or ""
       if data == "" or data == "[DONE]" then return true end
-      local parsed, why = host.json_decode(data)
+      -- pcall：坏 JSON 时 host.json_decode 是抛而不是返回 nil（同 sse.lua 那条）。
+      local ok, parsed, why = pcall(host.json_decode, data)
+      if not ok then parsed, why = nil, parsed end
       if type(parsed) ~= "table" then
+        -- 宿主抛的错带整段栈回溯：只留第一行（哪一行第几列）。
         st.failure = ("openai-responses: 这一帧解不成 JSON（%s）：%s")
-          :format(tostring(why), data:sub(1, 200))
+          :format(tostring(why):match("^[^\n]*") or "", data:sub(1, 200))
         return false
       end
       local keep = handle(st, parsed)

@@ -1,4 +1,4 @@
-# nguruvilu v2 分节认证
+﻿# nguruvilu v2 分节认证
 #
 # # 为什么按"节"跑，而不是一条大套件
 #
@@ -28,14 +28,20 @@ $script:fail = 0
 $script:skip = 0
 $script:failed = @()
 
-# 用**仓库根**那份 exe，不是 target\release 里的。
+# 用**仓库根**那份 exe，不是 release 目录里的。
 #
-# 界面目录是相对 exe 解析的：从 target\release 起服务，它会去找
-# target\release\ui\dist —— 那不存在，首页就是 404，而 error 里只会说 404。
+# 界面目录是相对 exe 解析的：从 release 目录起服务，它会去找 <exe 旁>/ui\dist
+# —— 那不存在，首页就是 404，而 error 里只会说 404。
 # 所以先把刚编好的二进制同步到仓库根，再统一用它。
+#
+# release 目录在哪要看 CARGO_TARGET_DIR：用户环境变量里设的是 C:\ngu-target（SSD），
+# 仓库里那个相对的 target\release 通常**根本不存在** —— 早先只认它，于是"同步刚编好的
+# 二进制"这一步一直静默地什么也没做。
+$targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'C:\ngu-target' }
 $exe = Join-Path $repo 'ngu.exe'
-$built = Join-Path $repo 'target\release\ngu.exe'
-if (Test-Path $built) {
+$built = @((Join-Path $targetDir 'release\ngu.exe'), (Join-Path $repo 'target\release\ngu.exe')) |
+  Where-Object { Test-Path $_ } | Select-Object -First 1
+if ($built) {
   $copy = $true
   if (Test-Path $exe) {
     $copy = (Get-Item $built).LastWriteTime -gt (Get-Item $exe).LastWriteTime
@@ -43,6 +49,7 @@ if (Test-Path $built) {
   if ($copy) { Copy-Item $built $exe -Force }
 }
 if (-not (Test-Path $exe)) { $exe = $built }
+if (-not $exe) { throw "找不到 ngu.exe（找过仓库根和 $targetDir\release）" }
 
 # ---------------------------------------------------------------- 小工具
 
@@ -146,9 +153,25 @@ function Section-命令行 {
 }
 
 function Section-服务 {
-  Get-Process ngu -ErrorAction SilentlyContinue | Stop-Process -Force
-  Start-Sleep -Milliseconds 300
+  # **不杀别的 ngu 进程**：这里是"这台机器上所有 ngu.exe"（用户开着的窗口、别的对话进程、
+  # 服务器入口）—— 全局 Stop-Process 会把它掐断（AGENTS 硬规矩 2："不杀正在跑的进程"）。
+  # 早先这里确实是 `Get-Process ngu | Stop-Process -Force`，目的只是为了腾出 8860 端口。
+  # 现在改成"先看端口，被占就说清楚并跳过这一节"，只在本节末尾杀自己起的那一个。
   $port = 8860
+  $busy = $false
+  try {
+    $busy = [bool](Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction Stop)
+  } catch {
+    # 拿不到 Get-NetTCPConnection（老系统/权限）就自己试一下：连得上就是被占了。
+    try {
+      $probe = Cmd 'curl.exe' @('-s', '-o', 'NUL', '--max-time', '1', "http://127.0.0.1:$port/") 3
+      $busy = ($probe.out -ne '')
+    } catch { $busy = $false }
+  }
+  if ($busy) {
+    Row '服务起得来' 'SKIP' "port=$port 已被占用 —— 不杀别人，换一个空端口再来（或先关掉占用它的进程）"
+    return
+  }
   $proc = Start-Process -FilePath $exe -ArgumentList '--serve', "127.0.0.1:$port" -PassThru -WindowStyle Hidden `
     -RedirectStandardOutput (Join-Path $repo 'tmp\cert-serve.log') -RedirectStandardError (Join-Path $repo 'tmp\cert-serve-err.log')
   $base = "http://127.0.0.1:$port"
@@ -327,5 +350,7 @@ if ($script:fail -gt 0) {
   Write-Host '失败项：' -ForegroundColor Red
   foreach ($one in $script:failed) { Write-Host "  - $one" }
 }
-Get-Process ngu -ErrorAction SilentlyContinue | Stop-Process -Force
+# 这里以前是 `Get-Process ngu | Stop-Process -Force`（收尾顺手清），它会把**这台机器上
+# 所有** ngu.exe 一起杀掉 —— 用户开着的窗口、别的对话进程、服务器入口都在内。每一节自己
+# 起、自己收（Section-服务 末尾按 $proc.Id 杀），所以这里不需要任何全局清理。
 exit $(if ($script:fail -gt 0) { 1 } else { 0 })

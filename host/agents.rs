@@ -25,48 +25,59 @@ fn safe(value: &str) -> bool {
         && !value.contains('\0')
 }
 
-#[cfg(unix)]
+// 走 host/proc 的那一份（同一套 FFI），不再在这里手写第三条 OpenProcess：
+// 这一版以前只 OpenProcess + CloseHandle，两个毛病：
+//   1. ERROR_ACCESS_DENIED 当成"不在"—— 别人的/受保护的进程明明活着却被报成 stale；
+//   2. 不看进程是否已退出：Windows 上僵尸进程在父进程收尸前 OpenProcess 依然成功，
+//      于是作业已经 .exit 落盘、界面却还挂着"运行中"。
+// proc::alive 两条都处理了（DENIED 即活着；SYNCHRONIZE+WaitForSingleObject 判退出）。
+// 剩下的边界：pid 被系统回收给别人时仍会误报 running —— 这只影响一处文案，
+// 判断"是否结束"的第一依据永远是 .exit（见 list() 里 exit.is_some() 分支）。
 fn pid_alive(pid: u32) -> bool {
-    // 服务器/Linux：/proc/<pid> 在就活着。
-    Path::new(&format!("/proc/{pid}")).exists()
+    crate::proc::alive(pid)
 }
 
-#[cfg(windows)]
-fn pid_alive(pid: u32) -> bool {
-    // 和 host/proc/query.rs 同一套手写 FFI：不额外开 windows-sys feature。
-    use std::ffi::c_void;
-    extern "system" {
-        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
-        fn CloseHandle(handle: *mut c_void) -> i32;
-    }
-    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
-            return false;
-        }
-        CloseHandle(handle);
-        true
-    }
-}
+/// 读日志时取多少字节的尾段。1MB 足够放下一轮的事件流（正文/工具/结束标记），
+/// 而 thinking 占 ~98%，多读也只是多啃 thinking —— 43MB 日志实测读 1MB 是毫秒级。
+/// 上限 4MB 在 `fs::read_tail` 里；这里是调用方的选择，不是硬限制。
+const TAIL_BYTES: usize = 1024 * 1024;
 
-#[cfg(not(any(unix, windows)))]
-fn pid_alive(_pid: u32) -> bool {
-    true
-}
-
-fn read_index(home: &str) -> Vec<Value> {
+/// 读 `delegate/index.json`（每次派活一条记录的账本）。
+///
+/// 它坏了必须**报错**，不能装作"这个对话没派过子代理"：空列表是看得见的假话，
+/// `delegate_list` 会告诉模型"没有子代理"，界面左栏一片空白 —— 而真相是有一整份
+/// 账本的记录读不出来。文件不存在才是空（还没派过活）。文件太大也报错：这个账本
+/// 每 3 秒被界面拉一次，几万个历史记录读进内存只为显示最近 20 条不值当。
+fn read_index(home: &str) -> Result<Vec<Value>> {
+    const MAX_BYTES: u64 = 8 * 1024 * 1024;
     let path = Path::new(home).join("delegate").join("index.json");
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return Vec::new();
+    let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+    if size > MAX_BYTES {
+        bail!(
+            "delegate/index.json 有 {size} 字节，超过 {MAX_BYTES} 字节的账本上限 —— 它只是记录，可以删掉重建"
+        );
+    }
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => bail!("读不了 {}：{error}", path.display()),
     };
-    let Ok(doc) = serde_json::from_str::<Value>(&text) else {
-        return Vec::new();
-    };
-    doc.get("records")
+    // 老账本可能带 BOM（Lua 的 delegate.lua 自己会剥一个），serde_json 不认 BOM：
+    // 不剥的话"能读的文件"会变成"坏内容"，那就把一次放宽改成了一次收紧。
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let doc = serde_json::from_str::<Value>(text).with_context(|| {
+        format!(
+            "delegate/index.json 不是合法 JSON（{}）：文件被写坏或写了一半；它只是账本，删掉它再派一次活会重建",
+            path.display()
+        )
+    })?;
+    // records 不是数组（比如老版本写成别的形状）就算空账本：那不是坏文件，
+    // 只是这个版本没有记录 —— 与"文件解不开"要区分开。
+    Ok(doc
+        .get("records")
         .and_then(|value| value.as_array())
         .cloned()
-        .unwrap_or_default()
+        .unwrap_or_default())
 }
 
 fn meta_fields(path: &Path) -> Vec<String> {
@@ -103,7 +114,7 @@ pub fn list(home: &str, session: &str) -> Result<Vec<Value>> {
     let home_path = Path::new(home);
     let jobs = home_path.join("jobs");
     let mut rows: Vec<(i64, Value)> = Vec::new();
-    for rec in read_index(home) {
+    for rec in read_index(home)? {
         let owner = rec.get("owner").and_then(|v| v.as_str()).unwrap_or("");
         if !session.is_empty() && !owner.is_empty() && owner != session {
             continue;
@@ -200,11 +211,13 @@ fn hint_of(args: Option<&Value>) -> String {
     String::new()
 }
 
-fn locate_log(home: &Path, key: &str) -> (Option<String>, PathBuf) {
+// 账本（records）作为参数传进来，不在这里再读一遍：一次请求读两次同一份文件
+// 除了浪费，还会在"两次读之间文件被改写"时给出前后不一致的两个答案。
+fn locate_log(home: &Path, records: &[Value], key: &str) -> (Option<String>, PathBuf) {
     let jobs = home.join("jobs");
     let delegate = home.join("delegate");
     let mut job: Option<String> = None;
-    for rec in read_index(&home.to_string_lossy()).into_iter().rev() {
+    for rec in records.iter().rev() {
         let same = ["id", "name", "job"].iter().any(|field| {
             rec.get(*field)
                 .and_then(|v| v.as_str())
@@ -250,12 +263,15 @@ pub fn transcript(home: &str, key: &str, chars: usize) -> Result<Value> {
     }
     let home_path = Path::new(home);
     let limit = chars.clamp(500, 20_000);
-    let (job, log) = locate_log(home_path, key);
+    // 账本坏了要在找日志之前就报出来：否则"找不到日志"会把"账本读不出来"
+    // 说成"没有这个子代理"，两个原因完全不同的故障又混成了一件。
+    let records = read_index(home)?;
+    let (job, log) = locate_log(home_path, &records, key);
     let size = std::fs::metadata(&log).map(|meta| meta.len()).unwrap_or(0);
     if !log.is_file() {
         bail!("找不到子代理「{key}」的日志（它不在 delegate/index.json 里，也不是 job 号）");
     }
-    let raw = read_tail(&log.to_string_lossy(), 1024 * 1024)
+    let raw = read_tail(&log.to_string_lossy(), TAIL_BYTES)
         .with_context(|| format!("读取日志尾段 {}", log.display()))?;
 
     let mut lines: Vec<String> = Vec::new();
@@ -321,10 +337,32 @@ pub fn transcript(home: &str, key: &str, chars: usize) -> Result<Value> {
     flush(&mut buf, &mut lines);
 
     let mut body = if events == 0 {
-        // 不是事件流（普通文本日志）：最后 80 行
-        let all: Vec<&str> = raw.lines().filter(|line| !line.trim().is_empty()).collect();
-        let start = all.len().saturating_sub(80);
-        all[start..].join("\n")
+        // 事件流（json_lines>0）但一条非 thinking 的事件也没有：说明子代理还在思考，
+        // 还没有正文。以前这里落到"最后 80 行原文"——左栏灌的是 50 行
+        // `{"ev":"thinking",…}` 的 JSON，而下面那句"只有思考"永远不成立（events 恒为 0）。
+        // 只有"根本不是事件流"（plain text 日志）才该回原文行。
+        if json_lines > 0 {
+            if thinking > 0 {
+                format!("（尾段只有思考 {thinking} 条，还没有正文）")
+            } else {
+                // 尾段里有 `{` 开头的行、一条都解不成事件：全是坏 JSON 或别的 JSON
+                // 形状的噪声。说清楚"读了但没解出来"，而不是给一段空白让人以为跑挂了。
+                format!("（尾段 {json_lines} 行 JSON 都解不成事件，可能日志写了一半或格式变了）")
+            }
+        } else if raw.trim().is_empty() && size > 0 {
+            // 最后 1MB 里一个换行都没有（单行超长日志，比如一次把整段思考写成一行）：
+            // read_tail 宁可回空串也不交半行，所以这里必须点明，否则界面/模型看到的
+            // 是一条没有任何解释的空回答。
+            format!(
+                "（日志尾段 {:.1}MB 里没有完整的一行，读不出内容；整份 {:.1}MB）",
+                TAIL_BYTES as f64 / 1048576.0,
+                size as f64 / 1048576.0
+            )
+        } else {
+            let all: Vec<&str> = raw.lines().filter(|line| !line.trim().is_empty()).collect();
+            let start = all.len().saturating_sub(80);
+            all[start..].join("\n")
+        }
     } else {
         lines.join("\n")
     };

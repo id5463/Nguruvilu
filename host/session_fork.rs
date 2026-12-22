@@ -49,7 +49,16 @@ fn iso_now() -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{ms:03}Z")
 }
 
-fn new_id(dir: &Path) -> String {
+/// 生成一个还没被占用的新会话 id。
+///
+/// 以前的问题是"先看文件在不在、之后再写"：两个并发分支同时算到同一个 id 时，
+/// 两边都通过了 `exists()` 检查，后写的那一份静默覆盖前一份 —— 新 id 就不再是
+/// "唯一"的。所以 id 的占用必须由内核裁决：`create_new(true)` 成功才算拿到，
+/// 失败（AlreadyExists）就换一个重试。
+///
+/// `.partial` / `.running` 也要一起看：那是同一条会话名的另外两个文件，撞上就会让
+/// 新会话一出生就带着别人的流式草稿或"运行中"标记。
+fn claim_id(dir: &Path) -> Result<(String, std::fs::File)> {
     for attempt in 0..64u64 {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         let secs = now.as_secs();
@@ -58,11 +67,28 @@ fn new_id(dir: &Path) -> String {
             ^ attempt.wrapping_mul(0x9e37_79b9))
             & 0xf_ffff;
         let id = format!("s{secs}-{rnd:06x}");
-        if !dir.join(format!("{id}.jsonl")).exists() {
-            return id;
+        let taken = dir.join(format!("{id}.partial")).exists()
+            || dir.join(format!("{id}.running")).exists();
+        if taken {
+            continue;
+        }
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dir.join(format!("{id}.jsonl")))
+        {
+            Ok(file) => return Ok((id, file)),
+            // 别人刚抢到这个名字：换下一个，不覆盖。
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("占不住新会话名 {id}（{}）", dir.display()))
+            }
         }
     }
-    format!("s{}-{:06x}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(), std::process::id() & 0xffffff)
+    bail!(
+        "连试 64 个新会话 id 都被占用了（{}）—— 会话目录里的 s<时间戳>-<6位> 撞车太多",
+        dir.display()
+    )
 }
 
 fn is_header(record: &Value) -> bool {
@@ -108,14 +134,24 @@ pub fn fork(home: &str, session: &str, at: &str) -> Result<Forked> {
     else {
         bail!("找不到消息 {at}（可能它还在流式、还没落盘；等这一条结束再分支）");
     };
-    let target = parsed[target_index].clone().unwrap_or(Value::Null);
-
-    // assistant 带 tool_calls 时，把它紧跟着的 tool 结果按 id 收齐（不完整就拒绝分支：
-    // 复制出去的历史里 assistant 的调用没有结果，新会话第一条请求就 400）。
-    let mut trailing: Vec<usize> = Vec::new();
-    let call_ids: Vec<String> = target
-        .get("tool_calls")
-        .and_then(|v| v.as_array())
+    // 目标自身带 tool_calls、或者目标落在**一组 tool 结果的中间**（用户在一条 tool
+    // 消息上点「分支」）：只复制到它为止，新会话尾巴就是"assistant 有 2 个 tool_calls，
+    // 却只剩 1 条结果"—— 新会话第一条请求就 400（见文件头那条规矩）。
+    // 所以：找到末尾那组 tool 消息的领头消息；它缺的结果从目标之后按 id 补收，
+    // 收不齐就拒绝分支，而不是交出一个切一半的组（以前只处理了"目标是 assistant"）。
+    let mut group: Vec<usize> = Vec::new();
+    let mut head_pos = target_index;
+    while head_pos > 0
+        && parsed[head_pos]
+            .as_ref()
+            .and_then(|r| r.get("role").and_then(|v| v.as_str()))
+            == Some("tool")
+    {
+        head_pos -= 1;
+    }
+    let call_ids: Vec<String> = parsed[head_pos]
+        .as_ref()
+        .and_then(|r| r.get("tool_calls").and_then(|v| v.as_array()))
         .map(|calls| {
             calls
                 .iter()
@@ -124,25 +160,35 @@ pub fn fork(home: &str, session: &str, at: &str) -> Result<Forked> {
         })
         .unwrap_or_default();
     if !call_ids.is_empty() {
-        let mut remaining: HashSet<String> = call_ids.iter().cloned().collect();
+        // 前缀里已经带走的结果（目标本身可能就是其中之一）。
+        let mut got: HashSet<String> = HashSet::new();
+        for value in parsed.iter().take(target_index + 1).skip(head_pos + 1).flatten() {
+            if value.get("role").and_then(|v| v.as_str()) == Some("tool") {
+                if let Some(id) = value.get("tool_call_id").and_then(|v| v.as_str()) {
+                    got.insert(id.to_string());
+                }
+            }
+        }
+        let mut remaining: Vec<String> =
+            call_ids.into_iter().filter(|id| !got.contains(id)).collect();
         for (j, value) in parsed.iter().enumerate().skip(target_index + 1) {
-            let Some(record) = value else { continue };
+            if remaining.is_empty() {
+                break;
+            }
+            // 坏行 / 非消息记录（prune·compaction·injection）夹在中间不算打断。
+            let Some(record) = value.as_ref().filter(|r| r.get("role").is_some()) else {
+                continue;
+            };
             let role = record.get("role").and_then(|v| v.as_str());
             if role == Some("tool") {
                 if let Some(id) = record.get("tool_call_id").and_then(|v| v.as_str()) {
-                    if remaining.remove(id) {
-                        trailing.push(j);
-                        if remaining.is_empty() {
-                            break;
-                        }
+                    if let Some(at) = remaining.iter().position(|want| want == id) {
+                        remaining.remove(at);
+                        group.push(j);
                         continue;
                     }
                 }
                 break;
-            }
-            // 非消息记录（prune/compaction）夹在中间就跳过，不打断这一组。
-            if role.is_none() {
-                continue;
             }
             break;
         }
@@ -159,10 +205,15 @@ pub fn fork(home: &str, session: &str, at: &str) -> Result<Forked> {
             }
         }
     }
-    include.extend(trailing);
+    include.extend(group);
 
     let old = header.unwrap_or(Value::Null);
-    let id = new_id(&dir);
+    // 先占住 id（create_new 是内核裁决的占用，见 claim_id 的注释），再往它里面写。
+    let (id, placeholder) = claim_id(&dir)?;
+    // 占位句柄的作用只是"这个名字归我"；内容走下面的临时文件 + rename 落盘，
+    // 中途崩掉会留下 0 字节的占位文件 —— 那比半截 JSONL 好（读端把空文件当空会话），
+    // 而失败路径上我们会把它删掉。
+    drop(placeholder);
     let now = iso_now();
     let mut head = serde_json::Map::new();
     head.insert("type".into(), json!("header"));
@@ -190,6 +241,29 @@ pub fn fork(home: &str, session: &str, at: &str) -> Result<Forked> {
         }
     }
     let dest = dir.join(format!("{id}.jsonl"));
-    std::fs::write(&dest, out).with_context(|| format!("写不了新会话 {}", dest.display()))?;
+    // 原子写：临时文件落在同一个目录（rename 只在同一文件系统内原子），sync 之后
+    // 再 rename 到位。以前是 `std::fs::write` 直接往目标里截断写 —— 中途崩掉会留下
+    // 半截 JSONL，而新会话文件的第一行是 header，缺了它 list 就再也认不出这条会话。
+    // 失败清理临时文件，并且把占位的空 jsonl 删掉：留一个 0 字节文件在清单里，
+    // 用户看到的就是"一条打不开的新对话"。
+    let temp = dir.join(format!(".{id}.jsonl.tmp"));
+    let staged = (|| -> Result<()> {
+        use std::io::Write as _;
+        let mut file = std::fs::File::create(&temp)
+            .with_context(|| format!("写不了新会话的临时文件 {}", temp.display()))?;
+        file.write_all(out.as_bytes())
+            .with_context(|| format!("写不了新会话的临时文件 {}", temp.display()))?;
+        file.sync_all()
+            .with_context(|| format!("刷不了新会话的临时文件 {}", temp.display()))?;
+        drop(file);
+        std::fs::rename(&temp, &dest)
+            .with_context(|| format!("把新会话放到 {}", dest.display()))?;
+        Ok(())
+    })();
+    if let Err(error) = staged {
+        let _ = std::fs::remove_file(&temp);
+        let _ = std::fs::remove_file(&dest);
+        return Err(error);
+    }
     Ok(Forked { id, messages })
 }

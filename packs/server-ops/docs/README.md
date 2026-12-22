@@ -28,8 +28,8 @@ install.sh                    服务器一条命令装完（程序 + 本包 + �
 ```
 
 进程**平级**：`setsid` 摘出去，起它的脚本/shell 退出后它还在；谁也不监视谁；
-一个挂了不影响别的。记账文件 `~/.nguruvilu/peers.json` 只是"谁在哪个端口"的
-便条，不是守护进程、不转发流量、不持有任何对话状态。
+一个挂了不影响别的。记账文件 `~/.nguruvilu/peers.tsv`（一行一个对话：`session<TAB>port<TAB>pid`）
+只是"谁在哪个端口"的便条，不是守护进程、不转发流量、不持有任何对话状态。
 
 ## 一个对话只有一份进程
 
@@ -73,10 +73,33 @@ ufw: inactive
 协议端口 `TCP:9100-9200` → 来源 `0.0.0.0/0`。
 
 放行之后，`ngu-conversation start <会话>` 写进 `sessions/<id>/endpoint` 的公网地址
-就能在手机上直接打开。安全提醒：这些端口和 8088 一样**没有鉴权**，谁扫到谁能用——
-如果不想公开，把范围收窄到自己的出口 IP，或者设 `NGU_BIND=127.0.0.1` 只在本机用。
+就能在手机上直接打开 —— 但那个地址取自 `NGU_PUBLIC_HOST`，默认是 `127.0.0.1`
+（不设它，`endpoint` 里写的还是本机地址，手机上打不开）：`NGU_PUBLIC_HOST=1.2.3.4
+ngu-conversation start <会话>`。安全提醒：这些端口和 8088 一样**没有鉴权**，谁扫到谁能用——
+默认只绑回环（`NGU_BIND:-127.0.0.1`）；要直连这个端口不走后端转发才设 `NGU_BIND=0.0.0.0`，
+不想公开就把安全组范围收窄到自己的出口 IP。
 
 ## 端口从哪来
 
-`ngu-conversation` 从 9120 往上找第一个没人监听的端口（到 9300 为止）。想固定
-端口就显式给：`ngu-conversation start <会话> 9150`。
+`ngu-conversation` 从 9120 往上找第一个没人监听、也没在登记表里的端口（到 9299 为止）。
+想固定端口就显式给：`ngu-conversation start <会话> 9150`。
+
+## 安装脚本（`install.sh`）
+
+```bash
+bash install.sh                                          # 默认：~/guruvilu2 + ~/.nguruvilu
+NGU_HOME=/x/.nguruvilu NGU_PREFIX=/x/guruvilu2 bash install.sh   # 换位置（脚本不猜用户名）
+curl -fsSL <地址>/install.sh | bash                       # 管道用法也行（要 NGU_SRC 指仓库位置）
+```
+
+- 装两次不坏：打包用 `ngu pack install`（同版本就地覆盖）；程序二进制已存在就跳过；
+  目录拷贝先落临时目录再换名，空了就放弃、不会把现有的 `lua/`、`ui/` 清空。
+- 没有写 `/etc/systemd/system` 的权限（也没有可用的 sudo）时它**跳过并打印手工命令**，
+  不报错退出；装到测试目录（`NGU_SYSTEMD_DIR`）时不叫 `systemctl daemon-reload`。
+- `NGU_SYSTEMD_DIR` 只给测试用，默认 `/etc/systemd/system`。
+
+## 排查
+
+出问题时的排查口：`ngu-conversation list`（`peers.tsv` 里每行是 `运行中` 还是 `已死`）、
+`ngu-conversation url <会话>`、`ngu-conversation exe`（它到底挑了哪个 ngu —— PATH 里的
+v1 排在最后才会用，而且用错时会打一行警告）、日志在 `~/.nguruvilu/conversation-<会话>.log`。

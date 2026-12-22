@@ -9,7 +9,7 @@
 # 它做的事和 `ngu-conversation start <id>` 完全一样，区别只在"谁来起"：
 # 这里是 systemd，开机也会自启。
 #
-# 端口由 `%i` 对应的登记表决定；没登记过就用 0 让内核分配（会记在日志里）。
+# 端口：`--serve 127.0.0.1:0` 让内核挑一个空闲端口并写进日志；要固定就把 `:0` 换成数字。
 [Unit]
 Description=nguruvilu 对话进程 %i（一个对话一个进程）
 After=network-online.target
@@ -17,19 +17,33 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=%i
-# 实际使用时不带 User=（或者是服务账号）；这一行留给需要按用户分隔的部署改。
+# **不写 `User=%i`**：`%i` 是实例名，也就是会话 id，不是用户名 —— 那样会去找一个叫
+# `20261212-…` 的用户，直接起不来。部署各用各的账号，要按用户分隔就在
+# `systemctl edit 'ngu-conversation@<id>'` 里写 drop-in 的 `User=`。
 WorkingDirectory=/home/ubuntu/guruvilu2
 Environment=NGU_HOME=/home/ubuntu/.nguruvilu
 # 端口 0 = 让内核挑一个空闲端口并在日志里报出来；要固定端口就换成具体数字。
 ExecStart=/home/ubuntu/guruvilu2/ngu --serve 127.0.0.1:0 --session %i
 Restart=on-failure
 RestartSec=3
+# 默认是 KillMode=control-group：停/重启这个 unit 会把整组进程一起收掉。而这一份和
+# 它用 setsid 摘出去的子进程是**平级**的（AGENTS 规矩 2），重启入口不该带走那些还活着
+# 的会话进程。显式写 process：只给主进程发信号。
+KillMode=process
+KillSignal=SIGTERM
 # 每个对话一份进程，所以内存限制按"单份"来给；多开时整组内存要一起算。
 MemoryHigh=600M
 MemoryMax=900M
-StandardOutput=append:/home/ubuntu/.nguruvilu/conversation-%i.log
-StandardError=append:/home/ubuntu/.nguruvilu/conversation-%i.log
+# 日志进 journald（`journalctl -u 'ngu-conversation@<id>' -f`），**不** `append:` 到
+# 一个永远涨的文件 —— 那是没有上限的（一个回合几百 KB，跑一周就几十 MB 常驻）。
+# 真要落盘就交给 journald 自己的 size 上限 / logrotate，不在这里写 append。
+StandardOutput=journal
+StandardError=journal
+# 日志太多时由 journald 自己节流（**是 [Service] 段的键**；写进 [Unit] 会被当成未知键
+# 丢掉 —— 实测 systemd 259 报 `Unknown key … in section [Unit]`）。一个坏循环一秒钟刷
+# 几万行能把磁盘写满。
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=2000
 
 [Install]
 WantedBy=multi-user.target

@@ -6,12 +6,15 @@
 ## 结构（当前）
 
 ```
-host/            Rust 宿主：http / worker / registry / forward / session_read / image / lua / …
-lua/             Lua 5.5 内核：cli / agent / llm（四种协议）/ tools / session / settings / …
-ui/              React 界面（ui/dist 是构建产物，要进版本）
+host/            Rust 宿主（34 个 .rs，加 shell.html / console.html 共 36 个文件）：http / worker / registry / forward /
+                 session_read / session_fork / agents / image / lua / sq / …；三个子目录 fs/(6) proc/(5) net/(6)
+lua/             Lua 5.5 内核（80 个 .lua）：cli / agent / llm（四种协议）/ tools / session / settings /
+                 mcp / pack / compact / skills / assembly / loader / plugin / compat / serve …
+ui/              React 界面（ui/src 26 个文件；ui/dist 62 个文件，是构建产物，要进版本）
 packs/           包（server-ops 等）
-scripts/         server/（构建与部署脚本）· debug/（探针）· fixtures/（测试夹具）· desktop/
-install.ps1      桌面安装（不杀正在跑的进程）     package.ps1  打可搬目录
+scripts/         server/（构建与部署脚本）· debug/（探针：probe-syntax.lua、pack-load-probe.lua、cdp-*.js）·
+                 fixtures/（测试夹具）· desktop/
+install.ps1      桌面安装（不杀正在跑的进程）     package.ps1  打可搬目录（只放 ngu.exe + 启动.cmd + VERSION.txt）
 build.rs         编译期把 lua/ 与 ui/dist/ 打进二进制
 ```
 
@@ -19,7 +22,8 @@ build.rs         编译期把 lua/ 与 ui/dist/ 打进二进制
 
 1. **服务器上不编译。** Linux 二进制只在本地 WSL 里编（`scripts/server/build-linux.sh`，离线、产物落 `tmp/ngu-linux`）；
    服务器只收二进制 / `lua/` / `ui/dist`（上传后在 `/home/ubuntu/guruvilu2` 跑 `swap-binary.sh` / `deploy-kernel.sh` / `extract-ui.sh`）。
-2. **编译/部署不杀正在跑的进程。** 桌面安装用 `install.ps1` 的改名替换（正在跑的 exe 变成 `ngu.old.exe`，它继续跑）；
+2. **编译/部署不杀正在跑的进程。** 桌面安装用 `install.ps1` 的改名替换（正在跑的 exe 被挪成
+   `ngu.old-<yyyyMMdd-HHmmss>.exe`，它继续跑；写死的 `ngu.old.exe` 可能正被上一轮的进程占着，挪不进去）；
    服务器 `swap-binary.sh` 只 `systemctl restart` 入口（工作进程是 setsid 起的），不要去 `pgrep kill` 它们。
 3. **部署脚本先解到临时目录、校验，再换真实目录。** 不能在"包缺失/损坏"时 `rm -rf` 掉 `lua/` 或 `ui/`（踩过：第二遍空跑把服务器内核清空过几分钟）。
 4. **target 放 SSD。** `CARGO_TARGET_DIR=C:\ngu-target`（用户环境变量已设）；别往 `I:`（那块是 HDD）写。
@@ -47,11 +51,11 @@ Copy-Item 'C:\ngu-target\release\ngu.exe' ngu.exe -Force; .\install.ps1
 wsl -d Ubuntu -- bash -lc "bash /mnt/i/guruvilu-v2/scripts/server/build-linux.sh"
 
 # 前端
-cd ui; npm run build      # → ui/dist（进版本；内嵌进二进制靠 build.rs）
+cd ui; npm run build      # = tsc --noEmit && vite build → ui/dist（进版本；内嵌进二进制靠 build.rs）
 
 # 服务器（先上传三个包，再在 /home/ubuntu/guruvilu2 里跑）
 bash swap-binary.sh b2-bin-NN
-bash deploy-kernel.sh b2-lua-NN.tgz
+bash deploy-kernel.sh b2-lua-NN.tgz     # 解出 ≥50 个 lua 才动手（README 里现在有 80 个）
 bash extract-ui.sh b2-ui-NN.tgz
 ```
 
@@ -62,6 +66,6 @@ bash extract-ui.sh b2-ui-NN.tgz
 | 改 `I:\nguruvilu`（旧的生产版） | 那是 v1，还在跑 |
 | 用桌面版 exe 派子代理 | 不认 `--json`，会开窗口写脏父会话；用 `ngu.exe --json --new-session -p -` |
 | 把界面/内核的请求改成"定时轮询" | 清单、running、流式都是事件触发；只有小兜底定时器 |
-| 打开对话页就起工作进程 | 只有发消息（`POST …/api/prompt`）才 `worker::ensure` |
+| 打开对话页就起工作进程 | 只有发消息（`POST …/api/prompt`）才 `worker::ensure`（`host/http.rs:409`、`:464`）；另外壳的「新建对话」`POST /api/shell/new`（`:859`，入口与桌面窗口能建、worker 不许）与管理端 `POST /api/procs/start`（`host/procs.rs:116`）也会 ensure —— 打开页面 / 读会话 / 连 `/events` 的 GET 不会 |
 | 在内核里放 `max_steps` 之类策略 | 预算属于包/设置 |
 | 把会话搬进 SQLite | JSONL 是真相，索引可以重建 |

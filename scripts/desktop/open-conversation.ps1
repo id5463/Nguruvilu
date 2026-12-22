@@ -1,4 +1,4 @@
-# 桌面端：把一个对话开成自己的进程 + 自己的窗口。
+﻿# 桌面端：把一个对话开成自己的进程 + 自己的窗口。
 #
 #   open-conversation.ps1 -Session 20261212-062845-37ae6f
 #
@@ -32,6 +32,15 @@ $exe = if ($env:NGU_EXE) { $env:NGU_EXE } else {
   $candidates | Select-Object -First 1
 }
 if (-not $exe) { throw '找不到 ngu.exe：设 NGU_EXE 指向它' }
+
+# 会话 id 的形状要先挡一下：Start-Process 的 -ArgumentList 是把参数拼成一整行交给
+# CreateProcess 的，不会替你转义。id 里带空格/引号会被拆成多个参数，ngu 会把其中一段当
+# 旗子或子命令（这就是 -p 那句带空格的 prompt 曾经变成"未知子命令"的同一条路）。
+# 合法 id 只由数字、字母、'-'、'_' 组成（形如 20261212-062845-37ae6f）。这不是新功能，
+# 是把"敲错 id"从"启动一个莫名其妙的进程"变成一句明确的拒绝。
+if ($Session -notmatch '^[0-9A-Za-z_.\-]{1,128}$') {
+  throw "会话 id 的形状不对：'$Session'（只该有字母、数字、-、_、.，且不含空格/引号）"
+}
 
 Write-Host "打开对话 $Session 的独立窗口（一个进程 + 一个窗口）"
 # 直接起：不加任何重定向。

@@ -5,10 +5,20 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Nguruvilu</title>
 <style>
-  :root { --bg:#fbfbfc; --panel:#fff; --fg:#18181b; --dim:#6b7280; --border:#e4e4e7; --accent:#2f6feb; }
+  :root { --bg:#fbfbfc; --panel:#fff; --fg:#18181b; --dim:#6b7280; --border:#e4e4e7; --accent:#2f6feb; --ok:#2f9e5f; }
   @media (prefers-color-scheme: dark) {
-    :root { --bg:#141417; --panel:#1c1c21; --fg:#ececf1; --dim:#9aa0a6; --border:#2a2a31; }
+    :root { --bg:#141417; --panel:#1c1c21; --fg:#ececf1; --dim:#9aa0a6; --border:#2a2a31;
+            /* 亮底那个绿在深色面板上对比不够（#3fb950 在 #1c1c21 上约 5.4:1，勉强），
+               深色用更亮一档，绿点是"这一条正在跑"的唯一视觉线索，看不清就没意义。 */
+            --accent:#7aa7ff; --ok:#56d364; }
   }
+  /* 界面自己选的主题（localStorage 的 ngu.theme）要压过系统偏好：以前壳只看
+     prefers-color-scheme，用户在界面里点「暗色」后 iframe 里是暗的、外面的侧栏
+     还是亮的，两张色板拼在一条线上。data-theme 由下面的内联脚本在首帧前打上。 */
+  html[data-theme="dark"] { --bg:#141417; --panel:#1c1c21; --fg:#ececf1; --dim:#9aa0a6;
+    --border:#2a2a31; --accent:#7aa7ff; --ok:#56d364; }
+  html[data-theme="light"] { --bg:#fbfbfc; --panel:#fff; --fg:#18181b; --dim:#6b7280;
+    --border:#e4e4e7; --accent:#2f6feb; --ok:#2f9e5f; }
   * { box-sizing: border-box; }
   html, body { height: 100%; margin: 0; }
   body {
@@ -29,17 +39,27 @@
   button.new:hover { border-color: var(--accent); }
   .list { flex: 1; overflow: auto; padding: 6px; }
   .item {
-    display: block; width: 100%; text-align: left; font: inherit; cursor: pointer;
+    display: flex; align-items: baseline; gap: 6px; width: 100%; text-align: left; font: inherit; cursor: pointer;
     padding: 7px 9px; margin-bottom: 2px; border: 0; border-radius: 7px;
     background: transparent; color: var(--fg); overflow: hidden;
-    text-overflow: ellipsis; white-space: nowrap;
   }
+  /* 标题单独一个可缩的格子：以前整套都挂在 button 上，`when` 紧跟在超长标题后面，
+     被 button 的 ellipsis 一起吃掉 —— 时间就再也看不见了。 */
+  .item .t { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .item:hover { background: rgba(127,127,127,.12); }
-  .item.on { background: rgba(47,111,235,.14); }
-  .item .when { color: var(--dim); font-size: 11.5px; margin-left: 6px; }
-  /* 这一条正在跑回合（running 由内核按 session.start/end 触发写、清单读出来） */
-  .item .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%;
-               background: var(--ok, #3fb950); margin-right: 6px; vertical-align: 1px; }
+  .item.on { background: rgba(47,111,235,.20); }
+  /* 键盘用户靠这一圈知道焦点在哪：默认 outline 会被 `border:0` 和 overflow 吃掉 ——
+     shell 的列表项是唯一能到达对话的入口，看不见焦点就等于没法用键盘打开对话。 */
+  .item:focus-visible, button.new:focus-visible, #menu:focus-visible {
+    outline: 2px solid var(--accent); outline-offset: 1px;
+  }
+  .item .when { flex: none; color: var(--dim); font-size: 11.5px; }
+  /* 这一条正在跑回合（running 由内核按 session.start/end 触发写、清单读出来）。
+     列表项现在是 flex 容器：`vertical-align` 对 flex 项不生效，`align-items:baseline`
+     又会把一个空 inline-block 的 baseline 当它的底边 —— 点会坐在文字基线下面。
+     显式 `align-self:center` + 去掉 margin-right（间隔由容器的 gap 给，不然叠成 12px）。 */
+  .item .dot { flex: none; align-self: center; width: 7px; height: 7px; border-radius: 50%;
+               background: var(--ok, #3fb950); }
   main { flex: 1; min-width: 0; position: relative; }
   iframe.frame {
     position: absolute; inset: 0; width: 100%; height: 100%;
@@ -50,6 +70,16 @@
            color: var(--dim); font-size: 13.5px; text-align: center; padding: 24px; }
   .blank.on { display: flex; }
   .blank.off { display: none; }
+  /* 深链指向一个清单里没有的 id 时的一句话。对话那边会把"没有这个会话"当成
+     新对话（见 ui/src/app/App.tsx），于是页面看起来一切正常、其实开错了东西，
+     只有壳知道"这个 id 根本不在清单里"。 */
+  #note {
+    position: absolute; left: 10px; right: 10px; bottom: 10px; z-index: 20;
+    display: none; padding: 8px 10px; border-radius: 8px;
+    border: 1px solid var(--border); background: var(--panel); color: var(--dim);
+    font-size: 12.5px;
+  }
+  #note.on { display: block; }
   /* 手机：列表变成抽屉，对话满屏。桌面一切照旧（232 静态列 + iframe）。 */
   #mobbar, #scrim { display: none; }
   @media (max-width: 760px) {
@@ -75,6 +105,27 @@
     main { flex: 1; min-height: 0; }
   }
 </style>
+<script>
+/* 首帧前把界面选过的主题打到 <html> 上（避免"壳亮、内容暗"的闪烁与割裂）。
+   只读 localStorage 的 ngu.theme（theme.ts 写的同一个键）；读不到 = 跟随系统。 */
+try {
+  var t = localStorage.getItem('ngu.theme');
+  if (t === 'dark' || t === 'light') document.documentElement.setAttribute('data-theme', t);
+} catch (e) { /* 隐私模式：跟随系统 */ }
+/* 界面里切主题时（iframe 与壳同源），壳要跟着变，但**不能整页 reload** ——
+   那会把 iframe 里正在跑的对话/滚动位置一起丢掉。只在拿到焦点或收到
+   storage 事件时重读一次那个键（storage 事件在 iframe 改 localStorage 时不会
+   发给同源的父窗口，所以 focus 这条才是主要的）。 */
+function syncTheme() {
+  try {
+    var t = localStorage.getItem('ngu.theme');
+    if (t === 'dark' || t === 'light') document.documentElement.setAttribute('data-theme', t);
+    else document.documentElement.removeAttribute('data-theme');
+  } catch (e) { /* 隐私模式：跟随系统 */ }
+}
+window.addEventListener('focus', syncTheme);
+window.addEventListener('storage', syncTheme);
+</script>
 </head>
 <body>
 <header id="mobbar">
@@ -91,6 +142,7 @@
 </aside>
 <main>
   <div class="blank on" id="blank">左边选一个对话，或者新建一个。</div>
+  <div id="note" role="status"></div>
 </main>
 <script>
 // 壳：只认识"有哪些对话、显示哪一个"。
@@ -103,18 +155,26 @@ const shown = { id: '' };
 // 本地刚建好、服务端清单还没推出来的会话（/api/shell/new 之后等内核每 2 秒那一次推）：
 // 不等它 —— 点了「新对话」就该在列表里看见那条，而不是被判"没建出来"。
 const pending = new Map();  // id -> 占位标题
+// 最近一次 `/api/sessions` 的答案。`show()` 在 hashchange 那条路径上不重新取清单
+// （取清单是事件触发的），可"这个 id 在不在清单里"只有清单知道 —— 存一份给它用。
+let latest = [];
 
 function item(id, title, when, running) {
   const b = document.createElement('button');
   b.className = 'item';
   b.dataset.id = id;
+  // 完整标题放 title 属性：按钮里的文字是被 CSS 截断的那个，悬停要能看全。
   b.title = (running ? (title || id) + " · 运行中" : (title || id));
+  b.dataset.title = title || id;
   if (running) {
     const d = document.createElement('span');
     d.className = 'dot';
     b.appendChild(d);
   }
-  b.appendChild(document.createTextNode(title || id));
+  const label = document.createElement('span');
+  label.className = 't';
+  label.textContent = title || id;
+  b.appendChild(label);
   if (when) {
     const s = document.createElement('span');
     s.className = 'when';
@@ -160,6 +220,8 @@ function frameOf(id) {
 }
 
 function show(id) {
+  // 抽屉先收：点「当前正在看的那条」也要能收起抽屉，不然手机上点了没反应。
+  setMenu(false);
   if (shown.id === id) return;
   // 之前那个只是隐藏 —— 不销毁、不重载；但要告诉它停掉 SSE（见 MAX_FRAMES）。
   if (shown.id) {
@@ -167,9 +229,15 @@ function show(id) {
     if (old) tell(old, 'hide');
   }
   for (const [, f] of frames) f.classList.remove('on');
-  if (shown.id) history.replaceState(null, '', '#s=' + shown.id);
+  // 这里以前会先写一次 `#s=<上一个 id>` 再写一次新的 —— 前一句是死的，而且在
+  // `!id`（回到空态）那条分支上它会把旧的 id 留在地址栏里：刷新又跳回老对话。
   shown.id = id;
+  // 「这个 id 在不在清单里」的提示要跟着切：hashchange 那条路不重新取清单，
+  // 只在 load() 里喊一句 note() 的话，改 hash 到不存在的 id 时提示不会出现
+  // （实测：hashchange 到虚构 id → 提示条是空的、noteOn=false）。
+  note(id, latest);
   if (!id) {
+    history.replaceState(null, '', location.pathname + location.search);
     document.getElementById('blank').classList.remove('off');
     document.getElementById('blank').classList.add('on');
     return;
@@ -180,16 +248,36 @@ function show(id) {
   frame.classList.add('on');
   tell(frame, 'show');
   history.replaceState(null, '', '#s=' + id);
+  markCurrent(id);
+  // 选完就收起抽屉（手机上点一条就该看到对话）。
+  setMenu(false);
+}
+
+// 把「这一条就是你现在看的」这件事画到列表上：底色（.on）、无障碍的 aria-current、
+// 以及手机顶栏的标题。
+//
+// 抽出来是因为它有两个调用点：`show()` 切会话时，和 `load()` 重建列表之后
+// （列表是 replaceChildren 重建的，元素全是新的 —— 不对着新元素再标一次，
+// 每次 SSE 刷新都会把标记抹掉）。
+function markCurrent(id) {
+  let found = null;
   for (const b of document.querySelectorAll('.item')) {
     const on = b.dataset.id === id;
     b.classList.toggle('on', on);
+    // aria-current 是"这一条就是你现在看的那条"的标准说法：只靠背景色，
+    // 屏幕阅读器读不出差别。
     if (on) {
-      const mob = document.getElementById('mobtitle');
-      if (mob) mob.textContent = b.textContent || id;
+      b.setAttribute('aria-current', 'true');
+      found = b;
+    } else {
+      b.removeAttribute('aria-current');
     }
   }
-  // 选完就收起抽屉（手机上点一条就该看到对话）。
-  document.body.classList.remove('menu');
+  if (!found) return;
+  const mob = document.getElementById('mobtitle');
+  // b.textContent 会把尾部的时间（"3分"）一起粘进标题里，手机上顶栏就是
+  // "长标题……3分"。列表元素自己带着完整标题（dataset.title），用它。
+  if (mob) mob.textContent = found.dataset.title || id;
 }
 
 function ago(ms) {
@@ -204,7 +292,13 @@ function ago(ms) {
 async function load() {
   try {
     const r = await fetch('/api/sessions', { cache: 'no-store' });
-    const rows = await r.json();
+    // 空清单在服务端是个 `{}`（Lua 的空表被编码成对象而不是数组，见
+    // lua/cli/main.lua 的 publish）。`{}.slice` 抛错、下面的 rows.some 也抛错，
+    // 而且被 catch 静默吞掉 —— 表现是"一个对话都没有的新 home 里，点新对话
+    // 也不出现那条"。所以这里把非数组当成空清单。
+    const raw = await r.json();
+    const rows = Array.isArray(raw) ? raw : [];
+    latest = rows;
     const list = document.getElementById('list');
     list.replaceChildren();
     for (const row of rows.slice(0, 200)) {
@@ -217,17 +311,59 @@ async function load() {
       }
     }
     if (shown.id) {
-      const cur = [...document.querySelectorAll('.item')].find((b) => b.dataset.id === shown.id);
-      if (cur) cur.classList.add('on');
+      // 这里以前只补 `.on`，不补 aria-current —— 而上面刚 replaceChildren 把元素
+      // 全换成新的了，于是每次清单刷新（SSE 事件、30 秒兜底）都会把"这一条是你现在
+      // 看的那条"从无障碍树里抹掉一次。markCurrent 两处共用一份。
+      markCurrent(shown.id);
     }
+    note(shown.id, rows);
   } catch (e) {
     /* 壳是哑的：读不到就空着，不重试、不记账 */
   }
 }
 
+// 正在看的那个 id 在不在清单里。
+//
+// 「不在」有两种：刚点「新对话」（pending 里有它，文件还没落盘）—— 那是正常的；
+// 以及真的不存在（深链 /c/<写错的 id>/、或者会话被删了）。后一种必须有人吭声：
+// 对话页会把"没有这个会话"当成新对话渲染，一切看起来都正常，用户只是在对着
+// 一个不存在的会话说话。
+function note(id, rows) {
+  const box = document.getElementById('note');
+  if (!box) return;
+  if (!id || pending.has(id)) {
+    box.classList.remove('on');
+    box.textContent = '';
+    return;
+  }
+  const known = rows.some((row) => row.id === id);
+  if (known) {
+    box.classList.remove('on');
+    box.textContent = '';
+    return;
+  }
+  box.textContent = '清单里没有这个对话：' + id + ' —— 它可能已被删掉，或者链接里的 id 不对。';
+  box.classList.add('on');
+}
+
 // 手机上列表是抽屉：☰ 开关，点遮罩关。
-document.getElementById('menu').onclick = () => document.body.classList.toggle('menu');
-document.getElementById('scrim').onclick = () => document.body.classList.remove('menu');
+//
+// aria-expanded 与 Esc 一起补上：抽屉是纯 CSS 的 `body.menu` 开关，屏幕阅读器
+// 与键盘用户没有任何办法知道它开没开、也没有办法关掉它（Esc 是抽屉的标准出口）。
+const menuBtn = document.getElementById('menu');
+function setMenu(open) {
+  document.body.classList.toggle('menu', open);
+  menuBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+}
+menuBtn.onclick = () => setMenu(!document.body.classList.contains('menu'));
+document.getElementById('scrim').onclick = () => setMenu(false);
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && document.body.classList.contains('menu')) {
+    setMenu(false);
+    menuBtn.focus();
+  }
+});
+menuBtn.setAttribute('aria-expanded', 'false');
 
 document.getElementById('new').onclick = async () => {
   try {
@@ -242,16 +378,30 @@ document.getElementById('new').onclick = async () => {
 };
 
 // 打开时：地址里带 #s=<会话> 就打开它；否则选最近一个。
-(async () => {
-  await load();
+//
+// 拆成 `fromHash()` 是因为**改 hash 不会重新加载文档**：把 `/c/xxx` 或
+// `/#s=<id>` 粘进地址栏、从书签跳过来、iframe 里改 `location.hash`，浏览器只
+// 触发 `hashchange`，这份脚本不会再跑一遍 —— 以前那种情况壳会停在上一个会话，
+// 地址栏与画面不一致（实测 CDP Page.navigate 到 `#s=不存在` 时，画面还是旧那一条，
+// `#note` 那句提示也不会出现）。这里同时挂 hashchange，把两种入口并成一条路。
+function fromHash() {
   const m = /#s=([^&]+)/.exec(location.hash);
   const want = m ? decodeURIComponent(m[1]) : '';
-  if (want) show(want);
-  else {
-    const first = document.querySelector('.item');
-    if (first) show(first.dataset.id);
+  if (want) {
+    show(want);
+    return;
   }
+  const first = document.querySelector('.item');
+  if (first) show(first.dataset.id);
+}
+(async () => {
+  await load();
+  fromHash();
 })();
+window.addEventListener('hashchange', () => {
+  if (decodeURIComponent((/#s=([^&]+)/.exec(location.hash) || [0, ''])[1]) === shown.id) return;
+  fromHash();
+});
 
 // 触发式：订阅入口的 /events。内核在工作进程状态一变时 emit `sessions.changed`，
 // 这里收到才去 load()（重连 onopen 时也补一次）。不再 2 秒轮询 —— 那是"检测"。
@@ -266,6 +416,11 @@ document.getElementById('new').onclick = async () => {
         if (ev && (ev.ev === 'sessions.changed' || ev.ev === 'session.start' || ev.ev === 'session.end')) void load();
       } catch (e) { /* 解析不了的事件忽略 */ }
     };
+    // 服务端在订阅者落后太多时发的是 `event: resync`（见 host/http.rs 的 sse），
+    // 而带 event 名的帧**不经过** onmessage —— 只有 event: message 才走那里。
+    // 不单独听它，漏掉的那批 sessions.changed 就再也补不回来了（断线重连后
+    // 列表停在旧内容上，而连接看起来是好的）。
+    es.addEventListener('resync', () => { void load(); });
   } catch (e) {
     setInterval(load, 30000);
   }

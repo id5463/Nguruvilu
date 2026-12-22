@@ -1,13 +1,95 @@
 <!doctype html>
-<html lang="zh">
+<html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<!-- 主题色：手机/壳里的浏览器 UI（地址栏、状态栏）跟着走。暗色下不给一条刺眼的白带。
+     这里只能按 prefers-color-scheme 猜；用户手动选的主题由 theme.ts 在运行时覆盖 body 背景。 -->
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#16181c" media="(prefers-color-scheme: dark)">
 <title>Nguruvilu</title>
-  <script type="module" crossorigin src="./assets/index-D1HNYe75.js"></script>
-  <link rel="stylesheet" crossorigin href="./assets/index-NyXOH8wL.css">
+<!-- dist 里没有 favicon，浏览器会去请求 /favicon.ico 得一个 404（在 /c/<id>/ 下还会多一份
+     打到代理上的请求）。用空 data URI 明确宣布"没有图标"，这样一次请求都不发。 -->
+<link rel="icon" href="data:,">
+<!-- 首屏 critical CSS：打包的样式表要等 JS/CSS 取回来才生效，这段时间是白底。
+     暗色主题下那一闪很显眼（用户报的"闪一下白"）。这里先把底色铺上。
+     颜色必须和 theme.ts 里 BASE.light/--bg、BASE.dark/--bg 一致 —— 改那边就要改这里。 -->
+<style>
+  :root{color-scheme:light dark}
+  html,body{margin:0;padding:0;height:100%}
+  body{background:#ffffff;color:#1a1c1f;
+    font-family:system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;
+    -webkit-font-smoothing:antialiased}
+  @media (prefers-color-scheme: dark){body{background:#16181c;color:#e6e8ea}}
+  /* 挂载前的占位：有字可看，比一片空白更让人知道"在加载"而不是"坏了"。
+     React 挂载时 createRoot 会清空容器（react-dom 的 clearContainer），所以它会自己消失。 */
+  /* 显式选过的主题优先于 prefers-color-scheme：下面这段内联脚本在首帧之前就把
+     data-theme 写好了（键名 `ngu.theme` 与 theme.ts 的 KEY 一致），所以"上次选了暗色"
+     的人重开时不会先闪一帧浅色。属性选择器比媒体查询更具体，同处声明时它胜。 */
+  html[data-theme="dark"] body{background:#16181c;color:#e6e8ea}
+  html[data-theme="light"] body{background:#ffffff;color:#1a1c1f}
+  #ngu-boot{display:flex;align-items:center;justify-content:center;height:100%;
+    font-size:13px;letter-spacing:.02em;color:#6b7280}
+  @media (prefers-color-scheme: dark){#ngu-boot{color:#9aa2ad}}
+  #ngu-boot.err{color:#d33a3a;padding:24px;text-align:center;line-height:1.7;
+    word-break:break-word;white-space:pre-wrap;font-size:13px}
+  @media (prefers-color-scheme: dark){#ngu-boot.err{color:#ff6b6b}}
+</style>
+<!-- 首帧前定主题：在 JS 模块（几十 KB，还要解析）到达之前就把 data-theme 写上，
+     否则"上次选了暗色"的人每次重开都会先看到一帧亮的。
+     键名 `ngu.theme` 和取值（light/dark/system）必须与 theme.ts 的 KEY / parse 一致。 -->
+<script>
+  (function () {
+    var mode = '';
+    try { mode = localStorage.getItem('ngu.theme') || ''; } catch (e) { mode = ''; }
+    if (mode !== 'light' && mode !== 'dark') {
+      mode = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    }
+    var root = document.documentElement;
+    root.dataset.theme = mode;
+    root.style.colorScheme = mode; // 原生滚动条、表单控件跟着变
+  })();
+</script>
+  <script type="module" crossorigin src="./assets/index-BuUqQd61.js"></script>
+  <link rel="modulepreload" crossorigin href="./assets/vendor-react-BVujZ77b.js">
+  <link rel="modulepreload" crossorigin href="./assets/vendor-katex-CIqE51Sx.js">
+  <link rel="stylesheet" crossorigin href="./assets/vendor-katex-ud0T4zPI.css">
+  <link rel="stylesheet" crossorigin href="./assets/index-T8QlMAl4.css">
 </head>
 <body>
-<div id="root"></div>
+<div id="root"><div id="ngu-boot">正在加载界面…</div></div>
+<!-- 首屏自保：脚本自身加载失败、模块图里任何一步抛错、一次未捕获的 promise rejection，
+     都要在页面上留一句人话，而不是留一张白屏。放在模块脚本之前（且在 main.tsx 之外）
+     是因为 import 是静态提升的：写在 main.tsx 里的话，import 期间抛的错它照样抓不到。
+     一旦应用挂上了（#ngu-boot 被 React 清掉），这里就只记日志，绝不去动已经渲染好的界面。 -->
+<script>
+  (function () {
+    // 只接管"还没挂上"这个阶段；挂上之后的运行期错误照旧交给 console。
+    function show(text) {
+      var boot = document.getElementById('ngu-boot');
+      if (!boot) return; // 应用已经挂载：不动界面
+      boot.className = 'err';
+      boot.textContent = text;
+    }
+    function detail(e) {
+      if (!e) return '';
+      if (typeof e === 'string') return e;
+      return (e.message || e.reason && e.reason.message || '') + '';
+    }
+    window.addEventListener('error', function (e) {
+      var at = e && e.filename ? '（' + e.filename + ':' + e.lineno + '）' : '';
+      var why = detail(e.error) || e.message || '未知错误';
+      show('界面加载失败：' + why + at + '\n\n刷新一次；若一直如此，多半是 ui/dist 与内嵌的版本不匹配。');
+    });
+    window.addEventListener('unhandledrejection', function (e) {
+      show('界面启动时出现未处理的错误：' + (detail(e.reason) || '未知原因') + '\n\n刷新一次试试。');
+    });
+  })();
+</script>
+<noscript>
+  <div style="padding:24px;font:14px/1.7 system-ui,sans-serif">
+    这个界面需要 JavaScript。请在浏览器/WebView 里启用后重开。
+  </div>
+</noscript>
 </body>
 </html>

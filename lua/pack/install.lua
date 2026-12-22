@@ -202,15 +202,116 @@ local function is_archive(path)
   return type(head) == "table" and type(head[1]) == "string"
 end
 
+-- 递归删一棵树。
+--
+-- # 为什么不能直接 host.fs.remove
+--
+-- 宿主的 `host.fs.remove` 只删**文件**（对着目录它会 `bail`：一句 typo 不该变成
+-- `rm -rf` 一个 home）。于是以前 `give_up` 里那句 `pcall(host.fs.remove, staging)`
+-- 永远失败，每装一次就留一个 `<home>/tmp/install-<stamp>`，谁也没看见。
+--
+-- 文件自己删（一层一层列出来删），空出来的目录交给平台：宿主既没有 rmdir 也没有
+-- 递归删除，而"删目录"这件事在没有系统调用可用的地方只能请系统做。列目录还是走
+-- host.fs.list，删文件还是走 host.fs.remove —— 平台命令只碰**已经空了的目录**，
+-- 所以一条打错的路径不会变成 rm -rf。
+local function rmdir(path)
+  local win = host.os == "windows"
+  local exe = win and "cmd" or "rmdir"
+  local args = win and { "/c", "rmdir", (path:gsub("/", "\\")) } or { path }
+  local r = host.proc.run { exe = exe, args = args, timeout = 30 }
+  return type(r) == "table" and r.code == 0
+end
+
+local function remove_tree(path)
+  if not host.fs.exists(path) then return true end
+  local entries = host.fs.list(path)
+  if type(entries) ~= "table" then
+    -- 不是目录（或者列不动）：当普通文件删。
+    return host.fs.remove(path) ~= nil
+  end
+  for _, entry in ipairs(entries) do
+    local child = path .. "/" .. entry.name
+    if entry.is_dir then
+      remove_tree(child)
+    else
+      pcall(host.fs.remove, child)
+    end
+  end
+  rmdir(path)
+  return not host.fs.exists(path)
+end
+
 -- 解到临时目录，然后在里面找"哪个目录才是包根"。
 --
 -- 归档有两种常见形状：清单在根上，或者整个包套在一个顶层目录里（`zip -r name.zip
 -- name/`）。两种都得认，否则同一份包从不同人手里打出来一半能装一半不能。
+--
+-- # 为什么解之前后各查一遍
+--
+-- 归档是外部输入（网上下的、别人给的），宿主那一侧已经在 `host/fs/unzip.rs` 里
+-- 拒绝了任何逃出目标目录的条目（`..`、绝对路径、盘符），这条不重复做——但"不逃出
+-- 去"不等于"不会把盘写满"：一个 50 KB 的 zip 能解出几 GB（zip bomb），而解包本身
+-- 在宿主里做，Lua 这一侧插不进逐条目的大小检查。所以这里设的是**事后**的账：
+-- 解完先数条目、再数总字节，超了就整份丢弃。数字写大而不是写死小，是因为真包
+-- （带 node_modules/二进制）确实可以很大，而这里要拦的是数量级的异常。
+local MAX_ARCHIVE_ENTRIES = 20000
+local MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
+
+local function dir_size(path)
+  local total = 0
+  local stack = { path }
+  while #stack > 0 do
+    local dir = table.remove(stack)
+    local entries = host.fs.list(dir)
+    if type(entries) == "table" then
+      for _, entry in ipairs(entries) do
+        if entry.is_dir then
+          stack[#stack + 1] = dir .. "/" .. entry.name
+        else
+          total = total + (tonumber(entry.size) or 0)
+        end
+      end
+    end
+  end
+  return total
+end
+
+-- 解出来的条目名再查一遍：宿主已经拦了，这里查的是**同一件事在 Lua 侧的兜底**，
+-- 因为 `host.fs.unzip` 的实现是可以换的（契约里它只是"解开",没有承诺拒绝什么），
+-- 而一次 `..` 漏过去写的就是 home 外面的文件。
+local function bad_entry(rel)
+  if type(rel) ~= "string" or rel == "" then return "条目名是空的" end
+  if rel:match("^/") or rel:match("^%a:") then
+    return ("条目是绝对路径：%q"):format(rel)
+  end
+  for part in rel:gmatch("[^/]+") do
+    if part == ".." then
+      return ("条目里有 ..：%q"):format(rel)
+    end
+  end
+  return nil
+end
+
 local function unpack_to(archive, where)
   local made = host.fs.mkdirp(where)
   if not made then return nil, ("建不了临时目录 %s"):format(where) end
   local list, err = host.fs.unzip(archive, where, nil)
   if not list then return nil, ("解不开 %s：%s"):format(archive, tostring(err)) end
+
+  -- 先看条目数和文件名的形状，再看体积（体积那一步要 stat 整棵树，比数条目贵）。
+  if #list > MAX_ARCHIVE_ENTRIES then
+    return nil, ("%s 里有 %d 个条目，超过上限 %d；这份归档不像一个包")
+      :format(archive, #list, MAX_ARCHIVE_ENTRIES)
+  end
+  for _, rel in ipairs(list) do
+    local why = bad_entry(rel)
+    if why then return nil, ("%s 拒绝解包：%s"):format(archive, why) end
+  end
+  local bytes = dir_size(where)
+  if bytes > MAX_ARCHIVE_BYTES then
+    return nil, ("%s 解开后 %d 字节，超过上限 %d；拒绝留下这份包")
+      :format(archive, bytes, MAX_ARCHIVE_BYTES)
+  end
 
   local function has_manifest(dir)
     local name = package.loaded["pack.manifest"]
@@ -288,19 +389,22 @@ function M.install(opts)
   --
   -- 这是 v1 就有的入口（`ngu install <文件>`），也是"从网络装包"的落点：
   -- 下载下来的一定是归档，而这里以前只接受已解开的目录，于是"能下、装不上"。
+  -- 临时目录（staging）在解包**之前**就要算出来，而且下面无论走哪条路，出错时都要
+  -- 把它清掉：留着它下次会因为"已存在"走向别的分支，而且每装一次留一个
+  -- `<home>/tmp/install-*`。以前 unpack_to 失败时是裸 `return nil`，那条路不经过
+  -- 清理 —— 实测恶意 zip 被拒之后 staging 就留在盘上。
   local staging
+  local function give_up(why)
+    if staging then remove_tree(staging) end
+    return nil, why
+  end
+
   if is_archive(source) then
     local stamp = type(host.uuid) == "function" and host.uuid() or tostring(os.time())
     staging = (host.home or ".") .. "/tmp/install-" .. tostring(stamp)
     local root, unpack_err = unpack_to(source, staging)
-    if not root then return nil, ("pack.install: %s"):format(tostring(unpack_err)) end
+    if not root then return give_up(("pack.install: %s"):format(tostring(unpack_err))) end
     source = root
-  end
-
-  -- 下面无论走哪条路，出错时都要把临时目录清掉：留着它下次会因为"已存在"走向别的分支。
-  local function give_up(why)
-    if staging then pcall(host.fs.remove, staging) end
-    return nil, why
   end
 
   local manifest, manifest_err = read_manifest(source)
@@ -312,22 +416,30 @@ function M.install(opts)
   local version = manifest.version
   if type(version) ~= "string" or version == "" then version = DEFAULT_VERSION end
   if type(name) ~= "string" or not name:match("%S") then
-    return nil, "pack.install: 清单里没有 name，也没给 as"
+    return give_up("pack.install: 清单里没有 name，也没给 as")
   end
   name = name:match("^%s*(.-)%s*$")
   local bad = select(2, safe(name, "包名")) or select(2, safe(version, "版本"))
-  if bad then return nil, ("pack.install: %s"):format(bad) end
+  if bad then return give_up(("pack.install: %s"):format(bad)) end
 
   local home, home_err = home_dir()
   if not home then return nil, ("pack.install: %s"):format(home_err) end
   local dest = join(home, "packs") .. "/" .. name .. "-" .. version
   -- 同版本重装是就地覆盖而不是第二份；清空再装要递归删除，host.fs 只删文件。
-  if host.fs.exists(dest) and host.log then
+  local existed = host.fs.exists(dest)
+  if existed and host.log then
     host.log { level = "warn", text = ("pack.install: %s 已存在，就地覆盖"):format(dest) }
   end
   local files = {}
   local copy_err = copy_tree(source, dest, "", files)
-  if copy_err then return nil, ("pack.install: " .. copy_err) end
+  if copy_err then
+    -- 拷到一半失败：dest 里已经有半个包。留着它比没有更坏——`pack list` 会按清单
+    -- 把它列出来，而它的文件是缺的（`pack.ledger.verify` 才看得出）。但**只在这次
+    -- 之前 dest 不存在时**才清理：那里本来就有用户自己的一份同版本安装时，删掉是
+    -- 毁东西，不是回滚。（于是"重装撞上失败"会留下旧的那份，这是正确的结果。）
+    if not existed then remove_tree(dest) end
+    return give_up("pack.install: " .. copy_err)
+  end
   table.sort(files)
 
   local scope = opts.scope or "global"
@@ -351,7 +463,7 @@ function M.install(opts)
     scope = scope, session = opts.session, source = source,
   }
   if not recorded then return give_up(("pack.install: %s"):format(record_err)) end
-  if staging then pcall(host.fs.remove, staging) end
+  if staging then remove_tree(staging) end
   return { name = name, version = version, files = files, scope = scope,
     unpacked = staging ~= nil, source = source, download = downloaded }
 end

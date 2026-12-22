@@ -62,7 +62,27 @@ end
 
 -- 每个服务器一张"工具表里的名字 → 服务端自己的名字"对照，`tools` 每次重列时
 -- 整张换掉：同名但换了实现的服务器不该继续命中上一轮的映射。
+--
+-- `map.schemas`（服务端原名 → inputSchema）是给报错文案用的：参数被服务器判成
+-- invalid params 时，模型要知道那个字段叫什么、是不是必填，光有一句
+-- "invalid params" 它只能把同一份参数再发一遍。
 local alias = {}
+
+local function schema_hint(id, name)
+  local map = alias[id]
+  local raw = map and map.schemas and map.schemas[name]
+  if type(raw) ~= "table" then return "" end
+  local required = type(raw.required) == "table" and table.concat(raw.required, ", ") or ""
+  local fields = {}
+  if type(raw.properties) == "table" then
+    for key in pairs(raw.properties) do fields[#fields + 1] = key end
+    table.sort(fields)
+  end
+  if #fields == 0 and required == "" then return "" end
+  return ("（%s 的参数：%s%s）"):format(name,
+    #fields > 0 and table.concat(fields, ", ") or "（无声明字段）",
+    required ~= "" and ("；必填：" .. required) or "")
+end
 
 local function schema_of(tool)
   local schema = tool.inputSchema
@@ -88,10 +108,12 @@ local function absorb(id, result, map, taken, out)
       taken[name] = true
       map[name] = raw
       map.originals[raw] = true
+      local schema = schema_of(tool)
+      map.schemas[raw] = schema
       out[#out + 1] = {
         name = name,
         description = type(tool.description) == "string" and tool.description or "",
-        schema = schema_of(tool),
+        schema = schema,
       }
     end
   end
@@ -103,7 +125,7 @@ function M.tools(id)
     error(("mcp.tools: 服务器 id 必须是非空字符串，收到 %s"):format(type(id)), 2)
   end
 
-  local map, taken, out = { originals = {} }, {}, {}
+  local map, taken, out = { originals = {}, schemas = {} }, {}, {}
   local cursor, seen, pages = nil, {}, 0
   while pages < MAX_PAGES do
     -- 在发请求之前查重：服务器把同一个游标再给一遍时，再要一次只会把同一批工具
@@ -148,15 +170,46 @@ local function encode(value)
   return "（structuredContent 无法编码）"
 end
 
--- 一条文本消息只能装正文，所以图片/音频在这里退化成一句说明：`{text, ok}` 里
--- 没有放图的位置，装作没收到比说出来更糟。
+-- MCP 的 content 是**一串块**，模型能读的不只有 text：
+--   text            → 正文
+--   image           → host 的图片通道（`{url = "data:...;base64,..."}`，和 read_image 同一个形状）
+--   resource.text   → 正文（内嵌的文本资源）
+--   resource.blob   → 是图片就进图片通道，否则留一句说明
+--   resource_link   → 名字 + uri（模型据此决定要不要再读一次）
+--   audio / 其它     → 一句说明（`{text, ok}` 里没有放音频的位置，装作没收到比如实说更糟）
+--
+-- 以前这里一律只拼字符串，图片被写成 `[image 内容未展示]` —— 用户看得见截图、
+-- 模型看不见，而"调用浏览器工具拿张图"正是 chrome-devtools 最常见的用法。
+-- 图片通道是现成的：`tools.registry.shape` 本来就收 `{text, images, ok}`，
+-- `read_image` 用的就是它（见 lua/tools/image.lua）。
+
+-- 只有这两家 MIME 能进图片通道：llm/wire.lua 的 image_part 对其它 mime 会直接丢掉，
+-- 与其静默丢掉不如在正文里说清楚"这里有一张音频/别的文件"。
+local function data_url(mime, b64)
+  if type(mime) ~= "string" or mime == "" then return nil end
+  if type(b64) ~= "string" or b64 == "" then return nil end
+  return ("data:%s;base64,%s"):format(mime, (b64:gsub("%s", "")))
+end
+
+local function picture(mime, b64)
+  if type(mime) ~= "string" or mime:sub(1, 6) ~= "image/" then return nil end
+  return data_url(mime, b64)
+end
+
 local function render(result)
-  if type(result) ~= "table" then return tostring(result) end
+  local images = {}
+  local function add_image(url)
+    images[#images + 1] = { url = url }
+  end
+
+  if type(result) ~= "table" then return tostring(result), images end
   local parts = result.content
   if type(parts) ~= "table" then
-    if type(parts) == "string" then return parts end
-    if result.structuredContent ~= nil then return encode(result.structuredContent) end
-    return "（无内容）"
+    -- content 不是数组：老实现把 content 直接给字符串。structuredContent 是
+    -- 结构化结果（没 content 时的正路），有就编码成 JSON 让模型读得到。
+    if type(parts) == "string" then return parts, images end
+    if result.structuredContent ~= nil then return encode(result.structuredContent), images end
+    return "（无内容）", images
   end
 
   local texts = {}
@@ -167,17 +220,50 @@ local function render(result)
       texts[#texts + 1] = part
     elseif kind == "text" and type(part.text) == "string" then
       texts[#texts + 1] = part.text
+    elseif kind == "image" then
+      local url = picture(part.mimeType, part.data)
+      if url then
+        add_image(url)
+        texts[#texts + 1] = ("[图片 %s，随这次结果附在对话里，你可以直接看]"):format(
+          tostring(part.mimeType))
+      else
+        texts[#texts + 1] = ("[图片内容拿不到：mimeType=%s，data=%s]"):format(
+          tostring(part.mimeType), type(part.data) == "string" and (#part.data .. " 字节") or "缺失")
+      end
     elseif type(inner) == "table" and type(inner.text) == "string" then
+      -- 内嵌的文本资源：正文就是它的可读部分。
       texts[#texts + 1] = inner.text
+    elseif type(inner) == "table" and type(inner.blob) == "string" then
+      -- blob 是 base64 的二进制资源：图片进图片通道，其它的留一句说明。
+      local uri = inner.uri or ""
+      local url = picture(inner.mimeType, inner.blob)
+      if url then
+        add_image(url)
+        texts[#texts + 1] = ("[资源图片 %s（%s），随这次结果附在对话里]"):format(uri, tostring(inner.mimeType))
+      else
+        texts[#texts + 1] = ("[二进制资源 %s（%s，%d 字符 base64）没有展开]"):format(
+          uri, tostring(inner.mimeType), #inner.blob)
+      end
+    elseif kind == "resource_link" then
+      -- 链接：名字和 uri 是模型唯一能用上的两个字段，以前只写了 `[resource_link 内容未展示]`。
+      local uri = type(part.uri) == "string" and part.uri or ""
+      local name = type(part.name) == "string" and part.name or ""
+      texts[#texts + 1] = ("[资源引用：%s%s]"):format(
+        name ~= "" and name or "(无名)", uri ~= "" and (" → " .. uri) or "")
     elseif kind ~= nil then
       texts[#texts + 1] = ("[%s 内容未展示]"):format(kind)
     end
   end
-  if #texts == 0 then return "（无内容）" end
-  return table.concat(texts, "\n")
+  -- structuredContent 和 content 同时给时都要：有的服务器把摘要放 content、明细放
+  -- structuredContent，只取一边就是丢。
+  if result.structuredContent ~= nil then
+    texts[#texts + 1] = encode(result.structuredContent)
+  end
+  if #texts == 0 then return "（无内容）", images end
+  return table.concat(texts, "\n"), images
 end
 
---- 调一台服务器上的一个工具。永远返回 `{text, ok}`，从不抛出。
+--- 调一台服务器上的一个工具。永远返回 `{text, images, ok}`，从不抛出。
 function M.call(id, name, args)
   if type(id) ~= "string" or id == "" then
     return { text = ("mcp.call: 服务器 id 必须是非空字符串，收到 %s"):format(type(id)), ok = false }
@@ -191,9 +277,33 @@ function M.call(id, name, args)
 
   local result, err = ask(id, "tools/call", { name = original(id, name), arguments = args or {} })
   if not result then
-    return { text = ("调用 %s 的 %s 失败：%s"):format(id, name, err), ok = false }
+    -- 失败的分两种，模型看到的第一句就该指出是哪一种：
+    --   * 参数不对（-32602 / invalid params）→ 说清要改哪个字段，附上该工具的 schema 要点
+    --   * 其它 → 原样带回去（里面已经有"慢"还是"退出了"的判词，见 client.receive）
+    local bad_params = type(err) == "string"
+      and (err:find("-32602", 1, true) or err:lower():find("invalid params", 1, true))
+    local hint = ""
+    if bad_params then
+      hint = "；这是参数不合 schema，不要重试同一份参数，按工具说明改正后再调"
+        .. schema_hint(id, original(id, name))
+    end
+    return {
+      text = ("调用 %s 的 %s 失败：%s%s"):format(id, name, tostring(err), hint),
+      ok = false,
+    }
   end
-  return { text = render(result), ok = result.isError ~= true }
+  local text, images = render(result)
+  if result.isError == true then
+    -- isError=true 是工具自己报的错（比如 uid 过期、页面没打开），不是内核或传输挂了：
+    -- 模型该据此改参数重试，而不是以为这台服务器死了。措辞要让它一眼分出这两件事。
+    return {
+      text = ("%s 报告失败（isError=true，工具自己返回的错误，说明它在跑）：\n%s"
+        .. "\n——按上面的信息改法重试；同样的调用重试一次不会变好。"):format(name, text),
+      images = images,
+      ok = false,
+    }
+  end
+  return { text = text, images = images, ok = true }
 end
 
 return M

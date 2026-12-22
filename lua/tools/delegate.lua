@@ -57,6 +57,26 @@ local function session_now()
   return type(env) == "string" and env ~= "" and env or nil
 end
 
+local function index_log_path() return home_dir() .. "/delegate/index.log" end
+
+--- 一条记录的唯一键：job 号 + 会话 id。同一次派活这两者一起由 delegate 决定，
+--- 所以重放日志时用它去重（同一条被并进 index.json 两次不会变成两条）。
+local function record_key(record)
+  return tostring(record.job or "") .. "\0" .. tostring(record.id or "")
+end
+
+--- 读一次盘上的表（含还没并进去的追加日志）。
+---
+--- # 为什么索引要有一份"追加日志"
+--- `delegate/index.json` 是一份**全表覆盖写**。`host.fs.write` 只保证单次写原子
+--- （临时文件 + 换名），不保证"读改写"原子，而宿主也没有 CAS / 文件锁原语。
+--- 于是同轮并排派两只子代理（或父会话派活时子代理自己也派活）会这样丢记录：
+---   两边都读到 8 条 → A 写 9 条 → B 用自己那份 8 条写下 9 条 → A 那条凭空没了
+---   （"派了但 delegate_list / 界面左栏看不到"）。
+--- `host.fs.append` 是 O_APPEND 的一次 write_all：并发追加各写自己那一行，不会
+--- 互相覆盖。所以每条新记录先追加到 `index.log`，再把它并进 index.json；读取方
+--- 把 index.log 里还没并进去的行也算上 —— 即使两次覆盖写撞在一起，记录也在日志里
+--- 等着下一次被并进去，不会永久消失。
 local function load_index()
   local doc = { records = {} }
   local text = host.fs.read(index_path())
@@ -67,17 +87,66 @@ local function load_index()
       if type(doc.records) ~= "table" then doc.records = {} end
     end
   end
+  -- 把追加日志里还没并进去的行并上（追加本身不依赖这份表，所以它不会丢）。
+  local seen = {}
+  for _, record in ipairs(doc.records) do
+    if type(record) == "table" then seen[record_key(record)] = true end
+  end
+  local log = host.fs.read(index_log_path())
+  if type(log) == "string" then
+    for line in log:gmatch("[^\n]+") do
+      local trimmed = line:match("^%s*(.-)%s*$")
+      if trimmed:sub(1, 1) == "{" then
+        local ok, record = pcall(host.json_decode, trimmed)
+        if ok and type(record) == "table" and not seen[record_key(record)] then
+          seen[record_key(record)] = true
+          doc.records[#doc.records + 1] = record
+        end
+      end
+    end
+  end
+  for index, record in ipairs(doc.records) do
+    if type(record) == "table" then record.n = index end
+  end
   return doc
 end
 
-local function save_index(doc)
+--- 写一条新记录：先追加日志（不会丢）→ 再重建 index.json。
+---
+--- 失败语义：追加那一步失败就是真失败（整份写也会失败）；追加成功而重建失败
+--- 不算失败 —— 记录已经在日志里，任何读取方（这个小内核、界面的左栏）下一次读
+--- 都会把它并进来。所以返回值只报"这条已经安全落地了没有"。
+local function save_index(record)
   host.fs.mkdirp(home_dir() .. "/delegate")
-  local ok, body = pcall(host.json_encode, doc)
-  if not ok then return nil, "编码失败：" .. tostring(body) end
-  if type(body) ~= "string" then return nil, "编码结果不是字符串" end
-  local wrote, err = host.fs.write(index_path(), body .. "\n")
-  if not wrote then return nil, tostring(err or "写文件失败") end
-  return true
+  local ok, line = pcall(host.json_encode, record)
+  if not ok then return nil, "编码失败：" .. tostring(line) end
+  if type(line) ~= "string" then return nil, "编码结果不是字符串" end
+  local appended, append_err = host.fs.append(index_log_path(), line .. "\n")
+  if not appended then return nil, tostring(append_err or "写不了追加日志") end
+
+  -- 重建：把整份表写出去（load_index 会把日志里的行并进来，所以别人刚追加的也在）。
+  -- 撞车时重读再写：本轮我的记录已在日志里，读回来的表必然含它。
+  for _ = 1, 3 do
+    local doc = load_index()
+    local ok2, text = pcall(host.json_encode, doc)
+    if not ok2 or type(text) ~= "string" then
+      return nil, "编码失败：" .. tostring(text)
+    end
+    local wrote, write_err = host.fs.write(index_path(), text .. "\n")
+    if not wrote then return nil, tostring(write_err or "写文件失败") end
+    -- 读回核对：盘上的表里有没有我这条（别的写可能刚把它盖掉）。
+    local verify = load_index()
+    for _, item in ipairs(verify.records) do
+      if type(item) == "table" and record_key(item) == record_key(record) then
+        -- 日志**不清也不截断**：删/覆盖都可能把另一刻刚追加进来的行一起吃掉
+        -- （append 与 write 走不同的文件句柄）。留着它，靠 record_key 去重 ——
+        -- 每派一次活才一行（几百字节），不截断也不会长到 index.json 的量级。
+        return true
+      end
+    end
+  end
+  -- 三次都没并进 index.json：记录在追加日志里，读取方仍能看到它。诚实地说一句。
+  return nil, "这次没并进 index.json（并发写入），但已记在 delegate/index.log 里，读取方会看到"
 end
 
 local function id_taken(id)
@@ -194,13 +263,28 @@ local function prune_legacy_logs(keep)
   keep = tonumber(keep) or LOG_KEEP
   local dir = home_dir() .. "/delegate"
   local entries = host.fs.list(dir)
-  if type(entries) ~= "table" or #entries <= keep then return 0 end
-  table.sort(entries, function(a, b) return (a.mtime or 0) > (b.mtime or 0) end)
-  local removed = 0
-  for index = keep + 1, #entries do
-    if not entries[index].is_dir then
-      if host.fs.remove(dir .. "/" .. entries[index].name) then removed = removed + 1 end
+  if type(entries) ~= "table" then return 0 end
+  -- 只按文件数（子目录不占配额），否则几个目录就把"已经够多了"提前成立、反而一个也不删。
+  -- index.json / index.log 不算配额、也绝不能被删：它们是索引本身（不是老日志），
+  -- 删掉等于把 delegate_list 清零；index.log 一旦被删，他进程刚追加的那一行也跟着没。
+  local files = {}
+  for _, entry in ipairs(entries) do
+    if not entry.is_dir and entry.name ~= "index.json" and entry.name ~= "index.log" then
+      files[#files + 1] = entry
     end
+  end
+  if #files <= keep then return 0 end
+  -- mtime 只到秒（host.fs.list 返回整秒）：同一秒里连派两只是常事，只比 mtime 时
+  -- table.sort 的次序是不确定的 —— 那样"保留最近 120 个"可能删掉刚写的 task。
+  -- 并列时按名字倒序（时间戳-NNNN.task 里名字本身含时间），保证同一份清单两次排出来一样。
+  table.sort(files, function(a, b)
+    local am, bm = a.mtime or 0, b.mtime or 0
+    if am ~= bm then return am > bm end
+    return tostring(a.name) > tostring(b.name)
+  end)
+  local removed = 0
+  for index = keep + 1, #files do
+    if host.fs.remove(dir .. "/" .. files[index].name) then removed = removed + 1 end
   end
   return removed
 end
@@ -311,14 +395,14 @@ function M.delegate(args)
   local job_id = type(started) == "table" and started.id or tostring(started)
 
   local n = #doc.records + 1
-  doc.records[n] = {
+  local record = {
     n = n, id = child_id, name = rec and rec.name or child_id, job = job_id,
     provider = sub_provider or "", model = sub_model or "",
     task = clip(task, 300), owner = session_now() or "", started_at = os.time(),
   }
   -- 索引写失败不该让这次派发看起来失败（作业已经起来了）：记一句提醒，仍把
   -- job / 会话 id 交给模型，它照样能 delegate_check / 续传。
-  local saved, save_err = save_index(doc)
+  local saved, save_err = save_index(record)
 
   local lines = {
     ("已派出子代理「%s」（之后统一用 id=%s；job=%s；第 %d 次派出）"):format(child_id, child_id, job_id, n),

@@ -44,24 +44,46 @@ end
 
 -- 计数可以是 JSON 整数，也可以是网关重新编码过的 `"123"` 或 `45.0`；`-1` 和
 -- `4.5` 不是计数，读不出来就退 nil，凑一个整数会让"没人报"看起来像"报了 0"。
+--
+-- 返回值必须是**整数**：JSON 里的 `45.0` 在 Lua 里是浮点，`math.floor` 之后才是
+-- 整数（这个内核的 Lua 有整数/浮点两套子类型）。带着 `20.0` 往外走会一路漏到
+-- 事件和日志里（实测 `{"output":20.0}`），而下游用 `%d` 拼的地方会直接报错 ——
+-- 也是"计数不该是小数"这条的本意。
 local function count_of(value)
   if type(value) == "string" then
     value = tonumber(trim(value))
   end
   if type(value) == "number" and value >= 0 and value == math.floor(value) then
-    return value
+    return math.floor(value)
   end
+end
+
+-- 同一个字段有几种写法（`completion_tokens_details.reasoning_tokens` /
+-- `output_tokens_details.reasoning_tokens`）时，只要有一条报了**正数**就用它。
+--
+-- 只取"第一个解得出整数"的那种会丢掉真值：实测一帧里两条都在、
+-- `completion_tokens_details.reasoning_tokens = 0`（有的网关填 0 当"没算"），
+-- 而 `output_tokens_details.reasoning_tokens = 5` —— 取第一个的结果是报 0，
+-- 等于"没人报"和"报了 0"分不出来，而这条字段的意义正是要能分开。
+-- 全都没有正数时才退到第一个解得出整数的（真有 0 就报 0）。
+local function pick_count(usage, paths)
+  local first
+  for _, path in ipairs(paths) do
+    local value = count_of(at(usage, path))
+    if value then
+      if value > 0 then return value end
+      first = first or value
+    end
+  end
+  return first
 end
 
 local function usage_event(usage)
   local out = { kind = "usage" }
   for field, paths in pairs(USAGE_PATHS) do
-    for _, path in ipairs(paths) do
-      local value = count_of(at(usage, path))
-      if value then
-        out[field] = value
-        break
-      end
+    local value = pick_count(usage, paths)
+    if value then
+      out[field] = value
     end
   end
   return out
@@ -177,9 +199,21 @@ function M.all(event)
   if data == "[DONE]" then
     return { { kind = "stop" } }
   end
-  local parsed, decode_err = host.json_decode(data)
+  -- `host.json_decode` 在 JSON 坏掉时是**抛**而不是 `nil, err`（session.lua 里也踩过
+  -- 同一条）。少了 pcall，网关吐半截 JSON 或 HTML 错误页时整个回合会以一句
+  -- "runtime error: expected value at line 1 column 1" 崩掉，上面那层看不到
+  -- "stream 里报了个错"；而这里的两行兜底正是为这种情况写的。
+  local ok, parsed, decode_err = pcall(host.json_decode, data)
+  if not ok then
+    parsed, decode_err = nil, parsed
+  end
+  -- 只取第一行：宿主抛出来的错误是带整段 Lua 栈回溯的对象（"…\nstack traceback:\n…"），
+  -- `tostring` 之后原样塞进错误信息会让界面上一条"这一帧坏 JSON"占掉十几行，
+  -- 真正该看的（哪一行第几列）反而被埋在中间。先 tostring 再切 —— 这一步之前写成
+  -- `type(err) == "string"`，而宿主抛的是 userdata，等于没生效。
+  decode_err = tostring(decode_err or "无原因"):match("^[^\n]*") or ""
   if parsed == nil then
-    return nil, ("llm.sse: 这一帧解不成 JSON（%s）：%s"):format(decode_err or "无原因", data)
+    return nil, ("llm.sse: 这一帧解不成 JSON（%s）：%s"):format(decode_err, data:sub(1, 200))
   end
   if type(parsed) ~= "table" then
     return nil, ("llm.sse: 这一帧不是对象：%s"):format(data)

@@ -95,6 +95,10 @@ export function Composer({
   function onKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
     if (e.key !== "Enter" || e.shiftKey) return;
     if (e.nativeEvent.isComposing) return; // 输入法选字时的 Enter 是选词，不是发送
+    // 发不出去的时候（这一轮还在跑 / 输入框被禁用）不要把 Enter 吞掉：
+    // 以前无条件 preventDefault，于是"正在回应…可以继续输入"是个空头承诺 ——
+    // 用户在正在跑的这一轮里敲了一行，按 Enter 既不发也不换行，看着像按键坏了。
+    if (!ready) return;
     e.preventDefault();
     send();
   }

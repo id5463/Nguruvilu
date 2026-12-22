@@ -250,9 +250,18 @@ end
 --
 -- 顶上去之前的那个值留着，卸载时能还回去 —— 一个装得上但撤不掉的覆盖，会让
 -- 用户只能重启进程才能回到原来的行为，那不是可替换，那是单向门。
+--
+-- 键是 `(包名, 步骤 id)` 而不是只有 id：两个包各写一个 `id: my-strategy` 是常事
+-- （清单里的 id 只在一个包里唯一），只按 id 记的话第二个包的覆盖把第一个的原始值
+-- 冲掉，卸载时还原成的是"第二个替换之前"的那一份，也就是第一个包的东西 —— 而
+-- 两个包都以为还干净了。
 local replaced = {}
 
-local function run_lua(step, _module, base)
+local function slot(pack, id)
+  return (pack or "") .. "\0" .. (id or "")
+end
+
+local function run_lua(step, _module, base, pack)
   local raw = trim((tostring(step.source or ""):gsub("^lua:", "")))
   if raw == "" then return nil, "lua 步骤没有 source" end
   local path = resolve(raw, base)
@@ -272,7 +281,7 @@ local function run_lua(step, _module, base)
       :format(path, target, type(value))
   end
 
-  replaced[step.id] = { name = target, previous = package.loaded[target] }
+  replaced[slot(pack, step.id)] = { name = target, previous = package.loaded[target] }
   package.loaded[target] = value
   return { id = step.id, file = path, replaced = target }
 end
@@ -283,16 +292,28 @@ local RUNNER = { plugin = start_plugin, mcp = start_mcp, skill = load_skill, lua
 ---
 --- 卸载一个包时要调用它：留着覆盖会让"卸载了但行为还是包的"，而那种事没有报错，
 --- 只有下一次启动才看得出来。
-function M.restore(id)
-  local one = replaced[id]
+---
+--- `pack` 是步骤属于哪个包：`loader.revoke` 手里有包名，原样传进来。不给就按
+--- "任意包"找一个同 id 的（老调用方只给 id），找不到就返回 nil。
+function M.restore(id, pack)
+  local key = pack and slot(pack, id) or nil
+  local one = key and replaced[key] or nil
+  if type(one) ~= "table" and pack == nil then
+    for candidate, value in pairs(replaced) do
+      if candidate:match("\0" .. tostring(id):gsub("([^%w])", "%%%1") .. "$") then
+        one, key = value, candidate
+        break
+      end
+    end
+  end
   if type(one) ~= "table" then return nil end
   package.loaded[one.name] = one.previous
-  replaced[id] = nil
+  replaced[key] = nil
   return one.name
 end
 
-local function run(step, module, base)
-  local ok, result, err = pcall(RUNNER[step.kind], step, module, base)
+local function run(step, module, base, pack)
+  local ok, result, err = pcall(RUNNER[step.kind], step, module, base, pack)
   if not ok then return nil, tostring(result) end
   if not result then return nil, err or "启动函数没给原因" end
   return result
@@ -394,7 +415,7 @@ function M.apply(plan)
     local module, missing = runner_for(step.kind, deps)
     local reason
     if module then
-      local _, why = run(step, module, base)
+      local _, why = run(step, module, base, pack)
       reason = why
     else
       reason = missing

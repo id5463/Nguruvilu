@@ -1,4 +1,4 @@
-import { memo, useState, type CSSProperties } from 'react';
+import { memo, useEffect, useRef, useState, type CSSProperties } from 'react';
 import type { ChatMessage as Msg, Usage } from '../types';
 import Button from './Button';
 import { copyText } from '../services/clipboard';
@@ -84,7 +84,13 @@ const S: Record<string, CSSProperties> = {
   chev: { flex: 'none', display: 'inline-block', fontSize: 10, transition: 'transform .12s ease' },
   hint: { marginLeft: 'auto', fontSize: 12 },
   actions: { display: 'flex', alignItems: 'center', gap: 8, marginTop: 6 },
-  usage: { marginTop: 8, color: 'var(--muted, #71717a)', fontSize: 11.5, fontVariantNumeric: 'tabular-nums', opacity: .85 },
+  usage: { marginTop: 8, color: 'var(--muted, #5f6672)', fontSize: 11.5, fontVariantNumeric: 'tabular-nums' },
+  // 系统通知：横向一条细分隔线，字比正文小一号、用 muted —— 一眼看出它不是谁说的话
+  system: {
+    padding: '8px 0', fontSize: 12.5, lineHeight: 1.7, textAlign: 'center',
+    color: 'var(--muted, #5f6672)', borderTop: '1px dashed var(--border, #e4e4e7)',
+    borderBottom: '1px dashed var(--border, #e4e4e7)', overflowWrap: 'anywhere',
+  },
   error: { marginTop: 6, color: 'var(--danger, #dc2626)', fontSize: 13, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' },
 };
 
@@ -109,10 +115,15 @@ export const ChatMessage = memo(function ChatMessage({ message, onBranch, onFork
   const tools = message.tools ?? [];
 
   const [copied, setCopied] = useState('');
+  // 记着这把定时器：连续点两次"复制"时上一次的回调还在跑，会把第二次的"已复制"
+  // 提前抹掉；组件卸载时也该收掉（长会话里每条消息各留一把不算多，但没必要）。
+  const copyTimer = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(copyTimer.current), []);
   const copy = () => {
     void copyText(message.text ?? '').then((ok) => {
       setCopied(ok ? '已复制' : '复制失败');
-      window.setTimeout(() => setCopied(''), 1500);
+      window.clearTimeout(copyTimer.current);
+      copyTimer.current = window.setTimeout(() => setCopied(''), 1500);
     });
   };
 
@@ -146,6 +157,18 @@ export const ChatMessage = memo(function ChatMessage({ message, onBranch, onFork
           </div>
         ) : null}
         {branch}
+      </div>
+    );
+  }
+
+  // 系统通知（上下文已压缩 / 剪短了几条 / 这次没压缩…）不是模型说的话：
+  // 以前它按助手消息的样子渲染 —— 15px 正文、还会带「复制 / 从这里重写 / 分支」
+  // 三个动作。"从这里重写"对一条"上下文已压缩"的通知毫无意义，点了还会把
+  // 那段会话截断重发。这里给它自己的一行小字。
+  if (message.role === 'system') {
+    return (
+      <div className="ngu-msg" data-role="system" style={S.system} role="note">
+        {message.text}
       </div>
     );
   }

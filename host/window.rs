@@ -63,7 +63,7 @@ pub fn spawn(url: &str, title: &str, home: std::path::PathBuf) -> Result<()> {
 pub fn run(url: &str, title: &str, home: &std::path::Path) -> Result<()> {
     use tao::dpi::LogicalSize;
     use tao::event::{Event, WindowEvent};
-    use tao::event_loop::{ControlFlow, EventLoop};
+    use tao::event_loop::ControlFlow;
     use tao::window::WindowBuilder;
     use wry::WebViewBuilder;
 
@@ -75,7 +75,7 @@ pub fn run(url: &str, title: &str, home: &std::path::Path) -> Result<()> {
     // 窗口跑在自己的线程上，而 tao 默认拒绝在非主线程建事件循环（它在 Windows
     // 上是硬断言，会直接 panic）。`any_thread` 就是为此开的口子：Windows 和
     // 大多数 X11 都能这么用，代价是跨平台兼容性得自己注意（macOS 不行）。
-    let event_loop = {
+    let mut event_loop = {
         use tao::event_loop::EventLoopBuilder;
         let mut builder = EventLoopBuilder::new();
         #[cfg(windows)]
@@ -104,25 +104,44 @@ pub fn run(url: &str, title: &str, home: &std::path::Path) -> Result<()> {
         .build(&window)
         .context("starting the embedded browser")?;
 
-    event_loop.run(move |event, _, control_flow| {
-        // `WaitUntil` rather than `Wait`: the kernel has work to do between
-        // events (taking a prompt off the queue, running it), and there is no
-        // other thread that may touch Lua. Waking every 16 ms costs nothing and
-        // is what makes the window and the conversation share one Lua state.
-        *control_flow =
-            ControlFlow::WaitUntil(std::time::Instant::now() + std::time::Duration::from_millis(16));
-        match event {
-            Event::WindowEvent {
-                event: WindowEvent::CloseRequested,
-                ..
-            } => *control_flow = ControlFlow::Exit,
-            Event::MainEventsCleared => {
-                // 窗口这边不需要做别的事：对话循环在主线程里跑，窗口只负责画。
-                let _ = &webview;
+    // `run_return` 而不是 `run`：后者在 `ControlFlow::Exit` 时直接
+    // `std::process::exit`（tao 的 windows 后端就是这么实现的），于是这个线程
+    // 死在循环里，下面那句 `ALIVE.store(false)` 永远不会执行 ——
+    // `host.window_alive()` 永不为假，内核主线程的 `while host.window_alive() do`
+    // 永远出不来。用户看到的是"关掉窗口，ngu.exe 还在跑、还占着端口"（任务管理器
+    // 里那一份不知道该怎么停）。`run_return` 是 tao 为"我要收摊回我自己"准备的
+    // 口子（`platform/run_return.rs`，我用到的其实只是 windows 侧的
+    // `EventLoopBuilderExtWindows::with_any_thread` 那一套已经确认可用）。
+    let control = {
+        use tao::platform::run_return::EventLoopExtRunReturn;
+        event_loop.run_return(move |event, _, control_flow| {
+            // `WaitUntil` rather than `Wait`: the kernel has work to do between
+            // events (taking a prompt off the queue, running it), and there is no
+            // other thread that may touch Lua. Waking every 16 ms costs nothing and
+            // is what makes the window and the conversation share one Lua state.
+            *control_flow = ControlFlow::WaitUntil(
+                std::time::Instant::now() + std::time::Duration::from_millis(16),
+            );
+            match event {
+                Event::WindowEvent {
+                    event: WindowEvent::CloseRequested,
+                    ..
+                } => *control_flow = ControlFlow::Exit,
+                Event::MainEventsCleared => {
+                    // 窗口这边不需要做别的事：对话循环在主线程里跑，窗口只负责画。
+                    let _ = &webview;
+                }
+                _ => {}
             }
-            _ => {}
-        }
-    });
+        })
+    };
+    // 走到这里就是"窗口关掉了"：`run_return` 返回时闭包被 drop，`webview` 随之
+    // 释放；`window` 在函数结束时 drop。`spawn` 那层的 `ALIVE.store(false)` 这才
+    // 真的会被执行到。
+    if control != 0 {
+        anyhow::bail!("window event loop returned {control}");
+    }
+    Ok(())
 }
 
 /// Where the embedded browser keeps its cache.

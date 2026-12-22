@@ -11,6 +11,10 @@ use tokio::time::Instant;
 use super::sse::{self, Event};
 use super::Request;
 
+// 这里原来是两段叠着的文档注释（第一段写实测边界、第二段写 45s→3s→8s 的来历）。
+// 相邻两段 `///` 会被编译器当成"第一条文档没有描述项"，只会剩最后一条生效 ——
+// 前面那段实测依据就这么没进 rustdoc。合成一条。
+//
 /// Measured against a slow gateway: shorter treats a normal thinking pause as a
 /// dropped line, and this is the boundary those runs settled on.
 /// How long a silent stream may stay silent before it counts as dropped.
@@ -140,20 +144,11 @@ impl Slot {
     }
 }
 
-fn block<T: Send + 'static>(
-    future: impl std::future::Future<Output = Result<T>> + Send + 'static,
-) -> Result<T> {
-    // `block_on` panics on a thread that already drives a runtime, and the Lua
-    // side calls this synchronously, so that case hands the work to a thread
-    // which owns nothing.
-    if tokio::runtime::Handle::try_current().is_ok() {
-        return match std::thread::spawn(move || runtime()?.block_on(future)).join() {
-            Ok(result) => result,
-            Err(_) => bail!("the streaming thread panicked"),
-        };
-    }
-    runtime()?.block_on(future)
-}
+// 这里以前有一个 `block()`：把 future 塞给"当前线程没在驱动运行时"的那条路。
+// `stream()` 改成"tokio 线程只收字节进队列、Lua 线程自己取出来回调"之后
+// （见本文件上方那段注释），调用它的是新起的 `ngu-stream` 线程，那里直接
+// `runtime().block_on(...)` 就够了 —— 再加一层 `try_current()` 分支既没人走，
+// 又让人以为还有另一条阻塞路径要维护。
 
 fn runtime() -> Result<&'static Runtime> {
     static RUNTIME: OnceLock<std::io::Result<Runtime>> = OnceLock::new();

@@ -22,6 +22,34 @@ const PROMPT_PATH = '/api/prompt'
 const SESSIONS_PATH = '/api/sessions'
 const CANCEL_PATH = '/api/cancel'
 
+/**
+ * 一次请求最多等多久。
+ *
+ * 为什么要有：`fetch` 默认永远不等 —— 服务端不答（进程挂了、连接被中间层吞掉、
+ * 正在跑的回合占着单线程）时，那个 promise 就永远悬着。表现是"点了发送/点开
+ * 会话，界面什么都不发生，也不报错"，而用户没有任何办法知道是慢还是死。
+ *
+ * 30 秒：这些接口都是本地进程的读盘/排队（`/api/prompt` 只入队就回），正常是
+ * 毫秒级；能超过 30 秒的只有"这份进程已经不在了"或"盘卡住了"。不设更短是因为
+ * 第一次读会话文件、或 fork 一段长历史时确实可能慢上几秒。
+ */
+const TIMEOUT_MS = 30_000
+/** 读整份会话要多给一点：它是唯一一个"确实会把几十 MB 从盘上读一遍"的接口。 */
+const READ_TIMEOUT_MS = 120_000
+
+/** 超时抛出来的那个错误。调用方用它和"服务端说不"分开（`isTimeout`）。 */
+export class TimeoutError extends Error {
+  constructor(message: string) {
+    super(message)
+    // name 一起带上：控制台里一眼看得出这是超时而不是服务端回绝。
+    this.name = 'TimeoutError'
+  }
+}
+
+/** 这个失败是"等太久"而不是"服务端拒绝"。App 用它决定要不要提示"可能是后端没在跑"。 */
+export const isTimeout = (e: unknown): boolean =>
+  e instanceof TimeoutError || (e instanceof Error && e.name === 'TimeoutError')
+
 // 服务端的错误体有三种形状（{"error":"..."}、{"error":{"message":"..."}}、裸文本），
 // 界面只需要一句能给人看的话，所以在这里抹平而不是让每个调用方各猜一遍。
 const reasonOf = (status: number, body: string): string => {
@@ -59,8 +87,12 @@ const detailOf = (body: string): string => {
     const parsed = JSON.parse(body) as Record<string, unknown>
     const parts: string[] = []
     if (typeof parsed.note === 'string') parts.push(parsed.note)
+    // `exists` 是 404 体里那个布尔：文件在不在磁盘上。`note` 只是把它翻成了一句话，
+    // 两者一起给出来，排错的人就不用从中文句子反推布尔值（而且 note 可能变，
+    // 这个布尔是它背后的真相）。
+    if (typeof parsed.exists === 'boolean') parts.push(`文件存在=${parsed.exists ? '是' : '否'}`)
     if (typeof parsed.home === 'string') parts.push(`home=${parsed.home}`)
-    if (typeof parsed.file === 'string') parts.push(`glass=${parsed.file}`)
+    if (typeof parsed.file === 'string') parts.push(`file=${parsed.file}`)
     if (Array.isArray(parsed.near) && parsed.near.length > 0) parts.push(`附近=${parsed.near.join(', ')}`)
     return parts.length === 0 ? '' : `\n${parts.join('\n')}`
   } catch {
@@ -68,16 +100,40 @@ const detailOf = (body: string): string => {
   }
 }
 
-const send = async (path: string, init: RequestInit): Promise<unknown> => {
+const send = async (path: string, init: RequestInit, timeoutMs = TIMEOUT_MS): Promise<unknown> => {
+  // 超时用 AbortController 而不是 Promise.race：race 只是"先给结果"，请求还在跑
+  // —— 那个连接会一直占着（浏览器的每主机连接数只有 6），而且迟到回来的响应
+  // 会有人去读它。abort 是把连接真的掐掉。
+  const control = typeof AbortController === 'function' ? new AbortController() : null
+  const timer = control === null ? null : setTimeout(() => control.abort(), timeoutMs)
   let response: Response
   try {
-    response = await fetch(base() + path, init)
+    response = await fetch(base() + path, control === null ? init : { ...init, signal: control.signal })
   } catch (cause) {
+    if (timer !== null) clearTimeout(timer)
+    // abort 之后 fetch 抛的是 AbortError，但它和"网络断了"在同一个 catch 里：
+    // 必须分开报，否则用户看到的是"请求没发出去"而真正的原因是"等太久"。
+    if (control !== null && control.signal.aborted) {
+      throw new TimeoutError(`${path} 等了 ${Math.round(timeoutMs / 1000)} 秒没有回应：后端可能没在跑，或者这一步太慢`)
+    }
     // fetch 只在请求没到达服务端时 reject；这句话要和"服务端说不"区分开。
     const detail = cause instanceof Error ? cause.message : String(cause)
     throw new Error(`${path} 请求没发出去：${detail}`)
   }
-  const text = await response.text().catch(() => '')
+  // 读 body 也要在超时之内：头部回来、body 卡住（大文件读到一半）同样会永远挂着。
+  // 读一次就够 —— `reasonOf`/`detailOf` 用的是同一个 `text`，不存在读两次 body。
+  let text = ''
+  try {
+    text = await response.text()
+  } catch {
+    // body 读不出来：超时掐断的话要说是超时；否则当成空 body 走下面的分支
+    // （空 body + 非 2xx 仍然报 HTTP 状态，不会是"静默成功"）。
+    if (control !== null && control.signal.aborted) {
+      throw new TimeoutError(`${path} 响应读到一半停了（${Math.round(timeoutMs / 1000)} 秒）：后端可能没在跑`)
+    }
+    text = ''
+  }
+  if (timer !== null) clearTimeout(timer)
   if (!response.ok) {
     throw new Error(`${path} 失败（HTTP ${response.status}）：${reasonOf(response.status, text)}${detailOf(text)}`)
   }
@@ -134,7 +190,9 @@ export async function openSession(id: string, tail?: number): Promise<SessionRea
   // 实测传一次要 286 秒。要更早的由界面显式要。
   const query = typeof tail === 'number' ? `?tail=${tail}` : ''
   const path = `${SESSIONS_PATH}/${encodeURIComponent(id)}${query}`
-  const body = await send(path, { method: 'GET' })
+  // 读会话是唯一一个"真会把几十 MB 从盘上读一遍"的接口：给它放宽超时，否则
+  // 一份大历史会被自己的 30 秒掐死 —— 而那看起来像"这个会话打不开"。
+  const body = await send(path, { method: 'GET' }, READ_TIMEOUT_MS)
   const messages = (body as SessionRead | undefined)?.messages
   if (!Array.isArray(messages)) {
     throw new Error(`${path} 没有返回 messages 数组：${JSON.stringify(body)?.slice(0, 300)}`)

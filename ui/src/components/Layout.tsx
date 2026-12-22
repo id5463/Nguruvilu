@@ -45,11 +45,28 @@ const CSS = `
 }
 /* 桌面：会话列表是常驻的，不需要汉堡键 */
 @media (min-width: 768px) { .nv-bar .nv-toggle { display: none; } }
-.nv-bar .nv-title { text-align: left; font-size: 13px; color: var(--fg, #1a1c1f); display: flex; align-items: center; gap: .4rem; }
-.nv-bar .nv-brand { font-weight: 700; letter-spacing: .01em; }
-.nv-bar .nv-sep { color: var(--muted, #6b7280); opacity: .6; }
-.nv-bar .nv-crumb { color: var(--muted, #6b7280); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.nv-bar .nv-actions { display: flex; align-items: center; gap: 0.375rem; }
+/* min-width:0：flex:1 的子项默认 min-width 是内容宽，长会话标题会把顶栏往右顶出去
+   —— 390px 的手机上，标题 + 设置 + 管理 + 汉堡四个东西加起来比屏还宽。 */
+.nv-bar .nv-title { min-width: 0; text-align: left; font-size: 13px; color: var(--fg, #1a1c1f); display: flex; align-items: center; gap: .4rem; }
+/* 品牌名固定不缩；只有后面的会话标题缩 —— 小屏上"Nguruvilu / 长标题"里
+   该让位的是标题，不是程序名。 */
+.nv-bar .nv-brand { flex: none; font-weight: 700; letter-spacing: .01em; }
+.nv-bar .nv-sep { flex: none; color: var(--muted, #5f6672); opacity: .6; }
+.nv-bar .nv-crumb { flex: 0 1 auto; min-width: 0; color: var(--muted, #5f6672); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nv-bar .nv-actions { display: flex; align-items: center; gap: 0.375rem; flex: none; }
+/* 手机（<768px）：把三个"不读标题也认得出"的东西让位给标题本身。
+   实测（视觉 QA 缺陷 9）：390px 上标题只剩 142px，截图里只剩「请帮我把这个项目的构」。
+   让位的是：程序名 Nguruvilu（+ 分隔斜杠）、没有详情栏时那个空的 ⓘ 占位
+   （它是个 aria-hidden 的空 span，纯占 ~30px）、以及 管理 那边的内边距。
+   用户在这一屏最想看的是"这是哪个对话"，不是程序名字。 */
+@media (max-width: 767px) {
+  .nv-bar .nv-brand, .nv-bar .nv-sep { display: none; }
+  /* 没有 details 时那个 span.nv-icon[aria-hidden] 是纯占位，手机上不值得占 30px */
+  .nv-bar .nv-icon[aria-hidden="true"] { display: none; }
+  .nv-bar .nv-title { gap: 0; }
+  .nv-bar .nv-actions { gap: 0.25rem; }
+  .nv-bar .nv-actions a { padding: 0 4px !important; font-size: 12px !important; }
+}
 .nv-sidebar {
   grid-area: sidebar; z-index: 2; min-width: 0; overflow: auto;
   border-right: 1px solid var(--border, #ddd); background: var(--bg, #fff);

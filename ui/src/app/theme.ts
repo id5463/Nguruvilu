@@ -35,11 +35,13 @@ const BASE: Theme = {
   light: {
     '--bg': '#ffffff',
     '--fg': '#1a1c1f',
-    '--muted': '#6b7280',
+    // 对比度按 WCAG AA（4.5:1）挑的：原来的 muted/ok/danger 在 --panel 与 --code-bg
+    // 上只有 3.7~4.4，浅色主题下小字号的元信息、成功标记、错误行读起来发灰。
+    '--muted': '#5f6672',
     '--border': '#e3e6ea',
     '--accent': '#2f6feb',
-    '--danger': '#d33a3a',
-    '--ok': '#1f9254',
+    '--danger': '#c62f2f',
+    '--ok': '#188049',
     '--code-bg': '#f5f6f8',
     '--panel': '#f7f8fa',
     '--hover': 'rgba(0,0,0,.045)',
@@ -178,6 +180,12 @@ export function apply(first?: Choice | Theme, supplied?: Theme): Mode {
     sheet.textContent = `:root{color-scheme:${mode};${vars}}`
       + `body{font-family:var(--font-text);}`
       + `code,pre,kbd,samp{font-family:var(--font-code);}`
+      // 表单控件默认不继承字体：textarea / input / button 里会冒出系统默认的 Arial，
+      // 在中文正文中间看着像另一个程序。整份文档统一一次，省得每个组件各写一遍。
+      + `button,input,textarea,select{font:inherit;}`
+      // 兜底焦点环。组件自己写了 :focus-visible 的地方用组件那句，但输入框之类
+      // 常见控件没有声明时，浏览器默认环在深色主题里几乎看不见 —— 键盘用户就找不到自己。
+      + `:where(a,button,input,textarea,select,[tabindex]):focus-visible{outline:2px solid var(--accent);outline-offset:2px;}`
       + `button,a{transition:color var(--dur) var(--ease),background var(--dur) var(--ease),border-color var(--dur) var(--ease),opacity var(--dur) var(--ease);}`
       // 细滚动条：颜色跟主题走，不抢注意力；Firefox 走 scrollbar-color，
       // WebKit 走 ::-webkit-scrollbar。

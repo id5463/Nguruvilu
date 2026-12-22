@@ -12,6 +12,25 @@ local DEFAULT_TIMEOUT = 120
 -- 到这一步也要说出来。打开溢出时轮不到它——那时输出去文件里了。
 local MAX_OUTPUT = 30000
 
+-- 按字符算而不是按字节：中文输出按字节算长度要乘三，而 MAX_OUTPUT 是"给模型看
+-- 多少字"的预算，不是字节预算。
+local function width(text)
+  return utf8.len(text) or #text
+end
+
+-- 前 limit 个字符，切在字符边界上（原因见下面截断那段注释）。
+local function prefix(text, limit)
+  if limit <= 0 then return "" end
+  if utf8.len(text) == nil then
+    -- 不是合法 UTF-8（宿主已经尽力解码过，但 lossy 之外还可能有残留）：按字节切，
+    -- 比在这里抛错好 —— 能看的部分仍然有用。
+    return text:sub(1, limit)
+  end
+  local at = utf8.offset(text, limit + 1)
+  if not at then return text end
+  return text:sub(1, at - 1)
+end
+
 -- Git Bash 优先：模型写的命令是按 POSIX 给的，cmd 连 `ls` 都没有。
 local GIT_BASH = {
   "C:/Program Files/Git/bin/bash.exe",
@@ -76,6 +95,29 @@ local function spilled(text, ctx)
   return folded, path
 end
 
+-- 宿主在等待超时后返回的是 `nil, "timeout waiting for pid N; it is still running"`，
+-- 并且**不会**替调用方杀掉那个进程。以前的处理是把它当作"bash: 跑不起来"直接返回：
+-- 于是模型读到一句像"命令没跑起来"的话（它其实已经跑了一段），进程树还在机器上
+-- 转（`sleep 30` 会真的睡满 30 秒），而已经产生的输出全丢了 —— 那些输出正是
+-- "卡在哪一步"唯一能看的东西。
+-- 这里把超时那一支真正收尾：解析 pid、按进程树杀（只杀壳会留下 sleep 这种孙子辈
+-- 握着管道）、把缓冲的输出取回来、文字里说清"超时了，已杀掉"，而不是"跑不起来"。
+local function timeout_of(err)
+  local text = tostring(err or "")
+  local pid = text:match("pid%s+(%d+)")
+  if not pid then
+    return nil
+  end
+  return tonumber(pid), text
+end
+
+local function sofar_text(result)
+  local lines = {}
+  for _, line in ipairs(result and result.stdout or {}) do lines[#lines + 1] = line end
+  for _, line in ipairs(result and result.stderr or {}) do lines[#lines + 1] = line end
+  return table.concat(lines, "\n")
+end
+
 --- 跑一条命令。`ctx` 是可选的，带上它才能读到 `tool_output` 那组设置。
 function M.run(args, ctx)
   if type(args) ~= "table" or type(args.command) ~= "string" or args.command == "" then
@@ -92,17 +134,40 @@ function M.run(args, ctx)
     timeout = limit,
   }
   if not result then
+    local pid = timeout_of(err)
+    if pid then
+      -- 树一起杀：bash 起的 `sleep` 是孙子辈，只杀壳会让它继续握着管道。
+      local killed, kill_err = host.proc.kill(pid, true)
+      -- take_output 可能没有（别的宿主）或拿不到：拿输出只是锦上添花，不该让它抛错。
+      local leftover = nil
+      if host.proc.take_output then
+        local got, out = pcall(host.proc.take_output, pid)
+        if got then leftover = out end
+      end
+      local extra = sofar_text(leftover)
+      local cut = ("bash: 超时 %d 秒，已结束进程树（pid %d）。"):format(limit, pid)
+      if not killed then
+        cut = cut .. ("（kill 没成功：%s）"):format(tostring(kill_err))
+      end
+      if extra ~= "" then
+        cut = cut .. "\n卡住之前已经打出的：\n" .. extra
+      else
+        cut = cut .. "它在这之前没有输出。"
+      end
+      cut = cut .. ("\n(shell: %s)"):format(spec.exe)
+      -- 超时是失败（ok=false）：模型该知道这条命令没跑完；但文字读起来是"超时"，
+      -- 不是"你写错了命令"——两者的下一步动作完全不同。
+      return { ok = false, text = cut }
+    end
     return { ok = false, text = ("bash: 跑不起来 %s：%s"):format(spec.exe, tostring(err)) }
   end
   -- 宿主在等待里看见了停止键，把进程树杀了。这不是命令失败（模型不该以为自己
   -- 写错了命令），而是"人按了停止"，所以文字要这么说，并且把已经收到的输出带上：
   -- 卡住之前打到哪儿，是事后唯一能看的东西。
   if result.cancelled then
-    local sofar = {}
-    for _, line in ipairs(result.stdout or {}) do sofar[#sofar + 1] = line end
-    for _, line in ipairs(result.stderr or {}) do sofar[#sofar + 1] = line end
-    local tail = #sofar > 0 and ("\n已产生的输出：\n" .. table.concat(sofar, "\n")) or ""
-    return { ok = false, text = ("这条命令被用户停掉了，进程树已经杀掉。%s"):format(tail) }
+    local seen = sofar_text(result)
+    local tail = seen ~= "" and ("\n已产生的输出：\n" .. seen) or ""
+    return { ok = false, text = ("这条命令被用户停掉了，进程树已经杀掉。" .. tail) }
   end
 
   local parts = {}
@@ -131,9 +196,14 @@ function M.run(args, ctx)
 
   -- 溢出关掉或者写盘失败时的最后一道闸。截断必须说出来：一个不承认被截短的
   -- 记录，读的人会以为那就是全部。
-  if #combined > MAX_OUTPUT then
-    text = ("exit code: %d\n%s\n… 输出被截断：完整 %d 字符，只给了前 %d\n(shell: %s)")
-      :format(code, combined:sub(1, MAX_OUTPUT), #combined, MAX_OUTPUT, spec.exe)
+  --
+  -- 切在字符边界上：`sub(1, MAX_OUTPUT)` 是按字节切的，中文输出几乎必然被切进
+  -- 多字节序列 —— 实测 4000 行中文（99999 字符）留下 9616 个孤立的续字节，
+  -- 模型手上就是一段乱码，而且这段乱码还会进历史。
+  if width(combined) > MAX_OUTPUT then
+    local shown = prefix(combined, MAX_OUTPUT)
+    text = ("exit code: %d\n%s\n… 输出被截断：完整 %d 字符，只给了前 %d 字符，后面的 %d 字符没显示\n(shell: %s)")
+      :format(code, shown, width(combined), width(shown), width(combined) - width(shown), spec.exe)
   end
   return { ok = code == 0, text = text }
 end

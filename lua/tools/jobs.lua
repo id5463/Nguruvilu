@@ -233,16 +233,64 @@ function M.kill(id)
   return true
 end
 
+--- wait 预算上限（毫秒）：`settings.job_wait_secs`，和 mcp_timeout_secs / plugin_timeout_secs
+--- 同一族——都是"这一类等待最多肯花多久"。没配（或 ≤0）就是没有上限。
+---
+--- 为什么不把它当默认值：`job_output` 的工具说明向模型承诺"wait_ms 默认 0=不等"，
+--- 悄悄改成默认等 30 秒会让"看一眼有没有输出"变成"每个 job_output 卡半分钟"
+--- （模型常常是轮询式地读）。所以默认仍然是 0，只是把**请求的**等待压到设置的上限。
+function M.wait_cap_ms()
+  local store = package.loaded["settings"]
+  if type(store) ~= "table" then
+    local ok, loaded = pcall(require, "settings")
+    store = ok and type(loaded) == "table" and loaded or nil
+  end
+  if not store or type(store.read) ~= "function" then return nil end
+  local ok, secs = pcall(store.read, "job_wait_secs")
+  secs = ok and tonumber(secs) or nil
+  if not secs or secs <= 0 then return nil end
+  return math.floor(secs * 1000)
+end
+
 --- 等一个作业结算，最多 wait_ms 毫秒。返回退出码；超时返回 nil。
 function M.wait(id, wait_ms)
-  local budget = tonumber(wait_ms) or 0
+  local budget = math.max(0, math.floor(tonumber(wait_ms) or 0))
+  local cap = M.wait_cap_ms()
+  if cap and budget > cap then budget = cap end
   local clock = function() return host.now and host.now() or os.time() * 1000 end
   local deadline = clock() + budget
+  -- 退避而不是固定 50ms 轮询：每圈要读 .exit、问 pid 活没活，量到一圈 ~3ms；固定 50ms
+  -- 在 1 秒预算里要转 30 圈、3 秒 82 圈（实测 fs_reads），而这些读都在忙等一个不会
+  -- 提前来的答案。20ms 起步、翻倍到 250ms 封顶：短作业也能毫秒级被发现，长等待则
+  -- 一秒钟只问 4 次。每次睡眠不超过剩余预算，超时不会大幅过冲。
+  local pause = 20
+  local meta = nil
   while true do
     local code = exit_code(id)
     if code ~= nil then return code end
-    if clock() >= deadline then return nil end
-    if type(host.sleep) == "function" then host.sleep(50) else break end
+    -- 停止按钮：30 秒预算的等待不该让人按了停止还等到点（host.cancelled 是宿主
+    -- 那块原子内存的读端；cli.main 把它接成 agent.loop 的 cancel）。
+    if type(host.cancelled) == "function" and host.cancelled() then return nil end
+    -- 等一个不存在的作业/已经死掉的进程是没有意义的：以前这里只认 .exit，于是
+    -- job_output { id = "job-999", wait_ms = 60000 } 会老老实实阻塞满 60 秒再报
+    -- "没有这个作业"。没有 .meta 就直接返回 nil；.exit 没落盘但 pid 已经不在了，
+    -- 也不会再落盘了（壳被杀/机器重启），同样立刻返回，让调用方去看日志。
+    -- meta 只读一次：一个作业的 pid 在它活着的这段时间里不会变。
+    if meta == nil then
+      meta = M.meta_of(id) or false
+      if meta == false then return nil end
+    end
+    if type(meta.pid) ~= "number" or not host.proc.alive(meta.pid) then
+      -- 再读一次 exit：进程刚结算的瞬间 .exit 可能已写好而 alive 已为 false。
+      local late = exit_code(id)
+      if late ~= nil then return late end
+      return nil
+    end
+    local left = deadline - clock()
+    if left <= 0 then return nil end
+    if type(host.sleep) ~= "function" then break end
+    host.sleep(math.min(pause, left))
+    pause = math.min(pause * 2, 250)
   end
 end
 

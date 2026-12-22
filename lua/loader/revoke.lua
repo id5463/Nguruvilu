@@ -128,7 +128,7 @@ end
 
 -- 一步的撤销。先摘工具再停进程：反过来的话，进程已经没了而工具还挂在表上，模型一旦
 -- 调到它拿到的是一台死服务器，而不是"这个工具不存在了"。
-local function revoke_one(out, step, deps)
+local function revoke_one(out, step, deps, pack)
   local id, kind = text_of(step.id), text_of(step.kind)
   if id == "" then
     local why = ("有一个 %s 步骤没有 id"):format(kind ~= "" and kind or "未知")
@@ -139,6 +139,34 @@ local function revoke_one(out, step, deps)
     -- 技能不撤：它只是系统提示词里的一份清单（`skills.scan` 每次装配重新扫目录），
     -- 没有进程、没有工具、没有端口。撤它等于什么都不做，而报成 stop 只会造成
     -- "技能停掉了"的错觉——它在磁盘上，下一次装配照样出现。
+    return
+  end
+  if kind == "lua" then
+    -- `loader.apply` 的 lua 步骤能顶掉内核模块（`replaces: agent.loop`），顶之前把原
+    -- 来的那一份存在自己的 `replaced[id]` 里，等这里还回去。以前撤销只认 mcp /
+    -- plugin，于是卸掉 override-pack 之后 `compact.strategy` / `window` **仍然是包
+    -- 的那一份** —— 进程里看不出任何报错，只有行为不对，而且要重启才回得来。
+    --
+    -- 对称性落在这里：`apply` 做的每一步，`revoke` 都得有对应的一步。`apply.restore`
+    -- 只对"真的替换过"的 id 返回模块名；没替换过的 lua 步骤（只执行了一遍做初始化）
+    -- 什么都不用还，那不是失败。
+    local apply = sibling(deps, "loader.apply")
+    if type(apply) ~= "table" or type(apply.restore) ~= "function" then
+      out.failed[#out.failed + 1] = {
+        id = id, why = "缺 loader.apply.restore，撤不掉这条 lua 覆盖",
+      }
+      return
+    end
+    local okr, name, restore_err = pcall(apply.restore, id, pack)
+    if not okr then
+      out.failed[#out.failed + 1] = { id = id, why = ("还原模块失败：%s"):format(tostring(name)) }
+      return
+    end
+    if type(name) == "string" and name ~= "" then
+      out.stopped[#out.stopped + 1] = id
+    elseif restore_err ~= nil then
+      out.failed[#out.failed + 1] = { id = id, why = tostring(restore_err) }
+    end
     return
   end
   if kind ~= "mcp" and kind ~= "plugin" then
@@ -185,7 +213,7 @@ function M.revoke(opts)
     if type(step) ~= "table" then
       out.failed[#out.failed + 1] = { id = ("#%d"):format(index), why = "账本里这一步不是表" }
     else
-      revoke_one(out, step, deps)
+      revoke_one(out, step, deps, pack)
     end
   end
   -- 一步都没有不是失败（纯外观包就是 `stages: []`），但"清单也坏了、账本也没记"要说

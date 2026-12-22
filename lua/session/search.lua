@@ -12,6 +12,21 @@ local BATCH = 400
 local SCHEMA = "CREATE TABLE IF NOT EXISTS messages (session TEXT NOT NULL, idx INTEGER NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL, PRIMARY KEY (session, idx))"
 local FILES = "CREATE TABLE IF NOT EXISTS files (session TEXT PRIMARY KEY, mtime INTEGER NOT NULL)"
 
+-- 文件"还是不是索引时的那一份"的判据。
+--
+-- 只用 mtime 不行：`host.fs.list` 给的是整秒，同一秒里连着 append 两次就分不出
+-- 同一个值 —— 实测：索引刚建好、同一秒又追加一句，第二次 search 报 0 命中，
+-- 而那句就在文件里。所以把 size 也编进同一个整数：长了一个字节就是另一个 key。
+--
+-- 列名仍叫 mtime（不改 schema）；老索引里存的是一串裸秒数（~1.7e9），和这里算出来
+-- 的 key 对不上 → 读到时自然当"过期"重扫一遍。索引是派生物，重建一次就补回来了。
+local SIZE_SHIFT = 2147483648 -- 2^31
+local function fresh_key(entry)
+  local mtime = math.max(0, math.floor(entry.mtime or 0))
+  local size = math.max(0, math.floor(entry.size or 0))
+  return mtime * SIZE_SHIFT + math.min(size, SIZE_SHIFT - 1)
+end
+
 -- `host.sq` 出错是抛异常而不是返回 nil,err，这里补上"哪条语句坏了"再往上抛。
 local function sq(method, handle, sql, params)
   local ok, result = pcall(method, handle, sql, params)
@@ -35,9 +50,18 @@ local function open(home)
   return handle
 end
 
--- 工具的 name/arguments 也算正文：找一条命令、一个路径时，命中点在参数里。
+-- 索引里存的是什么：`content`、`tool_calls`（name + arguments）和 `reasoning`。
+-- reasoning 也得进：删掉"思考"就只能搜到模型说出来的话，而"我上次那段推理是怎么
+-- 想的"正是要搜的地方（实测：只在 reasoning 里的词 0 命中，加进来就 1 命中）。
+-- 被 compaction/prune 折掉的原文仍然搜得到：索引是按 JSONL 原文建的，折叠只发生在
+-- `session.load` 的读出视图里。两条边界要写清楚：
+--   * `.partial`（正在流的那段草稿）不进索引 —— 它还不是历史，收尾后才会落成消息；
+--   * 索引自己不是真相，删掉它重扫一遍就补回来（见文件头）。
 local function text_of(entry)
   local parts = type(entry.content) == "string" and { entry.content } or {}
+  if type(entry.reasoning) == "string" and entry.reasoning ~= "" then
+    parts[#parts + 1] = entry.reasoning
+  end
   for _, tool in ipairs(entry.tool_calls or {}) do
     parts[#parts + 1] = tostring(tool.name or "") .. " " .. tostring(tool.arguments or "")
   end
@@ -53,9 +77,13 @@ local function index_file(handle, path, session)
     if not lines then error("session.search: 读不了 " .. path .. ": " .. tostring(err), 0) end
     if #lines == 0 then return end
     for _, line in ipairs(lines) do
-      local entry = host.json_decode(line)
+      -- host.json_decode 出错是**抛**不是返回 nil：上面几行 pp-surface 里
+      -- `session.load` 已经吃过一次（一行空行打死整段会话）。这里的后果更硬 ——
+      -- 一个坏行让索引重建永远失败，于是**这个 home 下所有会话都搜不到**（实测）。
+      -- 和 `session.load` 一样：丢这一行，剩下的照建。
+      local ok, entry = pcall(host.json_decode, line)
       -- header / injection / stats 占文件行号但不是消息，idx 只数消息。
-      if type(entry) == "table" and entry.role then
+      if ok and type(entry) == "table" and entry.role then
         ordinal = ordinal + 1
         exec(handle, "INSERT OR REPLACE INTO messages (session, idx, role, text) VALUES (?, ?, ?, ?)",
           { session, ordinal, tostring(entry.role), text_of(entry) })
@@ -80,10 +108,12 @@ local function sync(handle, dir)
     local id = not entry.is_dir and tostring(entry.name):match("^(.*)%.jsonl$")
     if id then
       present[id] = true
-      -- 比 mtime 而不是"索引过没有"：正在跑的会话会变长，只建一次就永远搜不到新消息。
-      if indexed[id] ~= entry.mtime then
+      -- 比 key（mtime + size）而不是"索引过没有"：正在跑的会话会变长，只建一次就
+      -- 永远搜不到新消息；而只比 mtime 会漏掉同一秒里的追加。
+      local key = fresh_key(entry)
+      if indexed[id] ~= key then
         index_file(handle, dir .. "/" .. entry.name, id)
-        exec(handle, "INSERT OR REPLACE INTO files (session, mtime) VALUES (?, ?)", { id, entry.mtime })
+        exec(handle, "INSERT OR REPLACE INTO files (session, mtime) VALUES (?, ?)", { id, key })
       end
     end
   end
@@ -94,6 +124,40 @@ local function sync(handle, dir)
       exec(handle, "DELETE FROM files WHERE session = ?", { id })
     end
   end
+end
+
+-- LIKE 能吞下的模式长度：SQLite 在约 50KB 上报 "LIKE or GLOB pattern too complex"，
+-- 表现为整次 search 抛错（实测 49999 字节就炸，49998 还行）。把 needle 截到
+-- 512 字节的 UTF-8 边界：超过它的搜索词谁也不会手打，真传进来也只是"前缀匹配"。
+local NEEDLE_MAX = 512
+
+-- 把 needle 裁成**合法 UTF-8**、非空、不超过 NEEDLE_MAX 字节。
+--
+-- 为什么必须裁 UTF-8：host.sq 把 Lua 字符串转成 &str，半个汉字（比如从一段被字节
+-- 切过的日志里复制来的）会让 sqlite 那层报 "invalid utf-8 sequence" —— 一个错字
+-- 就变成一次抛错（实测：search 抛 "error converting Lua string to &str"）。
+-- 裁在字符边界上，宁可少搜几个字，也不让整次检索失败。
+local function clean_needle(text)
+  local flat = tostring(text or ""):gsub("%s+", " "):gsub("^%s*(.-)%s*$", "%1")
+  if flat == "" then return "" end
+  -- utf8.len(flat, 1, at) 为真 = 前 at 个字节是完整的字符序列。从尾部往回找到第一个
+  -- 成立的前缀长度（半个字最多让它退 3 个字节），坏字节之后的内容不要。
+  if not utf8.len(flat) then
+    local cut = #flat
+    while cut > 0 and not utf8.len(flat, 1, cut) do
+      cut = cut - 1
+    end
+    flat = flat:sub(1, cut)
+    if flat == "" then return "" end
+  end
+  if #flat > NEEDLE_MAX then
+    local stop = NEEDLE_MAX
+    while stop > 0 and not utf8.len(flat, 1, stop) do
+      stop = stop - 1
+    end
+    flat = flat:sub(1, stop)
+  end
+  return flat
 end
 
 -- 按字符截而不是按字节：一段中文按字节算只剩六十多个字，片段就没用了。
@@ -130,7 +194,7 @@ end
 
 function M.search(text, options)
   options = options or {}
-  local needle = tostring(text or ""):gsub("%s+", " "):gsub("^%s*(.-)%s*$", "%1")
+  local needle = clean_needle(text)
   if needle == "" then return {} end
   local limit = math.floor(tonumber(options.limit) or LIMIT_DEFAULT)
   limit = math.max(1, math.min(limit, LIMIT_MAX))

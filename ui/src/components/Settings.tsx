@@ -52,6 +52,16 @@ interface Field {
   kind?: Kind
   hint?: string
   options?: string[]
+  /** 数字字段的单位：写在控件后面，省得用户去猜 200 是秒还是毫秒。 */
+  unit?: string
+  /** 上下限：和内核里真正的夹取/兜底一致，不是随手编的（注释写清出处在每行旁）。 */
+  min?: number
+  max?: number
+  /**
+   * 这个键目前没有任何内核代码读它（只被 doctor 打印，或只存在于 DEFAULTS）。
+   * 标出来而不是假装它能用 —— 改了不生效比少一个开关更贵。
+   */
+  unread?: boolean
 }
 
 interface Section {
@@ -73,7 +83,9 @@ const SECTIONS: Section[] = [
       { path: 'api', label: '接口协议', hint: '留空 = 按模型名与厂商推断',
         options: ['openai-completions', 'openai-responses', 'anthropic-messages', 'google-generative'] },
       { path: 'reasoning_effort', label: '推理强度', hint: '留空 = 不指定；常见 low / medium / high，也可以写别的' , options: ['low', 'medium', 'high'] },
-      { path: 'delivery', label: '流式方式', hint: '留空 = 默认；常见 buffered / stream', options: ['buffered', 'stream'] },
+      // delivery：cli/main.lua 的白名单里还有它，但内核里没有任何读取方
+      // （lua/ 下 grep 只在 args.lua 的旗子表出现），改了不会有反应。
+      { path: 'delivery', label: '流式方式', hint: 'v2 内核没有读这个键：改了不起作用', options: ['buffered', 'stream'], unread: true },
     ],
   },
   {
@@ -82,9 +94,12 @@ const SECTIONS: Section[] = [
     about: 'read_image 工具：大图先自动压成 JPEG 再交给模型（默认开）。',
     fields: [
       { path: 'image_auto_compress', label: '自动压缩', kind: 'bool' },
-      { path: 'image_compress_over_kb', label: '超过多少 KB 才压', kind: 'number' },
-      { path: 'image_max_side', label: '压缩后长边上限', kind: 'number' },
-      { path: 'image_jpeg_quality', label: 'JPEG 质量', kind: 'number' },
+      // 阈值：0 = 任何图都压（tools/image.lua:73-80 的 `bytes > threshold*1024` 无下限夹取）
+      { path: 'image_compress_over_kb', label: '超过多少 KB 才压', kind: 'number', unit: 'KB', min: 0, max: 51200 },
+      // 长边：host/image.rs:28 的 `max_side.max(1)`，0/负数会被夹成 1 像素
+      { path: 'image_max_side', label: '压缩后长边上限', kind: 'number', unit: 'px', min: 1, max: 16384 },
+      // 质量：host/image.rs:38 的 `quality.clamp(1,100)`，写 200 不会报错但也不生效
+      { path: 'image_jpeg_quality', label: 'JPEG 质量', kind: 'number', unit: '1–100', min: 1, max: 100 },
     ],
   },
   {
@@ -93,10 +108,14 @@ const SECTIONS: Section[] = [
     about: '代理、超时、重试。走代理时填 http://127.0.0.1:端口。',
     fields: [
       { path: 'proxy', label: '代理', hint: '留空直连' },
-      { path: 'stream_idle_secs', label: '流空闲超时', kind: 'number', hint: '秒；多久没数据算断线' },
-      { path: 'network.requestTimeoutSecs', label: '请求总超时', kind: 'number', hint: '秒' },
-      { path: 'network.retryAttempts', label: '重试次数', kind: 'number' },
-      { path: 'network.retryBackoffMs', label: '重试退避', kind: 'number', hint: '毫秒' },
+      // stream_idle_secs 是真生效的那个（agent/loop.lua:173,313：单次等首字节的空闲上限，
+      // 重试时按 attempt 放大到 300 秒封顶）。写 0 会落回兜底 30，所以下限给 1。
+      { path: 'stream_idle_secs', label: '流空闲超时', kind: 'number', unit: '秒', min: 1, max: 300, hint: '秒；多久没数据算断线' },
+      // 下面三个是 v1 留下的键：内核（lua/ 与 host/）里没有任何读取方，
+      // 真正的对应物是 llm_timeout_secs 与 llm_retry_times。标出来，别让它像个活开关。
+      { path: 'network.requestTimeoutSecs', label: '请求总超时', kind: 'number', unit: '秒', min: 1, hint: '内核没有读这个键（实际用的是 llm_timeout_secs）', unread: true },
+      { path: 'network.retryAttempts', label: '重试次数', kind: 'number', min: 0, max: 6, hint: '内核没有读这个键（实际用的是 llm_retry_times）', unread: true },
+      { path: 'network.retryBackoffMs', label: '重试退避', kind: 'number', unit: '毫秒', min: 0, hint: '内核没有读这个键：退避是写死的 1s×次数', unread: true },
     ],
   },
   {
@@ -104,17 +123,25 @@ const SECTIONS: Section[] = [
     label: '上下文与压缩',
     about: '压缩会改写历史：阈值调低会更早动手，调高则更晚。',
     fields: [
-      { path: 'context_window', label: '上下文窗口', kind: 'number', hint: 'token' },
-      { path: 'max_output_tokens', label: '最大输出', kind: 'number', hint: 'token' },
-      { path: 'fallback_context_window', label: '未知模型的窗口', kind: 'number', hint: '查不到模型时用它' },
-      { path: 'compact_percent', label: '压缩阈值', kind: 'number', hint: '占窗口的百分比' },
-      { path: 'compact_keep_recent', label: '原样保留条数', kind: 'number' },
-      { path: 'compact_keep_tokens', label: '保留预算', kind: 'number', hint: 'token；0 = 按窗口 35%' },
-      { path: 'compact_min_summarize', label: '最少压几条', kind: 'number' },
-      { path: 'compact_chunk_tokens', label: '摘要分段阈值', kind: 'number', hint: '超过就分段做' },
-      { path: 'compact_max_facts', label: '逐字事实条数', kind: 'number' },
-      { path: 'estimate_ascii_per_token', label: '几个 ASCII 字符算 1 token', kind: 'number' },
-      { path: 'estimate_per_message', label: '每条消息的固定开销', kind: 'number' },
+      // 窗口：lua/window.lua:28 的 MIN_PLAUSIBLE/MAX_PLAUSIBLE 就是内核收数的范围。
+      { path: 'context_window', label: '上下文窗口', kind: 'number', unit: 'token', min: 1000, max: 10000000 },
+      // 输出上限：loop.lua:191-192 的 `> 0` 判断，写 0 等于不发给厂商。
+      { path: 'max_output_tokens', label: '最大输出', kind: 'number', unit: 'token', min: 1, max: 10000000 },
+      { path: 'fallback_context_window', label: '未知模型的窗口', kind: 'number', unit: 'token', min: 1000, max: 10000000, hint: '查不到模型时用它' },
+      // 触发线百分比：loop.lua:721 的 math.min(percent, 95) —— 超过 95 会被夹到 95，
+      // 写 0 或负数等于"永远不压"，所以范围只给 1–95。
+      { path: 'compact_percent', label: '压缩阈值', kind: 'number', unit: '%', min: 1, max: 95, hint: '占窗口的百分比（内核最多认到 95）' },
+      // 这个键内核只用来夹取校验、不参与判定（loop.lua:472 的 keep_recent 写死 8）。
+      { path: 'compact_keep_recent', label: '原样保留条数', kind: 'number', min: 0, hint: '内核实际按写死的 8 条保留，这个键只做校验', unread: true },
+      { path: 'compact_keep_tokens', label: '保留预算', kind: 'number', unit: 'token', min: 0, hint: 'token；0 = 按窗口 35%' },
+      // 少于几条不值得压：plan.lua:165 与 MIN_SUMMARIZE 比，0 无意义。
+      { path: 'compact_min_summarize', label: '最少压几条', kind: 'number', min: 1 },
+      // 摘要分块：loop.lua:789-792 夹在 800 与窗口上限之间。
+      { path: 'compact_chunk_tokens', label: '摘要分段阈值', kind: 'number', unit: 'token', min: 800, hint: '超过就分段做' },
+      { path: 'compact_max_facts', label: '逐字事实条数', kind: 'number', min: 0 },
+      // estimate.lua:64 拿它做除数，0 会算出 inf/NaN。
+      { path: 'estimate_ascii_per_token', label: '几个 ASCII 字符算 1 token', kind: 'number', min: 1, max: 100 },
+      { path: 'estimate_per_message', label: '每条消息的固定开销', kind: 'number', unit: 'token', min: 0 },
     ],
   },
   {
@@ -122,13 +149,17 @@ const SECTIONS: Section[] = [
     label: '工具与回合',
     about: '一轮最多几步、工具跑多久、过大的回显怎么剪。',
     fields: [
-      { path: 'max_steps', label: '单回合最多几步', kind: 'number' },
-      { path: 'tool_timeout_secs', label: '工具超时', kind: 'number', hint: '秒' },
+      // max_steps：内核注释明确写"没有 max_steps（契约 §5.7）：预算属于包"
+      // （agent/loop.lua:2,898），只有 cli/doctor.lua:260 会把它打印出来。
+      { path: 'max_steps', label: '单回合最多几步', kind: 'number', min: 1, hint: '内核不再按它停循环（预算属于包），只有 doctor 会打印它', unread: true },
+      // tool_timeout_secs 同理：只有 doctor.lua:261 打印，bash 的超时来自工具参数。
+      { path: 'tool_timeout_secs', label: '工具超时', kind: 'number', unit: '秒', min: 1, hint: 'bash 工具按调用参数超时（默认 120 秒），不读这个键', unread: true },
       { path: 'tool_output.enabled', label: '剪枝过大的工具输出', kind: 'bool' },
-      { path: 'tool_output.head_chars', label: '保留头部字符', kind: 'number' },
-      { path: 'tool_output.tail_chars', label: '保留尾部字符', kind: 'number' },
-      { path: 'tool_output.keep_recent', label: '最近几条不剪', kind: 'number' },
-      { path: 'tool_output.keep_images', label: '保留几张图', kind: 'number' },
+      // 头/尾/最近条数：tools/spill.lua:111-123 与 loop.lua:644-648 真的在读。
+      { path: 'tool_output.head_chars', label: '保留头部字符', kind: 'number', unit: '字符', min: 0 },
+      { path: 'tool_output.tail_chars', label: '保留尾部字符', kind: 'number', unit: '字符', min: 0 },
+      { path: 'tool_output.keep_recent', label: '最近几条不剪', kind: 'number', unit: '条', min: 0 },
+      { path: 'tool_output.keep_images', label: '保留几张图', kind: 'number', unit: '张', min: 0, hint: '内核没有读这个键（只存在于默认值里）', unread: true },
     ],
   },
   {
@@ -138,9 +169,11 @@ const SECTIONS: Section[] = [
     fields: [
       // 只留真的接上了代码的那一个。
       //
-      // 这里原来还有"最多几步 / 最长运行 / 最大嵌套深度"—— 那三个值**没有任何代码读**
-      // （delegate 是异步派一个独立进程、根本不等它），摆在这里就是假开关。
-      // 宁可少一个开关，也不要一个改了没反应的。
+      // 这里原来还有"最多几步 / 最长运行 / 最大嵌套深度"—— 那是错的说法：内核里
+      // subagent_max_depth（agent/spawn.lua:144 深度上限）与 subagent_wall_secs
+      // （cli/main.lua:953 子代理整轮时限）都有读取方，只是界面没给控件；
+      // 真正没人读的是"最多几步"（delegate 异步派独立进程，不等它）。
+      // 这一轮不加新设置项，所以只把这一段注释改对，避免下次再被它误导。
       { path: 'delegate_cli', label: '用的内核程序', hint: '留空用当前这份' },
     ],
   },
@@ -149,13 +182,15 @@ const SECTIONS: Section[] = [
     label: '外部服务',
     about: 'MCP、插件、下载、搜索。',
     fields: [
-      { path: 'mcp_timeout_secs', label: 'MCP 超时', kind: 'number', hint: '秒' },
+      { path: 'mcp_timeout_secs', label: 'MCP 超时', kind: 'number', unit: '秒', min: 1 },
 
-      { path: 'download_timeout_secs', label: '下载超时', kind: 'number', hint: '秒' },
-      { path: 'pack_copy_timeout_secs', label: '装包拷贝超时', kind: 'number', hint: '秒' },
-      { path: 'search.provider', label: '搜索提供方' },
+      { path: 'download_timeout_secs', label: '下载超时', kind: 'number', unit: '秒', min: 1 },
+      { path: 'pack_copy_timeout_secs', label: '装包拷贝超时', kind: 'number', unit: '秒', min: 1 },
+      // 搜索三件套在 v2 里没有落地：manifest.lua:22-27 的注释写明 v1 的 search 字段已删，
+      // lua/ 下只有 search.apiKey 被当成密钥抹掉（cli/main.lua:363），没有读取方。
+      { path: 'search.provider', label: '搜索提供方', hint: 'v2 内核没有搜索工具，这个键没有读取方', unread: true },
       { path: 'search.apiKey', label: '搜索密钥', kind: 'password' },
-      { path: 'search.maxResults', label: '最多结果数', kind: 'number' },
+      { path: 'search.maxResults', label: '最多结果数', kind: 'number', min: 1, hint: 'v2 内核没有读取方', unread: true },
     ],
   },
   {
@@ -163,8 +198,10 @@ const SECTIONS: Section[] = [
     label: '会话与界面',
     about: '侧栏列几条、打开会话时加载多少。',
     fields: [
-      { path: 'session_list_count', label: '侧栏列几条', kind: 'number' },
-      { path: 'session_open_radius', label: '打开会话时前后取几条', kind: 'number' },
+      // session/read.lua:163 用 `count >= 0` 校验，0 意味着"一条都不取"。
+      { path: 'session_list_count', label: '侧栏列几条', kind: 'number', unit: '条', min: 1, max: 5000 },
+      // session/read.lua:142 的 `radius < 0` 会直接抛错，所以下限 0、写负会被内核拒。
+      { path: 'session_open_radius', label: '打开会话时前后取几条', kind: 'number', unit: '条', min: 0, max: 200 },
     ],
   },
   { id: 'packs', label: '包', about: '装着的包，勾上就是启用。改完下一轮对话生效。' },
@@ -188,21 +225,61 @@ const asDraft = (value: Json | undefined): string => {
   return String(value);
 };
 
+/** POST 之后等多久再重读：内核每轮 drain 一次设置队列，1 秒足够覆盖一次往返。 */
+const SETTLE_MS = 1000;
+
+/**
+ * 控件 id：`<label for>` 必须指向一个真存在且**唯一**的 id。
+ *
+ * 用字段路径拼而不是数组下标：设置页会重排、包分区也会插进来，下标会漂；
+ * 路径是稳定的。去掉 `.` 是因为 id 里的点会干扰 `querySelector("[id=...]")`
+ * 之外的用法（CSS 转义），换成 `-` 更省事。
+ */
+const fieldId = (path: string): string => 'ngu-set-f-' + path.replace(/[^a-zA-Z0-9_-]/g, '-');
+
+/** 数字字段校验：返回一句人话，或 null 表示没问题。
+ *
+ * 为什么在界面上校验而不是等内核：内核（cli/main.lua:806-813）遇到非数字只是
+ * 把这一条记进 failed，整次保存的其余项照写，界面却在 response.ok 上看到 200 ——
+ * 用户得等下一轮才发现"数字没生效"。范围也和内核里的夹取对齐（见 SECTIONS 里
+ * 每个 min/max 旁边的出处注释），写超了内核也只是夹掉，不会报错。
+ */
+const numberProblem = (field: Field, raw: string, hadValue: boolean): string | null => {
+  const text = raw.trim();
+  if (text === '') {
+    // 数字键留空：内核既拒空串（"需要数字，收到 "）也不吃 JSON null（解码成 userdata），
+    // 所以"清空一个原本有值的数字"根本没有能落盘的形状 —— 直说，别假装保存成功。
+    return hadValue ? '不能留空：要改就填个数字，不想改就按「还原改动」' : null;
+  }
+  const number = Number(text);
+  if (!Number.isFinite(number)) return `不是数字：${text}`;
+  if (field.min !== undefined && number < field.min) return `不能小于 ${field.min}`;
+  if (field.max !== undefined && number > field.max) return `不能大于 ${field.max}`;
+  return null;
+};
+
 /** 一行设置：左边标签与说明，右边控件。 */
-function Row({ label, hint, extra, children }: {
+function Row({ label, hint, extra, error, htmlFor, children }: {
   label: string;
   hint?: string;
   extra?: ReactNode;
+  /** 这个字段当前的校验错：显示在控件下面，并让读屏器能念出来（aria-describedby）。 */
+  error?: string;
+  /** 标签指向的控件 id：能点标签聚焦控件，读屏器也才知道这行叫什么。 */
+  htmlFor?: string;
   children: ReactNode;
 }) {
   return (
     <div className="ngu-set-row" style={S.row}>
       <div style={S.rowLabel}>
         <div style={S.rowTitle}>
-          {label}
+          {htmlFor
+            ? <label htmlFor={htmlFor} style={S.rowLabelText}>{label}</label>
+            : <span style={S.rowLabelText}>{label}</span>}
           {extra}
         </div>
         {hint && <div style={S.rowHint}>{hint}</div>}
+        {error && <div style={S.rowError} id={htmlFor ? htmlFor + '-err' : undefined} role="alert">{error}</div>}
       </div>
       <div className="ngu-set-row-control" style={S.rowControl}>{children}</div>
     </div>
@@ -240,8 +317,16 @@ export function Settings({ open, onClose, session = '' }: { open: boolean; onClo
 
   const fields = useMemo(() => SECTIONS.flatMap((one) => one.fields ?? []), []);
 
-  const load = useCallback(async () => {
-    setNote(null);
+  // 路径 → 人话标签：页脚那行"3 项待保存"要说出是哪几项，只报数字等于
+  // "改了 3 个地方，你自己找"。写在组件里以便跟着字段表的 label 走。
+  const labelOfPath = useCallback((path: string): string => {
+    if (path === 'api_key') return 'API Key';
+    if (path === 'search.apiKey') return '搜索密钥';
+    return fields.find((one) => one.path === path)?.label ?? path;
+  }, [fields]);
+
+  const load = useCallback(async (keepNote = false): Promise<Payload | null> => {
+    if (!keepNote) setNote(null);
     try {
       const response = await fetch(base() + '/api/settings', { cache: 'no-store' });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -252,11 +337,26 @@ export function Settings({ open, onClose, session = '' }: { open: boolean; onClo
       setDraft(next);
       setApiKey('');
       setSearchKey('');
+      return body;
     } catch (e) {
       setPayload(null);
       setNote({ ok: false, text: `读不到设置：${e instanceof Error ? e.message : String(e)}` });
+      return null;
     }
   }, [fields]);
+
+  /**
+   * 保存之后重读一遍：POST 只是排进队列（host/http.rs:614「只排队」），内核要到下一拍
+   * 才真正落盘，所以立刻 GET 拿到的还是旧文件。等一拍再读，顺带把 draft 对齐成新
+   * 落盘的值 —— "保存后界面显示的和文件里的不一致"就是从这里来的。
+   *
+   * 节奏只留这一处：以前 save 用 700ms、postSettings 用 900ms + 2200ms 两套，
+   * 同页两个按钮等的时间不一样，读回来的时机也没人说得清。
+   */
+  const reloadQuietly = useCallback(async (): Promise<Payload | null> => {
+    await new Promise<void>((resolve) => window.setTimeout(resolve, SETTLE_MS));
+    return load(true);
+  }, [load]);
 
   const loadPacks = useCallback(async () => {
     try {
@@ -298,7 +398,44 @@ export function Settings({ open, onClose, session = '' }: { open: boolean; onClo
     if (apiKey.trim() !== '') list.push('api_key');
     if (searchKey.trim() !== '') list.push('search.apiKey');
     return list;
-  }, [draft, payload, fields, apiKey]);
+    // searchKey 必须在这里：它在下面被读了，漏掉它的后果是"输完搜索密钥，导航上的
+    // 待保存计数与保存键的 disabled 都不动" —— 上一版就漏了它。
+  }, [draft, payload, fields, apiKey, searchKey]);
+
+  const dirtyCount = changed.length;
+
+  /**
+   * 还原：把这批 draft 退回上次读到的文件那一层（不是退到默认值）。
+   *
+   * 为什么单独给一个键而不是靠"重新读"：重新读会连接口列表、包清单一起重拉，
+   * 半分钟前的网络往返变成"我改的东西被谁冲掉了"；这里只动草稿。
+   */
+  const reset = () => {
+    const next: Record<string, string> = {};
+    for (const field of fields) next[field.path] = asDraft(at(payload?.layer, field.path));
+    setDraft(next);
+    setApiKey('');
+    setSearchKey('');
+    setNote({ ok: true, text: '已还原到上次读到的值' });
+  };
+
+  /** 数字字段的即时校验结果（路径 → 人话）。分两处用：控件下面显示、保存前拦一道。 */
+  const problems = useMemo(() => {
+    const out: Record<string, string> = {};
+    for (const field of fields) {
+      if (field.kind !== 'number' || field.path === 'api_key') continue;
+      const raw = draft[field.path] ?? '';
+      // 没动过的字段不校验：文件里可能本来就存着一个不是数字的值（旧版本/手改留下的，
+      // 实测能是 `compact_percent:false`）。那种状态不该挡住"我改的是别的字段"这次保存
+      // —— 要修它的人自然会看到标红，不想动它的人不该被它拦住。
+      if (raw === asDraft(at(payload?.layer, field.path))) continue;
+      // "原本有没有值"决定留空是错还是无害：本来就没写过这个键，留空就是"继续用默认"。
+      const had = asDraft(at(payload?.layer, field.path)) !== '';
+      const problem = numberProblem(field, raw, had);
+      if (problem !== null) out[field.path] = problem;
+    }
+    return out;
+  }, [draft, payload, fields]);
 
   const changedIn = (section: Section): number =>
     (section.fields ?? []).filter((field) => changed.includes(field.path)).length;
@@ -307,19 +444,29 @@ export function Settings({ open, onClose, session = '' }: { open: boolean; onClo
     setBusy(true);
     setNote(null);
     try {
+      // 先拦校验：有问题就地报，别把非法值送上去让内核逐条记 failed
+      // （内核那边整次保存仍返回 200，用户只会在"改了没生效"里迷路）。
+      const bad = Object.entries(problems);
+      if (bad.length > 0) {
+        throw new Error(`有 ${bad.length} 项填得不对：${bad[0][1]}（看标红的那行）`);
+      }
       const patch: Record<string, Json> = {};
       for (const field of fields) {
         if (field.path === 'api_key') continue;
         const raw = draft[field.path] ?? '';
         if (raw === asDraft(at(payload?.layer, field.path))) continue;
-        if (raw === '') { patch[field.path] = null; continue; }
         if (field.kind === 'number') {
-          const number = Number(raw);
-          if (!Number.isFinite(number)) throw new Error(`${field.label} 不是数字`);
-          patch[field.path] = number;
+          patch[field.path] = Number(raw);
         } else if (raw === 'true' || raw === 'false') {
           patch[field.path] = raw === 'true';
         } else {
+          // 清空一个字符串键：写空串，**不写 null**。
+          //
+          // JSON null 解码进 Lua 是 userdata（cli/main.lua 的 publish_settings 就是这么
+          // 把密钥抹成无法读的字面量的），内核读到 userdata 之后所有 `type(v)=="string"`
+          // 判空都失效；空串才是"这条路没配"的正常表示（实测：POST {"base_url":""}
+          // 落盘成 "base_url":""，再读也是 ""）。数字键不存在空串形状，所以上面
+          // numberProblem 已经拦掉了"留空"。
           patch[field.path] = raw;
         }
       }
@@ -340,9 +487,16 @@ export function Settings({ open, onClose, session = '' }: { open: boolean; onClo
       const body = (await response.json().catch(() => ({}))) as { error?: string };
       if (!response.ok) throw new Error(body.error ?? `HTTP ${response.status}`);
       applyTheme(theme);
-      setNote({ ok: true, text: `已保存 ${Object.keys(patch).length} 项，下一轮对话生效` });
+      // POST 只进队列，内核下一拍才落盘，所以"已保存"不能按 patch 键数说 ——
+      // 那是界面发了几项，不是内核真写了几项（被拒的键也算在 patch 里）。等一拍
+      // 重读一遍，用文件里回来的值和 last_apply.wrote 说话。
+      const after = await reloadQuietly();
+      const wrote = after?.last_apply?.wrote;
+      const rejected = after?.last_apply?.error;
+      setNote(rejected != null
+        ? { ok: false, text: `部分没写进去：${rejected}` }
+        : { ok: true, text: typeof wrote === 'number' ? `已保存 ${wrote} 项，下一轮对话生效` : '已保存，下一轮对话生效' });
       setApiKey('');
-      window.setTimeout(() => { void load(); }, 700);
     } catch (e) {
       setNote({ ok: false, text: e instanceof Error ? e.message : String(e) });
     } finally {
@@ -370,6 +524,10 @@ export function Settings({ open, onClose, session = '' }: { open: boolean; onClo
   const renderControl = (field: Field): ReactNode => {
     const value = field.path === 'api_key' ? apiKey : (draft[field.path] ?? '');
     const fallback = asDraft(at(payload?.defaults, field.path));
+    // 控件 id 与校验错都在这里算一次：id 给 <label for> 与 aria-describedby 指，
+    // problem 决定边框是否标红。
+    const id = fieldId(field.path);
+    const problem = problems[field.path];
     const set = (next: string) => {
       if (field.path === 'api_key') setApiKey(next);
       else setDraft({ ...draft, [field.path]: next });
@@ -382,18 +540,26 @@ export function Settings({ open, onClose, session = '' }: { open: boolean; onClo
     // 已知取值只作为建议（datalist），打什么都行。
     if (field.kind === 'bool') {
       return (
-        <div style={S.chips}>
+        <div style={S.chips} role="group" aria-label={field.label}>
           {['true', 'false'].map((one) => (
             <button
               key={one}
               type="button"
+              aria-pressed={value === one}
               style={value === one ? { ...S.chip, ...S.chipOn } : S.chip}
               onClick={() => set(one)}
             >
               {one === 'true' ? '开' : '关'}
             </button>
           ))}
-          <button type="button" style={value === '' ? { ...S.chip, ...S.chipOn } : S.chip} onClick={() => set('')}>
+          <button
+            type="button"
+            aria-pressed={value === ''}
+            style={value === '' ? { ...S.chip, ...S.chipOn } : S.chip}
+            // 「默认」不是第三种取值：它表示"文件里不写这个键，跟内核默认走"。
+            title="不在设置文件里写这个键，跟内核默认走"
+            onClick={() => set('')}
+          >
             默认
           </button>
         </div>
@@ -420,17 +586,33 @@ export function Settings({ open, onClose, session = '' }: { open: boolean; onClo
         </datalist>
       )}
       <input
+        id={id}
         list={suggestions.length > 0 ? listId : undefined}
-        style={S.input}
+        style={problem ? { ...S.input, ...S.inputBad } : S.input}
         type={field.kind === 'number' ? 'number' : secret ? 'password' : 'text'}
+        // 数字框写 step=any：不同字段是整数 vs 小数、秒 vs token，浏览器默认
+        // step=1 会让"1.5 秒"这种值在点上下箭头时被悄悄改掉。
+        step={field.kind === 'number' ? 'any' : undefined}
+        inputMode={field.kind === 'number' ? 'decimal' : undefined}
         value={secret ? secretValue : value}
         placeholder={secret ? secretHint : (field.hint ?? fallback)}
+        aria-invalid={problem ? true : undefined}
+        aria-describedby={problem ? id + '-err' : undefined}
+        autoComplete={secret ? 'new-password' : 'off'}
+        spellCheck={false}
         onChange={(e) => {
           if (field.path === 'api_key') setApiKey(e.target.value);
           else if (field.path === 'search.apiKey') setSearchKey(e.target.value);
           else set(e.target.value);
         }}
+        // 失焦才收尾：边打字边判会把 "1" → "10" 的中途状态报成"不能小于 10"。
+        onBlur={() => {
+          if (field.kind !== 'number') return;
+          const trimmed = (draft[field.path] ?? '').trim();
+          if (trimmed !== (draft[field.path] ?? '')) set(trimmed);
+        }}
       />
+      {field.unit && <span style={S.unit} aria-hidden="true">{field.unit}</span>}
       </>
     );
   };
@@ -454,8 +636,10 @@ export function Settings({ open, onClose, session = '' }: { open: boolean; onClo
       const reply = (await response.json().catch(() => ({}))) as { error?: string };
       if (!response.ok) throw new Error(reply.error ?? `HTTP ${response.status}`);
       setNote({ ok: true, text: okText });
-      window.setTimeout(() => { void load(); }, 900);
-      window.setTimeout(() => { void load(); }, 2200);
+      // 和 save 走同一拍：POST 进队列、内核下一拍落盘，所以只等一次 SETTLE_MS。
+      // 上一版这里 900ms + 2200ms 读两遍，而 save 用 700ms —— 同一个页面对
+      // "什么时候读回来"给了三套答案。
+      await reloadQuietly();
     } catch (e) {
       setNote({ ok: false, text: e instanceof Error ? e.message : String(e) });
     } finally {
@@ -629,6 +813,7 @@ export function Settings({ open, onClose, session = '' }: { open: boolean; onClo
             <button
               key={value}
               type="button"
+              aria-pressed={theme === value}
               style={theme === value ? { ...S.chip, ...S.chipOn } : S.chip}
               onClick={() => { setTheme(value); applyTheme(value); }}
             >
@@ -668,14 +853,20 @@ export function Settings({ open, onClose, session = '' }: { open: boolean; onClo
         {(section.fields ?? []).map((field) => {
           const dirty = changed.includes(field.path);
           const fallback = asDraft(at(payload?.defaults, field.path));
+          // bool 字段渲染的是三个 chip 按钮、没有单个 input，所以不给 htmlFor：
+          // <label for> 指向一个不存在的 id 比没有 label 更糟（读屏器会报断链）。
           return (
             <Row
               key={field.path}
               label={field.label}
               hint={field.hint}
-              extra={dirty
-                ? <span style={S.dirty}>已改</span>
-                : (fallback !== '' ? <span style={S.fallbackSec}>默认 {fallback}</span> : null)}
+              htmlFor={field.kind === 'bool' ? undefined : fieldId(field.path)}
+              error={problems[field.path]}
+              extra={<>
+                {dirty && <span style={S.dirty}>已改</span>}
+                {field.unread && <span style={S.unread} title="内核里没有代码读这个键，改了不生效">无读取方</span>}
+                {!dirty && fallback !== '' && <span style={S.fallbackSec}>默认 {fallback}</span>}
+              </>}
             >
               {renderControl(field)}
             </Row>
@@ -740,6 +931,7 @@ export function Settings({ open, onClose, session = '' }: { open: boolean; onClo
                   <button
                     key={one}
                     type="button"
+                    aria-pressed={scope === one}
                     style={scope === one ? { ...S.chip, ...S.chipOn } : S.chip}
                     onClick={() => setScope(one)}
                     title={one === 'global' ? '改所有对话的默认值' : '只改这一个对话'}
@@ -761,12 +953,25 @@ export function Settings({ open, onClose, session = '' }: { open: boolean; onClo
           </div>
 
           <div style={S.footer}>
-            <span style={S.footNote}>{changed.length > 0 ? `${changed.length} 项待保存` : '没有改动'}</span>
-            <button type="button" style={S.ghost} onClick={() => { void load(); void loadPacks(); }}>重新读</button>
+            <span style={S.footNote} aria-live="polite">
+              {dirtyCount > 0
+                ? `${dirtyCount} 项待保存：${changed.slice(0, 3).map(labelOfPath).join('、')}${dirtyCount > 3 ? ` 等` : ''}`
+                : '没有改动'}
+            </span>
             <button
               type="button"
-              disabled={busy || changed.length === 0}
-              style={busy || changed.length === 0 ? { ...S.primary, opacity: 0.5 } : S.primary}
+              style={S.ghost}
+              disabled={dirtyCount === 0 || busy}
+              title="把这一页改过的值退回上次读到的样子（不写盘）"
+              onClick={reset}
+            >
+              还原改动
+            </button>
+            <button type="button" style={S.ghost} disabled={busy} onClick={() => { void load(); void loadPacks(); }}>重新读</button>
+            <button
+              type="button"
+              disabled={busy || dirtyCount === 0}
+              style={busy || dirtyCount === 0 ? { ...S.primary, ...S.off } : S.primary}
               onClick={() => { void save(); }}
             >
               {busy ? '保存中…' : '保存'}
@@ -849,6 +1054,31 @@ const MOBILE_CSS = `
   .ngu-set-row-control { justify-content: flex-start !important; }
   .ngu-set-row-control input { width: 100% !important; }
 }
+
+/* 焦点可见：这个面板里的控件几乎全是行内样式（style=...），行内样式写不了
+   :focus-visible，而上一版把 outline 设成 none（S.input 里）之后键盘用户走到
+   任何一个输入框都看不到光标落在哪。整张表只做一件事：补一个有对比度、
+   走主题 accent 的焦点环。 */
+.ngu-set-panel input:focus-visible,
+.ngu-set-panel select:focus-visible,
+.ngu-set-panel button:focus-visible,
+.ngu-set-panel textarea:focus-visible,
+.ngu-set-cell:focus-visible {
+  outline: 2px solid var(--accent, #2f6feb);
+  outline-offset: 2px;
+}
+/* 输入框自带边框，焦点环贴得太近会糊在一起，收 1px */
+.ngu-set-panel input:focus-visible,
+.ngu-set-panel select:focus-visible { outline-offset: 1px; }
+/* 老浏览器认不出 :focus-visible 时整条丢掉、退回系统默认环（不能写 :focus{outline:none}） */
+.ngu-set-panel input:focus:not(:focus-visible),
+.ngu-set-panel select:focus:not(:focus-visible),
+.ngu-set-panel button:focus:not(:focus-visible) { outline: none; }
+/* 校验错的行：焦点环用危险色，和"这里填错了"对上 */
+.ngu-set-panel input[aria-invalid="true"]:focus-visible { outline-color: var(--danger, #d33a3a); }
+/* 长时间文本（路径、URL、模型名）在窄控件里截断，而不是把整行撑破 */
+.ngu-set-row-control { min-width: 0; }
+.ngu-set-row-control input, .ngu-set-row-control select { text-overflow: ellipsis; }
 `;
 
 const S: Record<string, CSSProperties> = {
@@ -937,12 +1167,22 @@ const S: Record<string, CSSProperties> = {
     borderBottom: '1px solid var(--border, #e3e6ea)',
   },
   rowLabel: { minWidth: 0 },
-  rowTitle: { display: 'flex', alignItems: 'center', gap: 6, fontSize: 13 },
+  rowTitle: { display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, flexWrap: 'wrap' },
+  // 标签本身可点（label htmlFor）：鼠标落在文字上能聚焦控件，键盘/读屏器也才有
+  // 名字。原来是裸 div —— 那一行对读屏器只是一段没有名字的文字。
+  rowLabelText: { cursor: 'pointer', color: 'inherit' },
   rowHint: { marginTop: 2, fontSize: 11.5, lineHeight: 1.5, color: 'var(--muted, #6b7280)' },
-  rowControl: { minWidth: 0, display: 'flex', justifyContent: 'flex-end' },
+  // 校验错：跟说明文字同一位置但换成危险色，读屏器靠 role=alert 念出来。
+  rowError: { marginTop: 3, fontSize: 11.5, lineHeight: 1.5, color: 'var(--danger, #d33a3a)' },
+  rowControl: { minWidth: 0, display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: 6 },
   dirty: {
     fontSize: 10, padding: '1px 6px', borderRadius: 999,
     background: 'var(--accent, #2f6feb)', color: 'var(--bg, #fff)',
+  },
+  // "没有读取方"：虚线边框 + 中性色，跟"已改"那种强调色分开 —— 它是警告不是进度。
+  unread: {
+    fontSize: 10, padding: '1px 6px', borderRadius: 999,
+    border: '1px dashed var(--muted, #6b7280)', color: 'var(--muted, #6b7280)',
   },
   fallbackSec: { fontSize: 10.5, color: 'var(--muted, #6b7280)', opacity: 0.75 },
   input: {
@@ -950,6 +1190,13 @@ const S: Record<string, CSSProperties> = {
     padding: '7px 10px', fontSize: 13, borderRadius: 9, outline: 'none',
     border: '1px solid var(--border, #e3e6ea)', background: 'var(--bg, #fff)', color: 'inherit',
   },
+  // 非法值：只换边框色，不换底色 —— 换底色在暗色主题下会把文字吞掉。
+  inputBad: { borderColor: 'var(--danger, #d33a3a)' },
+  // 单位：贴在输入框右边，位置固定，避免"200 是秒还是毫秒"要靠猜。
+  unit: { flex: 'none', fontSize: 11.5, color: 'var(--muted, #6b7280)', whiteSpace: 'nowrap' },
+  // 保存键 disabled 时不再用行内 opacity 叠一层（那和 Button.module.css 的
+  // `.btn:disabled` 是两套写法，同一页里两种按钮按压反馈不一样）。
+  off: { opacity: 0.5, cursor: 'not-allowed' },
   chips: { display: 'flex', flexWrap: 'wrap', gap: 6, justifyContent: 'flex-end' },
   chip: {
     padding: '4px 10px', fontSize: 12, borderRadius: 999, cursor: 'pointer',
@@ -971,9 +1218,15 @@ const S: Record<string, CSSProperties> = {
   packSection: { paddingTop: 4 },
   footer: {
     flex: 'none', display: 'flex', alignItems: 'center', gap: 8,
+    // 页脚现在多了「还原改动」；窄屏上不折行会把 4 个键挤出面板。
+    flexWrap: 'wrap',
     padding: '12px 18px', borderTop: '1px solid var(--border, #e3e6ea)',
   },
-  footNote: { flex: 1, fontSize: 11.5, color: 'var(--muted, #6b7280)' },
+  // 折行时那行说明单独占一整行的左边；truncate 而不是换行，免得页脚高度跳。
+  footNote: {
+    flex: '1 1 160px', minWidth: 0, fontSize: 11.5, color: 'var(--muted, #6b7280)',
+    overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+  },
   ok: { marginTop: 10, fontSize: 12, color: 'var(--accent, #2f6feb)' },
   bad: { marginTop: 10, fontSize: 12, color: 'var(--danger, #d33a3a)' },
   ghost: {

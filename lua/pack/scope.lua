@@ -142,12 +142,52 @@ local function disabled_path()
 end
 
 --- 名单里的包名集合。
+---
+--- # 为什么读的时候容忍坏文件、写的时候不容忍
+---
+--- 读：这份文件是"用户决定不要哪些包"的记录，不是"装了什么"的真相。它坏掉（半截
+--- 写、手改错）时把整台机器上所有包都当成停用，比"少停几个"更糟——用户会看到自己
+--- 的包突然全没了。所以读的时候坏文件当空表，但**要说一句**：以前它静默当空表，
+--- 于是"停用名单坏了"的表现是"停过的包自己回来了"，没有任何线索。
+---
+--- 写：`disable` / `enable` 都是读一份过来改一个名字再整表写回。坏文件在那一读里
+--- 已经变成空表了 —— 写回去就把用户原来那份（也许还能手工救的）名单**整份换成**
+--- 只有这一个名字的新名单，此前所有停用决定全部消失。所以写之前用严格读法再读
+--- 一次，读不懂就拒绝写，和 `pack.ledger` 的"坏文件拒绝覆盖"是同一条理由。
 function M.disabled_list()
   local out = {}
   local text = host.fs.read(disabled_path())
   if type(text) ~= "string" then return out end
   local ok, decoded = pcall(host.json_decode, text:gsub("^\239\187\191", ""))
-  if not ok or type(decoded) ~= "table" then return out end
+  if not ok or type(decoded) ~= "table" or decoded[1] == nil and next(decoded) ~= nil then
+    if type(host.log) == "function" then
+      host.log { level = "warn", text = ("停用名单 %s 读不懂，这次当成空的（文件没动）")
+        :format(disabled_path()) }
+    end
+    return out
+  end
+  for _, entry in ipairs(decoded) do
+    if type(entry) == "string" then out[entry] = true end
+  end
+  return out
+end
+
+-- 写路径用的严格读法：`nil, 原因` 表示"文件在但读不懂，别覆盖它"。
+local function read_list_strict()
+  local path = disabled_path()
+  if not host.fs.exists(path) then return {} end
+  local text = host.fs.read(path)
+  if type(text) ~= "string" then return nil, ("读不了 %s"):format(path) end
+  if not text:match("%S") then return {} end
+  local ok, decoded = pcall(host.json_decode, text:gsub("^\239\187\191", ""))
+  -- 合法形态只有数组（元素是包名）。一个对象或标量说明这不是我们写的那份东西。
+  if not ok or type(decoded) ~= "table" then
+    return nil, ("%s 不是合法 JSON，拒绝覆盖"):format(path)
+  end
+  if decoded[1] == nil and next(decoded) ~= nil then
+    return nil, ("%s 不是包名数组，拒绝覆盖"):format(path)
+  end
+  local out = {}
   for _, entry in ipairs(decoded) do
     if type(entry) == "string" then out[entry] = true end
   end
@@ -166,7 +206,8 @@ end
 --- 把一个包记进停用名单。返回是否成功、失败原因。
 function M.disable(name)
   if type(name) ~= "string" or name == "" then return nil, "包名不对" end
-  local set = M.disabled_list()
+  local set, list_err = read_list_strict()
+  if not set then return nil, ("写不了停用名单：%s"):format(tostring(list_err)) end
   set[name] = true
   local ok, err = write_list(set)
   if not ok then return nil, ("写不了停用名单：%s"):format(tostring(err)) end
@@ -176,12 +217,11 @@ end
 --- 从停用名单里去掉一个包。
 function M.enable(name)
   if type(name) ~= "string" or name == "" then return nil, "包名不对" end
-  local set = M.disabled_list()
-  if set[name] then
-    set[name] = nil
-    local ok, err = write_list(set)
-    if not ok then return nil, ("写不了停用名单：%s"):format(tostring(err)) end
-  end
+  local set, list_err = read_list_strict()
+  if not set then return nil, ("写不了停用名单：%s"):format(tostring(list_err)) end
+  set[name] = nil
+  local ok, err = write_list(set)
+  if not ok then return nil, ("写不了停用名单：%s"):format(tostring(err)) end
   return true
 end
 

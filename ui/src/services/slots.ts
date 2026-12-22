@@ -108,14 +108,55 @@ const hosts = new Map<string, Set<HTMLElement>>()
 const hostCtx = new WeakMap<HTMLElement, SlotContext | undefined>()
 // 每个容器里已经挂了哪些，卸载时按容器清。WeakMap 而不是 Map：容器被丢掉时
 // 这份记录也该一起走。
-const mounted = new WeakMap<HTMLElement, Array<() => void>>()
+//
+// 记录里除了清理函数还要留住 `entry` 与 `name`：`unregister(owner)` 撤掉一个包时
+// 得知道"哪个容器里挂的是谁的、属于哪个插槽" —— 只存清理函数就只能整容器清，
+// 那会把别的包一起拆掉。
+type Mounted = {
+  name: string
+  entry: Entry
+  cleanup?: () => void
+  /**
+   * 这一次挂载**自己**新加进容器的节点（mount 返回之后当场 diff 出来的）。
+   *
+   * 为什么不是"挂载前后的快照、卸载时把不是快照里的都删掉"：那样会把**这之后**
+   * 别的包加进来的节点一起删掉（同一个容器里本来就住着好几条贡献）。逐个记清
+   * 谁加了哪几个，卸载才只拆自己的。
+   */
+  nodes: ChildNode[]
+}
+
+const mounted = new WeakMap<HTMLElement, Mounted[]>()
+
+/** 撤掉一条：先叫它自己的清理函数，再拿走它自己加进来的节点。 */
+function teardown(item: Mounted): void {
+  try {
+    item.cleanup?.()
+  } catch {
+    /* 卸载失败不该挡住别的 */
+  }
+  // 没返回清理函数的贡献（包直接 append 一个节点就撒手的，demo 包就是这样）：
+  // 靠这一句把节点收走。`remove()` 对已经不在树上的节点是空操作，所以
+  // cleanup 已经删过的不会重复出错。记的是 `ChildNode`（`childNodes` 枚举出来的
+  // 东西都有 `remove`），所以类型上不用强转。
+  for (const node of item.nodes) node.remove()
+}
 
 /** 这个容器里立刻挂上一条，并把清理函数记下来。 */
-function attach(host: HTMLElement, entry: Entry, ctx?: SlotContext): void {
+function attach(name: string, host: HTMLElement, entry: Entry, ctx?: SlotContext): void {
+  const list = mounted.get(host) ?? []
+  // 同一份贡献在同一个容器里只该出现一次：`register` 的"给已有容器补挂"和
+  // `mountInto` 是两条能通向同一个容器的路，都走一遍就会 append 两次 —— 界面上
+  // 两条一模一样的按钮、两个 iframe，而卸载时只记了一份清理函数。
+  if (list.some((item) => item.entry === entry)) return
+  const before = new Set<Node>(Array.from(host.childNodes))
+  const added = (): ChildNode[] =>
+    Array.from(host.childNodes).filter((node): node is ChildNode => !before.has(node))
   try {
     const cleanup = entry.mount(host, ctx)
-    const list = mounted.get(host) ?? []
-    if (typeof cleanup === 'function') list.push(cleanup)
+    // 一律记一条（没返回清理函数的也记）：记录本身就是"这个容器里已经挂过它"的
+    // 凭据，缺了它，没 cleanup 的贡献会被补挂两次。
+    list.push({ name, entry, cleanup: typeof cleanup === 'function' ? cleanup : undefined, nodes: added() })
     mounted.set(host, list)
   } catch (e) {
     // 一个包挂不上不该让整个界面白掉。说到明处，然后继续。
@@ -124,6 +165,9 @@ function attach(host: HTMLElement, entry: Entry, ctx?: SlotContext): void {
     note.textContent = `界面插件 ${entry.owner} 出错：${e instanceof Error ? e.message : String(e)}`
     note.style.cssText = 'padding:6px 10px;font-size:12px;color:var(--danger,#d33a3a);'
     host.appendChild(note)
+    // 报错框也算它的：卸载时跟着一起走，否则撤了包错误提示还留在原地。
+    list.push({ name, entry, nodes: added() })
+    mounted.set(host, list)
   }
 }
 
@@ -143,13 +187,11 @@ export function mountInto(
   // 这样设置页给每个包开的分区仍然一一对应。
   const all = visible(name, ctx?.session, ctx?.packs)
   const picked = typeof only === 'number' ? all.slice(only, only + 1) : all
-  for (const entry of picked) attach(host, entry, ctx)
+  for (const entry of picked) attach(name, host, entry, ctx)
   return () => {
     set.delete(host)
     hostCtx.delete(host)
-    for (const cleanup of mounted.get(host) ?? []) {
-      try { cleanup() } catch { /* 卸载失败不该挡住别的 */ }
-    }
+    for (const item of mounted.get(host) ?? []) teardown(item)
     mounted.delete(host)
     host.replaceChildren()
   }
@@ -184,12 +226,23 @@ export function register(
   // "这个对话没启用这个包"就拦不住了（实测就是这样漏的）。
   for (const host of hosts.get(name) ?? []) {
     const ctx = hostCtx.get(host)
-    if (scoped(entry, ctx?.session, ctx?.packs)) attach(host, entry, ctx)
+    if (scoped(entry, ctx?.session, ctx?.packs)) attach(name, host, entry, ctx)
   }
   return () => {
     const current = registry.get(name) ?? []
     const at = current.indexOf(entry)
     if (at >= 0) current.splice(at, 1)
+    // 撤销不只是把它从贡献表里划掉：已经挂进容器的也要拆下来，否则点一次
+    // "撤销"界面上什么都没变（节点还在），下次再 register 又叠一份。
+    for (const host of hosts.get(name) ?? []) {
+      const list = mounted.get(host) ?? []
+      const keep: Mounted[] = []
+      for (const item of list) {
+        if (item.entry === entry) teardown(item)
+        else keep.push(item)
+      }
+      mounted.set(host, keep)
+    }
     announce(name)
   }
 }
@@ -197,15 +250,35 @@ export function register(
 /** 撤掉某个 owner 挂的全部东西（卸载一个包时用）。 */
 export function unregister(owner: string): number {
   let removed = 0
+  const dropped = new Set<Entry>()
+  const touched = new Set<string>()
   for (const [name, list] of registry) {
     for (let index = list.length - 1; index >= 0; index -= 1) {
       if (list[index].owner === owner) {
+        dropped.add(list[index])
         list.splice(index, 1)
         removed += 1
+        touched.add(name)
       }
     }
     if (list.length === 0) registry.delete(name)
   }
+  // 同理：贡献表里删掉不等于界面上没了。挂进容器的那些一并拆掉，
+  // 否则"停用一个包"之后它的面板/按钮还在原处。
+  if (dropped.size > 0) {
+    for (const set of hosts.values()) {
+      for (const host of set) {
+        const list = mounted.get(host) ?? []
+        const keep: Mounted[] = []
+        for (const item of list) {
+          if (dropped.has(item.entry)) teardown(item)
+          else keep.push(item)
+        }
+        mounted.set(host, keep)
+      }
+    }
+  }
+  for (const name of touched) announce(name)
   return removed
 }
 

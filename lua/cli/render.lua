@@ -157,6 +157,59 @@ local function compaction_line(ev)
   note("compact: " .. (#parts > 0 and table.concat(parts, ", ") or "-"))
 end
 
+-- 下面这几组事件是 loop.lua 真会发的（`compact` / `compact.skipped` / `compact.fallback` /
+-- `compact.dropped` / `compact.record_failed` / `prune` / `prune.record_failed` / `packs` /
+-- `llm.retry`），以前 HANDLERS 里没有它们 —— 单回合 CLI 会把整条事件 JSON 打到 stderr，
+-- 人看到的是一坨 `[compact] {…}`。补成人话：字段取自 loop.lua 的 emit，缺字段就退空。
+local function compact_line(ev)
+  local parts = {}
+  local function add(label, value)
+    if type(value) == "number" then parts[#parts + 1] = ("%s %d"):format(label, math.floor(value)) end
+  end
+  add("msgs", type(ev.from) == "number" and type(ev.to) == "number" and (ev.to - 1) or nil)
+  add("before", ev.tokens_before)
+  add("after", ev.tokens_after)
+  if type(ev.summarized) == "number" then parts[#parts + 1] = ("摘要 %d 段"):format(ev.summarized) end
+  if type(ev.pinned) == "number" then parts[#parts + 1] = ("固定 %d 条"):format(ev.pinned) end
+  note("compact: " .. (#parts > 0 and table.concat(parts, ", ") or "ok"))
+end
+
+local function compact_ok_line(label)
+  return function(ev)
+    local parts = {}
+    if type(ev.reason) == "string" and ev.reason ~= "" then parts[#parts + 1] = ev.reason end
+    if type(ev.tokens) == "number" then parts[#parts + 1] = ("%d tokens"):format(math.floor(ev.tokens)) end
+    if type(ev.window) == "number" then parts[#parts + 1] = ("窗 %d"):format(math.floor(ev.window)) end
+    if type(ev.dropped) == "number" then parts[#parts + 1] = ("丢 %d"):format(ev.dropped) end
+    note(label .. ": " .. (#parts > 0 and table.concat(parts, ", ") or "-"))
+  end
+end
+
+local function prune_line(ev)
+  local parts = {}
+  if type(ev.pruned) == "number" then parts[#parts + 1] = ("剪 %d 段"):format(ev.pruned) end
+  if type(ev.saved_chars) == "number" then parts[#parts + 1] = ("省 %d 字符"):format(math.floor(ev.saved_chars)) end
+  if type(ev.tokens) == "number" then parts[#parts + 1] = ("%d tokens"):format(math.floor(ev.tokens)) end
+  if type(ev.window) == "number" then parts[#parts + 1] = ("窗 %d"):format(math.floor(ev.window)) end
+  note("prune: " .. (#parts > 0 and table.concat(parts, ", ") or "-"))
+end
+
+local function packs_line(ev)
+  local parts = {}
+  if type(ev.generation) == "number" then parts[#parts + 1] = ("代际 %d"):format(ev.generation) end
+  if type(ev.tools) == "number" then parts[#parts + 1] = ("%d 个工具"):format(ev.tools) end
+  note("packs: " .. (#parts > 0 and table.concat(parts, ", ") or "-"))
+end
+
+local function retry_line(ev)
+  local parts = {}
+  if type(ev.attempt) == "number" then parts[#parts + 1] = ("第 %d 次"):format(ev.attempt) end
+  if type(ev.wait_ms) == "number" then parts[#parts + 1] = ("等 %dms"):format(math.floor(ev.wait_ms)) end
+  if type(ev.effort) == "string" and ev.effort ~= "" then parts[#parts + 1] = ("effort→" .. ev.effort) end
+  local reason = type(ev.reason) == "string" and first_line(ev.reason) or ""
+  note("重试: " .. (#parts > 0 and table.concat(parts, ", ") or "-") .. (reason == "" and "" or (" · " .. reason)))
+end
+
 local HANDLERS = {
   text = text_line,
   thinking = thinking_line,
@@ -169,6 +222,15 @@ local HANDLERS = {
   error = error_line,
   injection = injection_line,
   compaction = compaction_line,
+  compact = compact_line,
+  ["compact.skipped"] = compact_ok_line("跳过压缩"),
+  ["compact.fallback"] = compact_ok_line("摘要失败，退回裁剪"),
+  ["compact.dropped"] = compact_ok_line("硬截断"),
+  ["compact.record_failed"] = function(ev) note("压缩记录没写进去: " .. tostring(ev.reason or "?")) end,
+  prune = prune_line,
+  ["prune.record_failed"] = function(ev) note("剪枝记录没写进去: " .. tostring(ev.reason or "?")) end,
+  packs = packs_line,
+  ["llm.retry"] = retry_line,
 }
 
 --- 把一个事件写到 stdout 或 stderr。

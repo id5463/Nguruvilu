@@ -9,6 +9,15 @@ local M = {}
 -- 字段各家网关都忽略。
 local STREAM_OPTIONS = { include_usage = true }
 
+-- 收尾之后再多读几秒捡那一帧 usage 的上限。实测（CC2 网关）：usage 帧一律排在
+-- `finish_reason` **之后** —— 帧 7 `finish_reason=length`、帧 8 `choices:[]` + usage、
+-- 帧 9 `[DONE]`；这是 OpenAI `stream_options.include_usage` 的标准形状，所以
+-- "一收到 stop 就停读"等于把 include_usage 加进来的目的（成本）整个丢掉，
+-- 实测 `M.stream` 返回的 usage 永远是 nil、`--json` 里也从来没有 usage 事件。
+-- 但不能无限等：有的网关发完 finish_reason 既不关连接也不发 `[DONE]`，干等会
+-- 一直拖到空闲超时（旧账：两秒的答案花掉 45 秒）。
+local DRAIN_SECS = 2
+
 -- 兄弟模块从参数拿。装配点先加载它们，包换掉之后 package.loaded 里已经是新的；
 -- require 会把这个文件绑死在旧的那一份上，这正是"不许 require 兄弟模块"要防的。
 local function dep(opts, name)
@@ -103,6 +112,17 @@ end
 
 local function handle(st, event)
   local kind = event.kind
+  -- 收尾之后只收 usage（见 on_frame 的排空窗口）：`stop` 已经发给上面那层了，
+  -- 这时候再补一段正文/思考会让已经收起来的界面上又长出一截 —— 有个网关会在
+  -- finish_reason 之后再吐一帧残余 delta，这正是要防的。
+  if st.stopped and kind ~= "usage" then
+    -- `[DONE]` 那个 stop（没有 reason）还得认下来：它是"流正常到底了"的信号，
+    -- on_frame 靠它立刻停读。只是不再发第二个 stop 出去。
+    if kind == "stop" and (type(event.reason) ~= "string" or event.reason == "") then
+      st.framed_done = true
+    end
+    return true
+  end
   if kind == "tool_call" then
     st.toolcalls.push(st.acc, event.delta)
     return true
@@ -114,24 +134,47 @@ local function handle(st, event)
   elseif kind == "usage" then
     st.usage = event
   elseif kind == "stop" then
+    -- `[DONE]` 出来的 stop 没有 reason；`finish_reason` 出来的一定带字符串。这两者
+    -- 要分开：`[DONE]` 是流正常收尾，用它就能立刻停读（见 on_frame）。
+    if type(event.reason) ~= "string" or event.reason == "" then
+      st.framed_done = true
+    end
     return finish(st, event.reason)
   end
   return emit(st, event)
 end
 
 local function on_frame(st)
+  -- 收尾之后还允许再读多久。见上面 DRAIN_SECS 的说明。
+  local clock = (type(host) == "table" and type(host.now) == "function") and host.now
+    or function() return os.time() * 1000 end
   return function(frame)
-    -- 已经收到 stop 的帧不该再往下读：Rust 那个流对每一帧都一样处理，不
-    -- 知道"这条响应已经说完了"，于是它会继续等在 socket 上，一直到空闲超时
-    -- 才放手 —— 一个两秒就能答完的问题花掉了 45 秒，全耗在这里。
+    -- 收尾之后只再读 DRAIN_SECS 秒：`finish_reason` 之后紧跟的那一帧 `choices:[]`
+    -- 带的就是 usage（实测 CC2 网关每一趟都是这个顺序，且是同一次 poll 里到的），
+    -- 但发完 finish_reason 后就既不发 `[DONE]` 也不关连接的网关也存在 —— 所以在
+    -- 超时前继续收、超时后停：停早了丢成本，停晚了干等。
     --
-    -- 返回 `false` 是那边唯一认的停信号（`nil, "stop"` 是 Lua 内部约定，
-    -- 传到 Rust 就只剩"继续"）。
+    -- 返回 `false` 是 Rust 那边唯一认的停信号（`nil, "stop"` 是 Lua 内部约定，
+    -- 传到它就只剩"继续"）。
     if st.stopped then
-      return false
+      -- 已经拿到 usage，或者已经从收尾里退出去了：不必再等。
+      if st.usage ~= nil or st.draining ~= true then
+        return false
+      end
+      if (clock() - st.stopped_at) >= DRAIN_SECS * 1000 then
+        st.draining = false
+        return false
+      end
     end
     local events, err = st.sse.all(frame)
     if events == nil then
+      -- 已经收尾了才出坏帧：这一帧在 finish_reason 之后，答案已经完整到达，
+      -- 不该因为收尾期间的一帧垃圾（网关把 usage 写歪之类）把整轮判成失败 ——
+      -- 停读就行。以前收到 stop 就停读，所以永远碰不到这种情况。
+      if st.stopped then
+        st.draining = false
+        return false
+      end
       st.failure = err
       return false
     end
@@ -140,8 +183,26 @@ local function on_frame(st)
         return false
       end
     end
-    -- `handle` 里收到 stop 也会走到这儿：那说明这一帧就是最后一帧。
-    return not st.stopped
+    -- `handle` 里收到 stop 也会走到这儿：那一帧就是 `finish_reason`，接下来
+    -- 只剩 usage 与 `[DONE]`，所以改成"再排一会儿"而不是立刻停。
+    if st.stopped then
+      -- `[DONE]` 是流正常的结尾，收到它就得立刻停：有的网关发完 `[DONE]` 不关连接，
+      -- 继续等就是干等到空闲超时（旧账：两秒的答案花掉 45 秒）。
+      if st.framed_done then
+        st.draining = false
+        return false
+      end
+      -- 已经拿到 usage 就不必再等 `[DONE]`：那正是这条流里我们唯一缺的东西，
+      -- 剩下的一帧只有收尾标记，下面那层 last_resort 会补 stop。
+      if st.usage ~= nil then
+        st.draining = false
+        return false
+      end
+      st.stopped_at = st.stopped_at or clock()
+      st.draining = st.draining ~= false
+      return st.draining
+    end
+    return true
   end
 
 end
@@ -199,6 +260,11 @@ function M.stream(opts)
   if type(net) ~= "table" or type(net.stream) ~= "function" then
     error("openai-completions: 这个宿主没有 host.net.stream", 2)
   end
+  -- 收尾之后再多读一会儿捡 usage 的那套状态（见 DRAIN_SECS）：stopped_at 是
+  -- finish_reason 落地那一刻，draining 是"还愿意收"的标志。
+  st.stopped_at = nil
+  st.draining = nil
+
   local result, err = net.stream({
     url = endpoint(opts.base_url),
     method = "POST",

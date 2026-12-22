@@ -339,7 +339,7 @@ fn answer(
 
     let mut length = 0usize;
     let mut forwarded_here = false;
-    /// 原样收下的请求头。回灌端点要读 `x-ngu-token`。
+    // 原样收下的请求头。转发给工作进程时要挑着透传（见 forward.rs）。
     let mut headers: Vec<String> = Vec::new();
     loop {
         let mut header = String::new();
@@ -363,6 +363,20 @@ fn answer(
         }
     }
 
+    // 请求体上限：以前是 `vec![0u8; length]`，一个 `Content-Length: 99999999999` 的
+    // 请求就让这个进程当场分配几十 GB（连接线程 panic 或被 OOM 杀掉，整个服务一起没）。
+    // 我们自己的请求体最大是 `/api/prompt` 的一条消息（实测带多张内联图的提示词也就
+    // 几 MB），64 MiB 足够，又不是能拿来打内存的数字。超了直接 413 —— 说清原因，
+    // 而不是让对面等到连接被重置。
+    const MAX_BODY: usize = 64 * 1024 * 1024;
+    if length > MAX_BODY {
+        return write_response(
+            stream,
+            413,
+            "application/json; charset=utf-8",
+            format!("{{\"error\":\"请求体太大：{length} 字节，上限 {MAX_BODY}\"}}").into_bytes(),
+        );
+    }
     let mut body = vec![0u8; length];
     if length > 0 {
         reader.read_exact(&mut body)?;
@@ -416,7 +430,7 @@ fn answer(
             }
             if let Some(port) = target {
                 eprintln!("[forward] {method} {path} session={session} → 127.0.0.1:{port}");
-                match crate::forward::forward(stream, &method, &path, &body, port) {
+                match crate::forward::forward(stream, &method, &path, &body, port, &headers) {
                     Ok(()) => eprintln!("[forward] 完成"),
                     Err(error) => eprintln!("[forward] 失败：{error}"),
                 }
@@ -465,9 +479,32 @@ fn answer(
         }
         if let Some(port) = port {
             let target_path = format!("/{rest}");
-            let _ = crate::forward::forward(stream, &method, &target_path, &body, port);
+            let _ = crate::forward::forward(stream, &method, &target_path, &body, port, &headers);
             return Ok(());
         }
+        // 没有工作进程、也不是发消息：把 /c/<id> 前缀摘掉，交给本进程自己的路由。
+        //
+        // 但先要问一句"这个 id 真的存在吗"。以前不问：`/c/fake-id/` 得到的是本进程
+        // 的 index.html（200），壳里的 iframe 于是打开一张**空界面**，前端 base() 还认
+        // `/c/fake-id` 这个前缀，所有请求都打在一个永远不存在的会话上 —— 用户看到的是
+        // "点进去是个空白对话"，看不出是哪一步错了。现在不存在就给 404（带 id）。
+        //
+        // "存在"的判据与内核同一处：`sessions/<id>.jsonl`（新建会话先落 header 才有它，
+        // 见 session/new.lua）或 `<home>/sessions/<id>/`（会话级设置目录）。HTTP 线程
+        // 碰不到 Lua，只能读盘；盘上这两样就是"会话在"的全部证据。
+        let exists = {
+            let dir = home.join("sessions");
+            dir.join(format!("{id}.jsonl")).is_file() || dir.join(&id).is_dir()
+        };
+        if !exists {
+            return write_response(
+                stream,
+                404,
+                "application/json; charset=utf-8",
+                format!("{{\"error\":\"没有这个会话：{id}\"}}").into_bytes(),
+            );
+        }
+
         // 没有工作进程、而且不是发消息：把 /c/<id> 前缀摘掉，交给本进程自己的路由
         // （读盘、/events 走本进程 bus、dist 静态文件、设置页…）。页面路径按 index.html
         // 走静态文件 —— 不能落到 "/" 那个壳页分支，否则 iframe 里又套一层壳。
@@ -477,6 +514,35 @@ fn answer(
         } else {
             format!("/{stripped}")
         };
+    }
+
+    // ---- 405：路由只按路径匹配，method 不对时以前会落进"看着像这个路由"的分支 ----
+    //
+    // 实测（改前）：`DELETE /api/sessions` 拿到 **200** `{}`（`path == "/api/sessions"` 那条
+    // 分支不看 method，请求被当成读会话清单处理），`POST /api/version` 也拿 **200**。
+    // 客户端以为动作成功了，而服务端什么都没做 —— 这类"假成功"比报错难查得多。
+    // 这里按"路径 → 允许的 method"给出 405 + `Allow`（RFC 7231 §6.5.5 要求 405 带 Allow，
+    // 否则调用方只能猜它该用什么）。`/c/<id>` 前缀已在上面消化掉，这里看到的是摘掉前缀后
+    // 的本机路径；转发给工作进程的请求由工作进程自己过这一关（同一份代码）。
+    if let Some(allowed) = allowed_methods(&path) {
+        // HEAD 是"GET 不要 body"：凡是读接口都该答（静态文件那条由下面的 write_raw
+        // 只写头）。统一在这里认，而不是每张表里再手写一遍 HEAD。
+        let ok = allowed.iter().any(|one| *one == method)
+            || (method == "HEAD" && allowed.contains(&"GET"));
+        if !ok {
+            let allow = allowed.join(", ");
+            return write_response_allow(
+                stream,
+                405,
+                "application/json; charset=utf-8",
+                format!(
+                    "{{\"error\":\"{method} 不支持：{}\",\"allow\":\"{allow}\"}}",
+                    path.split('?').next().unwrap_or(&path)
+                )
+                .into_bytes(),
+                &allow,
+            );
+        }
     }
 
     // 长连接事件流。这是旧内核（`I:\nguruvilu\desktop\src\serve.rs` 的 `sse()`）
@@ -820,7 +886,7 @@ fn answer(
                 let path_with_session = format!("/api/cancel?session={session}");
                 // forward 把 stream 交出去；失败时连接已经被它带走，不能再写响应。
                 // 停止已经在本进程翻过了，所以"转发失败"不等于没生效。
-                return match crate::forward::forward(stream, "POST", &path_with_session, &body, port) {
+                return match crate::forward::forward(stream, "POST", &path_with_session, &body, port, &headers) {
                     Ok(()) => Ok(()),
                     Err(error) => {
                         eprintln!("[cancel] 转发停止失败：{error}");
@@ -973,8 +1039,26 @@ fn answer(
     }
 
     // Static files, last: a browser asking for the app should cost one read.
-    match dist.and_then(|root| read_static(root, &path, method.as_str())) {
-        Some(bytes) => write_response(stream, 200, content_type(&path), bytes),
+    // 未知的非 /api/ 路径给 404 时仍回 `text/plain` 的 `not found` —— 这是既有形状。
+    match dist.and_then(|root| read_static(root, &path)) {
+        Some(bytes) => {
+            // HEAD：只要头。浏览器/探针用它确认资源在不在，回 body 是白花几百 KB 带宽。
+            if method == "HEAD" {
+                let head = format!(
+                    "HTTP/1.1 200 OK
+Content-Type: {kind}
+Content-Length: {len}
+Cache-Control: no-store
+Connection: close
+
+",
+                    kind = content_type(&path),
+                    len = bytes.len()
+                );
+                return write_raw(stream, head);
+            }
+            write_response(stream, 200, content_type(&path), bytes.as_slice())
+        }
         None => write_response(
             stream,
             404,
@@ -1104,14 +1188,38 @@ fn session_of_request(
     None
 }
 
-fn write_response(mut stream: TcpStream, status: u16, kind: &'static str, bytes: Vec<u8>) -> Result<()> {
+/// 写一份响应。
+///
+/// `bytes` 收 `impl AsRef<[u8]>` 而不是 `Vec<u8>`：静态文件走缓存时手里是
+/// `Arc<Vec<u8>>`，按值收就等于每请求把 506 KB 的 js 再拷一遍 —— 缓存省下的那点
+/// 磁盘时间又原样花回内存拷贝上，还多一份临时峰值。
+fn write_response(
+    mut stream: TcpStream,
+    status: u16,
+    kind: &'static str,
+    bytes: impl AsRef<[u8]>,
+) -> Result<()> {
+    let bytes = bytes.as_ref();
     let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {len}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}
+Content-Type: {kind}
+Content-Length: {len}
+Cache-Control: no-store
+Connection: close
+
+",
         reason = reason(status),
         len = bytes.len()
     );
     stream.write_all(head.as_bytes())?;
-    stream.write_all(&bytes)?;
+    stream.write_all(bytes)?;
+    stream.flush()?;
+    Ok(())
+}
+
+/// 只写头（HEAD）：body 长度照报，字节不写。
+fn write_raw(mut stream: TcpStream, head: String) -> Result<()> {
+    stream.write_all(head.as_bytes())?;
     stream.flush()?;
     Ok(())
 }
@@ -1129,12 +1237,29 @@ static SUBSCRIBERS: AtomicUsize = AtomicUsize::new(0);
 struct Slot;
 
 impl Slot {
+    /// 占一个席位，占不到就是 `None`。
+    ///
+    /// 以前是 `fetch_add(1) >= MAX` 再看要不要 `fetch_sub` 退回去 —— 那是先占后查：
+    /// 两个线程同时进来各自读到 15 就会双双拿到"第 16 席"，上限被越过 N 个线程那么多
+    /// （实测：一次打 17 条 `/events` 全部 200，一条都没被 503 挡下来）。
+    /// 改 `compare_exchange`：只有在 `cur < MAX` 时把 15→16，否则原样退出，谁也插不进去。
     fn acquire() -> Option<Slot> {
-        if SUBSCRIBERS.fetch_add(1, Ordering::Relaxed) >= MAX_SUBSCRIBERS {
-            SUBSCRIBERS.fetch_sub(1, Ordering::Relaxed);
-            return None;
+        let mut current = SUBSCRIBERS.load(Ordering::Relaxed);
+        loop {
+            if current >= MAX_SUBSCRIBERS {
+                return None;
+            }
+            match SUBSCRIBERS.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(Slot),
+                // 有别的线程抢先改了数：`Err` 里带回来的是它改成的新值，重试即是。
+                Err(now) => current = now,
+            }
         }
-        Some(Slot)
     }
 }
 
@@ -1166,9 +1291,15 @@ fn sse(mut stream: TcpStream, bus: &Bus) -> Result<()> {
         );
     };
 
+    // `X-Accel-Buffering: no`：前面挂着 nginx（部署脚本里就有）时默认会开响应缓冲，
+    // 一缓冲就把"边收边写"的 SSE 攒成整包 —— 流式变成"等这一轮跑完才出来"，
+    // 而服务端这边看起来一切正常。nginx/Varnish 认这个头；不认它的中间层无害。
+    // `Cache-Control: no-store` 而不是 `no-cache`：`no-cache` 仍允许存副本，事件流
+    // 被存下来本身就是脏的（下一条连接会看到上一段的旧帧）。
     let head = "HTTP/1.1 200 OK\r\n\
                 Content-Type: text/event-stream\r\n\
-                Cache-Control: no-cache\r\n\
+                Cache-Control: no-store\r\n\
+                X-Accel-Buffering: no\r\n\
                 Connection: keep-alive\r\n\r\n";
     stream.write_all(head.as_bytes())?;
     stream.flush()?;
@@ -1203,6 +1334,52 @@ fn sse(mut stream: TcpStream, bus: &Bus) -> Result<()> {
     Ok(())
 }
 
+/// 每条固定路由允许的 method。
+///
+/// # 为什么是手写表而不是让每个分支自己判
+///
+/// 30 多个分支各自 `&& method == "..."` 的结果实测是：有的判了、有的没判，于是
+/// `DELETE /api/sessions` 回 200、`PUT /api/prompt` 回 404（"没有这个路由"，而路由
+/// 明明在）。一张表放在路由入口，一眼能看全，缺了哪条立刻就暴露。
+fn allowed_methods(path: &str) -> Option<&'static [&'static str]> {
+    const GET: &[&'static str] = &["GET"];
+    const POST: &[&'static str] = &["POST"];
+    const GET_POST: &[&'static str] = &["GET", "POST"];
+    let route = path.split('?').next().unwrap_or(path);
+    Some(match route {
+        "/events" | "/api/poll" | "/api/status" | "/api/version" | "/api/installed"
+        | "/api/packs" | "/console" | "/console/" | "/api/procs" | "/api/sessions"
+        | "/" | "/shell" | "/api/agents" | "/api/agents/log" | "/api/log" => GET,
+        "/api/prompt" | "/api/internal/changed" | "/api/packs/toggle" | "/api/procs/start"
+        | "/api/procs/stop" | "/api/procs/prune" | "/api/shell/new" | "/api/fork" => POST,
+        // `/api/cancel` 故意不看 method：标识是进程级的一块内存，前端发的是 POST 带
+        // `{session}`，但一条命令行 GET 也一样能用（原注释如此，别收紧）。
+        "/api/settings" | "/api/cancel" => GET_POST,
+        other if other.starts_with("/api/sessions/") => GET,
+        other if other.starts_with("/packs/") => GET,
+        _ => return None,
+    })
+}
+
+/// 带 `Allow` 的响应（405 必须带，见上面那张表）。
+fn write_response_allow(
+    mut stream: TcpStream,
+    status: u16,
+    kind: &'static str,
+    bytes: Vec<u8>,
+    allow: &str,
+) -> Result<()> {
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {len}\r\nAllow: {allow}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        reason = reason(status),
+        len = bytes.len()
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(&bytes)?;
+    stream.flush()?;
+    Ok(())
+}
+
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
@@ -1210,7 +1387,9 @@ fn reason(status: u16) -> &'static str {
         400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        413 => "Payload Too Large",
         500 => "Internal Server Error",
+        503 => "Service Unavailable",
         _ => "OK",
     }
 }
@@ -1226,17 +1405,75 @@ fn content_type(path: &str) -> &'static str {
         "image/svg+xml"
     } else if path.ends_with(".json") {
         "application/json; charset=utf-8"
+    } else if path.ends_with(".woff2") {
+        // 字体：`ui/dist/assets` 里有 59 个（KaTeX 的 woff/woff2/ttf）。以前全落到
+        // `application/octet-stream`，浏览器只好靠嗅探去猜 —— 猜错就是不显示公式。
+        // 这三个 MIME 是 RFC 8081 之后的标准写法。
+        "font/woff2"
+    } else if path.ends_with(".woff") {
+        "font/woff"
+    } else if path.ends_with(".ttf") {
+        "font/ttf"
+    } else if path.ends_with(".png") {
+        "image/png"
+    } else if path.ends_with(".ico") {
+        "image/x-icon"
     } else {
         "application/octet-stream"
     }
 }
 
-fn read_static(root: &str, path: &str, _method: &str) -> Option<Vec<u8>> {
+/// 静态文件的字节。
+///
+/// # 为什么带缓存
+///
+/// `index.html` 每次请求都去 `fs::read` 一遍；前端包是 506 KB 的 js + 29 KB 的 css +
+/// 59 个字体，每刷新一次页面就是十几次全量读盘（在 HDD 上这就是可感的等待）。
+/// 缓存按 (mtime, len) 校验：重建过前端就换了一份，键对不上自然重读，不需要谁去清缓存。
+/// 只缓存 4 MB 以下的文件：真放一个巨大的东西进去，一份就要常驻几十 MB。
+fn read_static(root: &str, path: &str) -> Option<std::sync::Arc<Vec<u8>>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    const MAX_CACHED: usize = 4 * 1024 * 1024;
+    const MAX_ENTRIES: usize = 256;
+
+    static CACHE: OnceLock<Mutex<HashMap<String, (u64, u64, Arc<Vec<u8>>)>>> = OnceLock::new();
+
     let relative = path.split('?').next()?.trim_start_matches('/');
     let relative = if relative.is_empty() { "index.html" } else { relative };
     // No `..`: a request is not allowed to name a file outside the build.
     if relative.contains("..") {
         return None;
     }
-    std::fs::read(std::path::Path::new(root).join(relative)).ok()
+    let full = std::path::Path::new(root).join(relative);
+    let stamp = std::fs::metadata(&full)
+        .ok()
+        .and_then(|meta| meta.modified().ok().map(|time| (meta.len(), time)))
+        .map(|(len, time)| {
+            // mtime 换成 Unix 秒就够分辨"重建过没有"；纳秒在缓存里只会让命中率变差。
+            let secs = time
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            (len, secs)
+        })?;
+    let key = full.to_string_lossy().to_string();
+    let cell = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some((len, secs, bytes)) = cell.lock().unwrap_or_else(|p| p.into_inner()).get(&key).cloned()
+    {
+        if (len, secs) == stamp {
+            return Some(bytes);
+        }
+    }
+    let bytes = std::fs::read(&full).ok()?;
+    let bytes = Arc::new(bytes);
+    if bytes.len() <= MAX_CACHED {
+        let mut map = cell.lock().unwrap_or_else(|p| p.into_inner());
+        if map.len() >= MAX_ENTRIES {
+            map.clear();
+        }
+        map.insert(key, (stamp.0, stamp.1, Arc::clone(&bytes)));
+    }
+    Some(bytes)
 }

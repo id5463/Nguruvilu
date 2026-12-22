@@ -59,6 +59,9 @@ export function connect(handlers: SseHandlers): Link {
   let attempt = 0
   let source: EventSource | null = null
   let reopen: ReturnType<typeof setTimeout> | null = null
+  // 这条连接**曾经连通过**。断线重连之后它就是 true —— 重连成功时要靠它知道
+  // "中间漏了一段"，而不是当成第一次连上。
+  let everOpen = false
 
   const emitState = (state: LinkState) => {
     try {
@@ -79,6 +82,12 @@ export function connect(handlers: SseHandlers): Link {
 
   const open = () => {
     if (closed) return
+    // 万一已经有一条活着（重连路径重叠），先关掉它：两条流同时活着会把同一批事件
+    // 送两遍 —— 界面上就是同一段正文叠两遍、同一个 tool id 插两回。
+    if (source !== null) {
+      source.close()
+      source = null
+    }
     try {
       source = new EventSource(base() + '/events')
     } catch (e) {
@@ -96,6 +105,19 @@ export function connect(handlers: SseHandlers): Link {
     source.onopen = () => {
       if (closed) return
       attempt = 0
+      // 这条连接以前通过、现在又通了 = 中间有一段我们没看见。事件流不存历史
+      // （`host/http.rs:1177` 的起点就是"现在"），所以那段里发过的 text/thinking
+      // 增量是**永久丢了**：光靠续读会让界面停在半句上，而没有任何地方报错。
+      // 先把这件事说出去（`onResync` 的语义正是"重拉一次状态"），再报 open。
+      const wasDown = everOpen
+      everOpen = true
+      if (wasDown) {
+        try {
+          handlers.onResync?.()
+        } catch {
+          /* 忽略 */
+        }
+      }
       try {
         handlers.onOpen?.()
       } catch {
@@ -108,6 +130,10 @@ export function connect(handlers: SseHandlers): Link {
       if (closed) return
       const parsed = parse(event.data)
       if (parsed) handlers.onEvent(parsed)
+      // 注意：这一层**不做按会话的过滤**，也不要加。内核在 `lua/cli/main.lua:313/1159`
+      // 会 emit `{ev:'sessions.changed'}` —— 它**没有 session 字段**，因为它不是某个
+      // 对话的事而是"清单变了"。过滤是按 `ev.session` 在界面那边做的，一旦挪到
+      // 这里，这类全局事件就再也进不了界面（`host/shell.html:378` 是认它的）。
     }
 
     // 服务端主动要求重拉：落后太多，续下去只会停在过去的某一帧。

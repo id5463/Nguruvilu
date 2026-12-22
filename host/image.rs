@@ -7,8 +7,13 @@
 //! 而且装在别人机器上还得先有 Python。现在都在这里：一份代码，二进制自带，
 //! 哪端都不用装东西。
 
+use std::fs::File;
+use std::io::BufReader;
+
 use anyhow::{Context, Result};
 use image::imageops::FilterType;
+use image::metadata::Orientation;
+use image::{DynamicImage, ImageDecoder, ImageReader};
 use mlua::{Lua, Table};
 
 /// 把一张图压成 JPEG：长边 ≤ `max_side`，质量 `quality`（1–100）。
@@ -19,13 +24,29 @@ use mlua::{Lua, Table};
 ///
 /// 返回 `(jpeg 字节, 原宽, 原高, 新宽, 新高)`。
 fn shrink(path: &str, max_side: u32, quality: u8) -> Result<(Vec<u8>, u32, u32, u32, u32)> {
-    let bytes = std::fs::read(path).with_context(|| format!("读不了 {path}"))?;
-    let detected = image::guess_format(&bytes)
+    // 走 ImageReader（而不是 load_from_memory）只有一个理由：它带 Limits，
+    // 且能在解码之前拿到 EXIF 方向。以前是整份读进内存再解码，遇到一张
+    // 声明 50000x50000 的 PNG 会直接吃光内存（解码器展开后是几十 GB）。
+    let file = File::open(path).with_context(|| format!("读不了 {path}"))?;
+    let reader = ImageReader::new(BufReader::new(file))
+        .with_guessed_format()
+        .with_context(|| format!("{path} 读不出格式"))?;
+    // max_alloc 用库的默认值（512 MiB）：这是"解压炸弹"的一道闸，不是调参对象。
+    let mut decoder = reader
+        .into_decoder()
         .with_context(|| format!("{path} 不是认识的图片格式"))?;
-    let img = image::load_from_memory_with_format(&bytes, detected)
-        .with_context(|| format!("{path} 解不开（{:?}）", detected))?;
+    // 手机上拍的照片把方向放在 EXIF 里，像素本身是横的。不按它转，模型看到的
+    // 是一张歪 90° 的图 —— 而现在我们**重新编码**成 JPEG，EXIF 会被丢掉，
+    // 所以必须自己把旋转"烤"进像素里，不能指望下游再读 EXIF。
+    // 解不开方向（没有 EXIF 的格式）时当 0°，不是错误。
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut img = DynamicImage::from_decoder(decoder)
+        .with_context(|| format!("{path} 解不开"))?;
+    img.apply_orientation(orientation);
     let (w0, h0) = (img.width(), img.height());
-    let limit = max_side.max(1);
+    // 上限 4096：调用方传多大的数不该决定我们输出的像素量（设成 100000 就是
+    // 一次没意义的缩放 + 一张几百 MB 的位图）。
+    let limit = max_side.clamp(1, 4096);
     let resized = if w0.max(h0) > limit {
         img.resize(limit, limit, FilterType::Lanczos3)
     } else {

@@ -153,6 +153,13 @@ local function render_row(row, status_of, args, needle)
   local status = status_of(row)
   if type(status) == "string" then head = head .. "  [" .. status .. "]" end
   local body = text_of(row.content)
+  -- session.read 的 grep 搜的是整条记录（含 assistant 的 reasoning 思考字段），但
+  -- 这里只渲染 content。命中在思考里时，不点明的话模型会看到"一行没有关键词的
+  -- 命中"、以为 grep 坏了，然后反复重搜。所以命中在 reasoning 时把它单独说出来。
+  local thinking = type(row.reasoning) == "string" and row.reasoning or ""
+  local hit_in_thinking = needle ~= nil and needle ~= ""
+    and body:find(needle, 1, true) == nil and thinking:find(needle, 1, true) ~= nil
+  if hit_in_thinking then head = head .. "  [命中在 reasoning 思考字段，不在正文]" end
   local limit = tonumber(args.max_chars) or (args.full == true and 20000 or DEFAULT_PER_MESSAGE)
   limit = math.max(200, math.min(20000, limit))
   local shown
@@ -162,6 +169,11 @@ local function render_row(row, status_of, args, needle)
     shown, _ = clip(body, limit)
   end
   local lines = { head }
+  if hit_in_thinking then
+    for line in (around_needle(thinking, needle, math.max(limit, #needle + 200)) .. "\n"):gmatch("(.-)\n") do
+      lines[#lines + 1] = "  ▸(思考) " .. line
+    end
+  end
   if body ~= "" then
     for line in (shown .. "\n"):gmatch("(.-)\n") do lines[#lines + 1] = "  " .. line end
   end
@@ -191,14 +203,24 @@ function M.history(args)
     local body = text_of(row.content)
     local offset = math.max(0, math.floor(tonumber(args.offset) or 0))
     local chars = math.max(1, math.min(20000, math.floor(tonumber(args.chars) or 4000)))
+    -- offset 超过正文长度时不能静静回一个空片：模型会以为"这条没有内容"，而真相是
+    -- 分片起点给大了（边界：正文长度 是 #body）。说清楚，并提示从哪儿重来。
+    if offset >= #body and #body > 0 then
+      return ("history：第 %d 条的正文只有 %d 字节，offset=%d 已经超出；从 offset=0 或 max_chars 重读（或用 grep 定位）。")
+        :format(at, #body, offset)
+    end
     offset = boundary_before(body, offset)
     local stop = boundary_before(body, math.min(#body, offset + chars))
     local slice = body:sub(offset + 1, stop)
     local lines = {
-      ("会话 %s 原始记录 第 %d/%s 条（role=%s%s），正文 %d 字符，显示 %d..%d："):format(
+      ("会话 %s 原始记录 第 %d/%s 条（role=%s%s），正文 %d 字节，显示 %d..%d："):format(
         sid, at, tostring(got.total), tostring(row.role), status_of(row) and ("，" .. status_of(row)) or "",
         #body, offset + 1, stop),
     }
+    -- 只有思考的助手消息：content 是空的，正文显示为空会读成"这条消息是空的"。
+    if #body == 0 and type(row.reasoning) == "string" and row.reasoning ~= "" then
+      lines[#lines + 1] = ("  （这条的 content 为空，reasoning 思考字段 %d 字节；内容在思考里，用 grep 能搜到）"):format(#row.reasoning)
+    end
     for line in (slice .. "\n"):gmatch("(.-)\n") do lines[#lines + 1] = "  " .. line end
     return table.concat(lines, "\n")
   end

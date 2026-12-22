@@ -39,14 +39,86 @@ fn connectable(port: u16) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok()
 }
 
+/// Windows 的 `netstat -ano` 解析出来的「端口 → pid」表，一次 `/api/procs` 只跑一次。
+///
+/// 为什么缓存：`list()` 是每个对话一行，netstat 一次几十到两百毫秒；开着几十个
+/// 对话时每行各跑一次，管理端页面会明显卡住。表是惰性的：只在 peers.tsv 没答案
+/// 时才第一次去问。
+struct PortPids {
+    #[cfg(windows)]
+    table: Option<std::collections::HashMap<u16, u32>>,
+}
+
+impl PortPids {
+    fn new() -> Self {
+        #[cfg(windows)]
+        {
+            Self { table: None }
+        }
+        #[cfg(not(windows))]
+        {
+            Self {}
+        }
+    }
+
+    /// 端口上的监听进程 pid。非 Windows 上这条来源不存在，返回 None。
+    fn listening(&mut self, port: u16) -> Option<u32> {
+        #[cfg(windows)]
+        {
+            if self.table.is_none() {
+                self.table = Some(windows_listening_pids());
+            }
+            self.table.as_ref().and_then(|table| table.get(&port).copied())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = port;
+            None
+        }
+    }
+}
+
+/// 跑一次 `netstat -ano`，把 LISTENING 的行解析成 端口 → pid。
+///
+/// 只认 LISTENING：客户端连接的本地端口也可能是这个数，把浏览器当成服务进程
+/// 杀掉是最糟的错答案。
+#[cfg(windows)]
+fn windows_listening_pids() -> std::collections::HashMap<u16, u32> {
+    let mut out = std::collections::HashMap::new();
+    // 走 SystemRoot：PATH 上放一个同名的 netstat.exe 就能决定管理端显示谁。
+    let exe = std::env::var_os("SystemRoot")
+        .map(|root| std::path::Path::new(&root).join("System32").join("netstat.exe"))
+        .unwrap_or_else(|| std::path::PathBuf::from("netstat"));
+    let Ok(output) = std::process::Command::new(exe).arg("-ano").output() else {
+        return out;
+    };
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        // 行形如：`  TCP    127.0.0.1:60636    0.0.0.0:0    LISTENING    51368`
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 5 || !cols[0].eq_ignore_ascii_case("TCP") {
+            continue;
+        }
+        if !cols[3].eq_ignore_ascii_case("LISTENING") {
+            continue;
+        }
+        let Some((_, port)) = cols[1].rsplit_once(':') else { continue };
+        let (Ok(port), Ok(pid)) = (port.parse::<u16>(), cols[cols.len() - 1].parse::<u32>()) else {
+            continue;
+        };
+        out.entry(port).or_insert(pid);
+    }
+    out
+}
+
 /// 监听这个端口的那份进程的 pid。
 ///
-/// 两种来源，先便宜后精确：
+/// 三种来源，先便宜后精确：
 ///   1. `peers.tsv`（server-ops 包写的登记表）—— 有就用，不扫 /proc
 ///   2. Linux 上扫 `/proc/*/cmdline` 找 `--serve 127.0.0.1:<port>`
+///   3. Windows 上问 `netstat -ano`（见 `windows_listening_pids`）
 ///
 /// 拿不到就返回 None：管理端显示成 "—"，不影响别的列。
-fn pid_of_port(home: &Path, port: u16) -> Option<u32> {
+fn pid_of_port(home: &Path, port: u16, pids: &mut PortPids) -> Option<u32> {
     let needle = format!("127.0.0.1:{port}");
     // 1. 登记表
     if let Ok(text) = std::fs::read_to_string(home.join("peers.tsv")) {
@@ -75,8 +147,9 @@ fn pid_of_port(home: &Path, port: u16) -> Option<u32> {
             }
         }
     }
+    // 3. netstat（Windows）
     let _ = needle;
-    None
+    pids.listening(port)
 }
 
 /// 进程表：会话 / 标题 / 端口 / 存活 / 运行中 / 点名的包。
@@ -90,6 +163,7 @@ pub fn list(home: &Path, sessions_json: &[u8]) -> Vec<u8> {
     });
 
     let mut out: Vec<Value> = Vec::new();
+    let mut pids = PortPids::new();
     for row in rows {
         let id = row.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
         if id.is_empty() {
@@ -101,7 +175,7 @@ pub fn list(home: &Path, sessions_json: &[u8]) -> Vec<u8> {
             "session": id,
             "title": row.get("title").cloned().unwrap_or(Value::Null),
             "port": port,
-            "pid": port.and_then(|p| pid_of_port(home, p)),
+            "pid": port.and_then(|p| pid_of_port(home, p, &mut pids)),
             "alive": alive,
             "running": port.map(turn_running).unwrap_or(false),
             "packs": row.get("packs").cloned().unwrap_or(Value::Null),
@@ -117,26 +191,67 @@ pub fn start(home: &Path, session: &str) -> Result<u16, String> {
 }
 
 /// 清掉指向死端口的便条。返回清了几条。
+///
+/// 两种"便条"都要清：
+///   · `sessions/<id>/endpoint` —— 老工作进程写的那种（现在的 worker 不写了，
+///     但别的安装/包可能还在写，清理动作不能只认新的）
+///   · `workers.json` 里连不上的条目（registry::prune）—— 这才是现在真正会积起来的
+///     那一份：工作进程空闲退出后条目还在，管理端点「清理死条目」以前什么都清不掉
+///     （`removed` 恒为 0），因为它只看 endpoint 文件。
 pub fn prune(home: &Path) -> usize {
     let dir = home.join("sessions");
-    let Ok(entries) = std::fs::read_dir(&dir) else { return 0 };
     let mut removed = 0usize;
-    for entry in entries.flatten() {
-        let path = entry.path().join("endpoint");
-        if !path.is_file() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().to_string();
-        let port = crate::forward::loopback_port(home, &name);
-        if port.map(connectable).unwrap_or(false) {
-            continue;
-        }
-        // `loopback_port` 探活失败时已经删过一次；这里兜住"端口解析不出来"的情况。
-        if std::fs::remove_file(&path).is_ok() {
-            removed += 1;
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path().join("endpoint");
+            if !path.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            let port = crate::forward::loopback_port(home, &name);
+            if port.map(connectable).unwrap_or(false) {
+                continue;
+            }
+            // `loopback_port` 探活失败时已经删过一次；这里兜住"端口解析不出来"的情况。
+            if std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
         }
     }
-    removed
+    removed + dead_worker_entries(home)
+}
+
+/// `workers.json` 里连不上的条目有几个；同时把它们清掉（`registry::prune` 做清理，
+/// 这里只是把"清了几条"数出来 —— 那个函数不返回数量，而 `registry.rs` 不是本文件
+/// 的地盘，不该为了一句计数改它的签名）。
+fn dead_worker_entries(home: &Path) -> usize {
+    let Ok(text) = std::fs::read_to_string(home.join("workers.json")) else {
+        return 0;
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        return 0;
+    };
+    let Some(object) = value.as_object() else {
+        return 0;
+    };
+    let dead = object
+        .values()
+        .filter_map(|raw| raw.as_u64())
+        // 用 registry 自己那套 40 毫秒快速探活（alive_quick），不是这里 120 毫秒的
+        // connectable：两个阈值不一样，就会出现"我数到 2 条、它清掉 3 条"的错报。
+        // 判据必须和动手的那份一致。
+        .filter(|port| {
+            TcpStream::connect_timeout(
+                &SocketAddr::from(([127, 0, 0, 1], *port as u16)),
+                Duration::from_millis(40),
+            )
+            .is_err()
+        })
+        .count();
+    if dead > 0 {
+        crate::registry::prune(home);
+    }
+    dead
 }
 
 /// 一个最小的本机 POST：给工作进程送 `/api/cancel`。

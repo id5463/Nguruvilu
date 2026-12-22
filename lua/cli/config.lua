@@ -88,7 +88,14 @@ end
 --- 入口。`positionals` 是 `config` 之后那几段。
 function M.run(positionals, flags)
   local settings = require("settings")
-  settings.load(host.home)
+  -- 坏文件：`load` 抛出的已经是人话（settings.explain）。这里不吞掉 —— 这个命令
+  -- 就是来读设置的，文件坏了必须照着报，而不是按默认值假装读到了。
+  -- 退出码 1（不是 0）：`config list` 打出默认值看起来完全正常，CI/脚本会误判。
+  local loaded, load_err = pcall(settings.load, host.home)
+  if not loaded then
+    io.stderr:write(tostring(load_err):gsub("^.-:%d+: ", ""), "\n")
+    return 1
+  end
 
   local action = positionals[1]
 

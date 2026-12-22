@@ -26,8 +26,37 @@ local function raw_tail(path, bytes)
   if bytes > MAX_BYTES then bytes = MAX_BYTES end
   if type(host.fs.read_tail) == "function" then
     local text, err = host.fs.read_tail(path, math.floor(bytes))
-    if type(text) == "string" then return text, nil end
-    return nil, tostring(err or "读取失败")
+    if type(text) ~= "string" then return nil, tostring(err or "读取失败") end
+    -- 单行巨型文件（整份没有换行）时 read_tail 回空串：它把"从中间切进来的半行"整段
+    -- 丢掉，找不到换行就什么都不剩（host/fs/read.rs 的 None => bytes.clear()）。而
+    -- 超长单行正是常态——模型一口气吐的正文就是一行 {"ev":"text","delta":…}。实测
+    -- 480KB 单行：read_tail 读到 0 字节 → delegate_check 报"还没有正文"、其实答案
+    -- 就在文件里。空串而且文件确实非空时改整份读：这个分支只在"尾段里一个换行都
+    -- 没有"时才会走到，而那种文件本身就 ≤ 尾段大小量级，不是 60MB 那种要省的对象。
+    if text == "" then
+      local dir, name = path:match("^(.*)[/\\]([^/\\]+)$")
+      local size = 0
+      if dir then
+        for _, entry in ipairs(host.fs.list(dir) or {}) do
+          if not entry.is_dir and entry.name == name then size = entry.size or 0 break end
+        end
+      end
+      if size > 0 and size <= MAX_BYTES then
+        local whole = host.fs.read(path)
+        if type(whole) == "string" then return whole, nil end
+        -- read 要求合法 UTF-8（整份读不进就退回逐行，read_lines 会丢半行也丢非法行）。
+        local lines = host.fs.read_lines(path, 1, 0)
+        if type(lines) == "table" and #lines > 0 then
+          return table.concat(lines, "\n") .. "\n", nil
+        end
+      end
+      if size > MAX_BYTES then
+        -- 一行就超过 4MB 的日志：不整份读（那是 read_tail 存在的理由），也不静默
+        -- 回空串让人以为"它什么都没说"。
+        return nil, ("日志只有一行且超过 %d 字节上限：%s"):format(MAX_BYTES, tostring(path))
+      end
+    end
+    return text, nil
   end
   -- 老宿主兜底：整份读（慢），只在没有 read_tail 时走到。
   local text = host.fs.read(path)
@@ -104,7 +133,10 @@ local function hint_of(args)
   local value = args.command or args.path or args.query or args.pattern or args.action or ""
   if type(value) ~= "string" then return "" end
   value = value:gsub("%s+", " ")
-  if #value > 90 then value = value:sub(1, 90) .. "…" end
+  -- 走 text.clip，不用 value:sub(1, 90)：中文命令切在第 90 字节会落在某个字中间，
+  -- 这一行随后会被 delegate_check / jobs.take 塞进 json_encode —— 非法 UTF-8 每次都
+  -- 让编码抛 "invalid type: byte array"（实测：88 个 ascii + 中文命令就复现）。
+  if #value > 90 then value = text_util.clip(value, 90) end
   return value
 end
 

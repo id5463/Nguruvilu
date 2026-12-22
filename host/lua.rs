@@ -63,11 +63,15 @@ pub fn run(kernel_dir: &Path, home: &Path, args: &[String]) -> Result<()> {
     result.map_err(|error| anyhow::anyhow!("{error}"))
 }
 
-/// The functions that are not a service: time, ids, JSON, logging.
-///
-/// They live here rather than in a module because each is three lines and none
-/// of them owns state. A module per function would be the coupling this
-/// rewrite exists to remove.
+// 下面这段说的是 `install_plain`（时间 / id / JSON / 日志那几个函数），不是
+// 紧跟着的这个 `static`。用 `//` 而不是 `///`：挂在一段说明和另一个项之间的
+// 文档注释会被编译器当成"这条文档并没有描述紧跟着的那个项"（unused_doc_comments）
+// —— 它确实不是，而那正是上一轮那个 `unused doc comment` warning 的来源。
+// The functions that are not a service: time, ids, JSON, logging.
+//
+// They live here rather than in a module because each is three lines and none
+// of them owns state. A module per function would be the coupling this
+// rewrite exists to remove.
 /// The bus a `host.emit` writes to, swapped in when a server starts.
 ///
 /// A single global rather than a per-server handle because a running handler
@@ -472,6 +476,27 @@ fn install_serve(lua: &Lua, host: &mlua::Table) -> anyhow::Result<()> {
         })?,
     )?;
 
+    // 交还一条已经出队、但没被消化掉的提示词。
+    //
+    // 为什么需要它：`next_prompt` 是"取走即丢"。隔离路径（`cli/main.lua` 的
+    // `handle_isolated`）先把它取出来、再派子进程去跑；子进程起不来时那条消息
+    // 已经不在队列里了，只能靠这个函数塞回去让进程内那条路接手。没有它，
+    // 一次"隔离失败"就是一条用户消息凭空消失 —— 而且没有任何地方报错，
+    // 因为 Lua 那边写的是 `if type(host.push_prompt) == "function" then`，
+    // 缺这个键时那句保护判断正好把"丢消息"变成静默。
+    //
+    // 走队列的 `push` 而不是自己塞：上限与唤醒都在那里，两处各写一份就会分叉。
+    host.set(
+        "push_prompt",
+        lua.create_function(|_, raw: String| {
+            let queue = active_prompts().lock().unwrap_or_else(|p| p.into_inner()).clone();
+            if let Some(queue) = queue {
+                queue.push(raw);
+            }
+            Ok(())
+        })?,
+    )?;
+
     // 停止标志的读端。循环每一帧问一次，工具在阻塞中问一次 —— 后者是它能真的
     // 停掉 `sleep 60` 的唯一办法：等工具返回再检查，检查的是已经跑完的结果。
     host.set(
@@ -491,43 +516,8 @@ fn active_prompts() -> &'static std::sync::Mutex<Option<std::sync::Arc<crate::ht
     ACTIVE_PROMPTS.get_or_init(|| std::sync::Mutex::new(None))
 }
 
-/// A `&'static str` content type from a runtime string.
-///
-/// The set is tiny and fixed, so leaking one short string per response is not a
-/// leak in any meaningful sense — and it keeps the handler's return type a plain
-/// `&'static str` instead of threading a lifetime through the server.
-fn leak(value: String) -> &'static str {
-    match value.as_str() {
-        "application/json" | "application/json; charset=utf-8" => "application/json; charset=utf-8",
-        "text/plain" | "text/plain; charset=utf-8" => "text/plain; charset=utf-8",
-        "text/html" | "text/html; charset=utf-8" => "text/html; charset=utf-8",
-        other => Box::leak(other.to_string().into_boxed_str()),
-    }
-}
-
-fn content_type(path: &str) -> &'static str {
-    if path.ends_with(".js") {
-        "text/javascript; charset=utf-8"
-    } else if path.ends_with(".css") {
-        "text/css; charset=utf-8"
-    } else if path.ends_with(".html") || path == "/" {
-        "text/html; charset=utf-8"
-    } else if path.ends_with(".svg") {
-        "image/svg+xml"
-    } else if path.ends_with(".json") {
-        "application/json; charset=utf-8"
-    } else {
-        "application/octet-stream"
-    }
-}
-
-fn read_static(root: &str, path: &str) -> Option<Vec<u8>> {
-    let relative = path.trim_start_matches('/');
-    let relative = if relative.is_empty() { "index.html" } else { relative };
-    // No `..`: a request is not allowed to name a file outside the build.
-    if relative.contains("..") {
-        return None;
-    }
-    let full = std::path::Path::new(root).join(relative);
-    std::fs::read(&full).ok()
-}
+// 这里以前还有 `leak()` / `content_type()` / `read_static()` 三个函数。
+// 它们是 `host/http.rs` 里同名三个东西的旧副本：静态文件路由最终归 HTTP 线程管
+// （HTTP 线程不能碰 Lua，界面文件也由它读），这三个就再没有调用点。
+// 留着两份 `content_type` 的危险在于它们迟早漂移 —— 改一处而另一处不动，
+// 表现是"浏览器拿到 octet-stream 却不下载"。所以删掉，只留 `http.rs` 那一份。

@@ -56,12 +56,36 @@ fn load(home: &Path) -> HashMap<String, u16> {
     slot.clone().unwrap_or_default()
 }
 
+/// 把登记簿写回 `workers.json`。
+///
+/// # 为什么先写临时文件再换名
+///
+/// `std::fs::write` 是截断后写：写到一半崩了/断电，`workers.json` 就是半截 JSON。
+/// 下一次 `load` 解析失败 → 表变空 → 那些**还在跑**的工作进程全部"没登记"，
+/// 于是下一个请求又给它起一份（同一个会话两份进程写一个 jsonl，正是这个文件头
+/// 说要避免的事）。`rename` 在同一个目录里是原子的：读者要么看到旧的完整文件，
+/// 要么看到新的完整文件。临时名带 pid，两个进程同时写不会互相踩。
 fn save(home: &Path, map: &HashMap<String, u16>) {
     let mut object = serde_json::Map::new();
     for (key, port) in map {
         object.insert(key.clone(), serde_json::json!(port));
     }
-    let _ = std::fs::write(book(home), serde_json::Value::Object(object).to_string());
+    let body = serde_json::Value::Object(object).to_string();
+    let target = book(home);
+    let tmp = home.join(format!("workers.json.tmp-{}", std::process::id()));
+    if std::fs::write(&tmp, body.as_bytes()).is_err() {
+        return;
+    }
+    // Windows 上 rename 到已存在的目标会失败（Unix 是覆盖），先试一次再删旧的试一次。
+    // 删了旧的再 rename 会有一个"文件不在"的窗口 —— 但比起写半截 JSON，那一瞬间
+    // 读不到文件只意味着"表里没有"（load 会得到空表，下次 record 再补上），不会
+    // 留下解析不了的文件。
+    if std::fs::rename(&tmp, &target).is_err() {
+        let _ = std::fs::remove_file(&target);
+        if std::fs::rename(&tmp, &target).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
 }
 
 /// 清掉登记簿里已经连不上的条目（工作进程空闲退出后会留下这种；以前只在"查某个

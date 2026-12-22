@@ -47,27 +47,36 @@ end
 --- 读一张图片，返回 { text, images = { { url = dataURL, detail? } } }。
 ---
 --- 参数：`{ path, detail }`；detail 同 OpenAI/DeepSeek：low（省 token）| high | original | auto。
+--- 失败返回 `{ ok = false, text = 为什么 }`：注册表把纯字符串当成成功（`registry.lua`
+--- 的 shape），于是"文件不存在"会以 ok=true 的样子回给模型 —— 它以为图已经在眼前了。
 function M.read_image(args)
   args = type(args) == "table" and args or {}
   local path = trim(args.path or args.file)
   if path == "" then
-    return "要给 path：本机图片路径（PNG / JPEG / GIF / WebP）"
+    return { ok = false, text = "read_image: 要给 path：本机图片路径（PNG / JPEG / GIF / WebP）" }
   end
   if not host.fs.exists(path) then
-    return ("%s 不存在"):format(path)
+    return { ok = false, text = ("read_image: %s 不存在"):format(path) }
   end
 
   local good, b64, read_err = pcall(host.fs.read_base64, path)
   if not good then
-    return ("read_image: 抛错：%s"):format(tostring(b64))
+    return { ok = false, text = ("read_image: 抛错：%s"):format(tostring(b64)) }
   end
   if type(b64) ~= "string" or b64 == "" then
-    return ("read_image: 读不了 %s：%s"):format(path, tostring(read_err))
+    return { ok = false, text = ("read_image: 读不了 %s：%s"):format(path, tostring(read_err)) }
   end
 
   local bytes = math.floor(#b64 * 3 / 4)
-  local mime = mime_of(b64) or "image/png"
+  local mime = mime_of(b64)
   local note = ""
+  if not mime then
+    -- 认不出魔数时仍然按 PNG 发（以前就是这样，可能是个改过名的合法图，
+    -- 硬拒会把一条能走的路堵死），但要把这件事写在返回文字里 —— 端点那边
+    -- 若因此 400，至少还有一条线索能对上号。
+    mime = "image/png"
+    note = "认不出文件魔数（不是 PNG/JPEG/GIF/WebP 的开头），先按 image/png 发"
+  end
 
   -- 自动压缩：超过阈值就压（host.image 是同一个二进制、同一份实现）。
   local auto = setting("image_auto_compress", true)

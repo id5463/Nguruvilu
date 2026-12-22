@@ -15,14 +15,43 @@ local M = {}
 
 local running = {}
 
-local function request(entry, frame, timeout)
+-- 一条帧的上限（字节）。插件是别人写的进程：一个把调试信息打进 stdout 的 bug
+-- 循环会一直往内核的 inbox 里塞整行 JSON，那些字节最后都会进内存。超限的行丢掉
+-- 并在错误里说出来 —— 静默吃掉和让它撑爆内存一样难查，但后者救不回来。
+local MAX_FRAME = 1024 * 1024
+-- inbox 里最多堆几帧。等的是 frame.id 那一帧，别的帧（前一次调用的迟到回复、
+-- 通知）留着只会越堆越多。超了丢最老的，不是丢新的：新的更可能是这次要等的。
+local MAX_PENDING = 256
+
+-- describe 的等待秒数。以前写死 5 秒，理由是宿主回调在 Lua 阻塞期间不触发、
+-- 与其等满 60 秒不如快快地说清楚。轮询（take_output）之后那个理由不成立了，
+-- 而 5 秒对 Windows 上起一个 python/Node 解释器是够呛的（实测插件的 describe
+-- 往返要 6～12 秒）。30 秒够解释器起来，又不至于让"插件没在听"挂住一次启动。
+local DESCRIBE_TIMEOUT = 30
+-- 一次工具调用的默认等待。调用方（pack.load）会拿 `plugin_timeout_secs` 覆盖它。
+local CALL_TIMEOUT = 5
+
+-- 超时的语义：`timeout` 是秒数；nil 用默认值；**0 或负数 = 不限时**。
+-- 0 是"用户不设上限"，不是"立刻超时"——设置里 `plugin_timeout_secs = 0` 这种
+-- 写法在别的地方也是这个意思（catalog 的 retry 次数等）。守到插件回话或者它
+-- 退出为止，两条路都有尽头，所以不会真的永远挂着。
+local function timeout_of(timeout, fallback)
+  local value = tonumber(timeout)
+  if value == nil then value = fallback end
+  if value <= 0 then return nil end
+  return value
+end
+
+local function request(entry, frame, timeout, fallback)
   local sent = host.proc.write_stdin(entry.pid, host.json_encode(frame))
   if not sent then
     return nil, ("写不进插件 %q 的 stdin"):format(entry.id)
   end
-  local deadline = host.now() + (timeout or 5) * 1000
+  local limit = timeout_of(timeout, fallback or CALL_TIMEOUT)
+  local deadline = limit and (host.now() + limit * 1000) or nil
   local stderr_seen = {}
-  while host.now() < deadline do
+  local dropped, too_big = 0, 0
+  while deadline == nil or host.now() < deadline do
     -- 主动把宿主缓冲里的新行取回来。
     --
     -- 以前这里只等 `on_stdout` 回调填 inbox，而宿主写明了回调在 Lua 阻塞期间
@@ -32,9 +61,17 @@ local function request(entry, frame, timeout)
       local got = host.proc.take_output(entry.pid)
       if type(got) == "table" then
         for _, line in ipairs(got.stdout or {}) do
-          local ok, decoded = pcall(host.json_decode, line)
-          if ok and type(decoded) == "table" then
-            entry.inbox[#entry.inbox + 1] = decoded
+          if type(line) == "string" and #line > MAX_FRAME then
+            too_big = too_big + 1
+          else
+            local ok, decoded = pcall(host.json_decode, line)
+            if ok and type(decoded) == "table" then
+              entry.inbox[#entry.inbox + 1] = decoded
+              if #entry.inbox > MAX_PENDING then
+                table.remove(entry.inbox, 1)
+                dropped = dropped + 1
+              end
+            end
           end
         end
         for _, line in ipairs(got.stderr or {}) do
@@ -54,9 +91,19 @@ local function request(entry, frame, timeout)
     end
     host.sleep(5)
   end
-  local tail = #stderr_seen > 0 and ("；它的 stderr：" .. table.concat(stderr_seen, " / ")) or ""
-  return nil, ("插件 %q 在 %d 秒内没有回答 %s%s")
-    :format(entry.id, timeout or 5, frame.op, tail)
+  local notes = {}
+  if #stderr_seen > 0 then
+    notes[#notes + 1] = "它的 stderr：" .. table.concat(stderr_seen, " / ")
+  end
+  if too_big > 0 then
+    notes[#notes + 1] = ("%d 帧超过 %d 字节上限被丢掉"):format(too_big, MAX_FRAME)
+  end
+  if dropped > 0 then
+    notes[#notes + 1] = ("%d 帧因堆不下被挤掉"):format(dropped)
+  end
+  return nil, ("插件 %q 在 %s 秒内没有回答 %s%s")
+    :format(entry.id, tostring(limit or 0), frame.op,
+      #notes > 0 and ("；" .. table.concat(notes, "；")) or "")
 end
 
 --- 起一个插件并问它有什么。
@@ -93,13 +140,12 @@ function M.start(spec)
   local entry = { id = id, pid = pid, inbox = inbox, seq = 0 }
   running[id] = entry
 
-  -- 超时压到 5 秒，而且失败时说清**为什么**。
-  --
-  -- 进程插件靠 `on_stdout` 回调收 `describe` 的回复，而宿主自己写着
-  -- （host/proc/mod.rs:112）："A callback cannot fire while Lua is blocked in a
-  -- host call"。也就是说这个形态在当前的宿主上是做不到的 —— 与其让用户等满
-  -- 60 秒再看到一句超时，不如 5 秒后直接说清楚。
-  local described, err = request(entry, { op = "describe", id = 0 }, spec.timeout or 30)
+  -- describe 的等待：`spec.timeout` 给了就按它（0 = 不限时，见 `timeout_of`），
+  -- 否则用 `DESCRIBE_TIMEOUT`。以前这里写 `spec.timeout or 30`，和上面那句
+  -- "超时压到 5 秒"的注释互相打脸 —— 两处只有一处是真的，看到的人不知道该信谁。
+  -- 现在注释、常量、调用三方说的是同一个数。
+  local described, err = request(entry, { op = "describe", id = 0 },
+    spec.timeout, DESCRIBE_TIMEOUT)
   if not described then
     running[id] = nil
     pcall(host.proc.kill, pid, true)
@@ -115,23 +161,34 @@ function M.next_id(entry)
   return entry.seq
 end
 
---- 调插件的一个工具。
+--- 调插件的一个工具。返回 `结果` 或 `nil, 原因`。
+---
+--- 原因要原样带出去：以前这里统一回一句"插件没有回答"，于是"超时 5 秒"、
+--- "它退出了，stderr 说 xxx"、"它回了一个 error 帧"三种完全不同的病因在下游
+--- 长成同一句话，维护的人只能去猜。`request` 已经写好了那个原因，这里别丢。
 function M.call(id, tool, args, timeout)
   local entry = running[id]
   if not entry then
     return nil, ("插件 %q 没在跑"):format(tostring(id))
   end
-  local reply = request(entry, {
+  local reply, why = request(entry, {
     op = "call",
     id = M.next_id(entry),
     tool = tool,
     args = args or {},
   }, timeout)
   if not reply then
-    return nil, "插件没有回答"
+    return nil, ("插件 %q 的 %s 没有回答：%s"):format(tostring(id), tostring(tool),
+      tostring(why))
   end
-  if reply.error then
-    return nil, reply.error
+  -- 错误帧的形状容两种：`error = "文本"` 和 `error = { message = "…" }`。
+  -- 错误回传要能在下游原样打印；把表 tostring 成 "table: 0x…" 等于没说话。
+  if reply.error ~= nil then
+    local text = reply.error
+    if type(text) == "table" then
+      text = text.message or text.error or host.json_encode(text)
+    end
+    return nil, tostring(text)
   end
   return reply.result
 end
@@ -148,11 +205,19 @@ function M.state(id, key, value)
     frame.set = key
     frame.value = value
   end
-  local reply = request(entry, frame)
+  local reply, why = request(entry, frame)
   if not reply then
-    return nil, "插件没有回答"
+    return nil, ("插件 %q 的 state 没有回答：%s"):format(tostring(id), tostring(why))
   end
-  return reply.value or reply.ok
+  if reply.error ~= nil then
+    local text = type(reply.error) == "table"
+      and (reply.error.message or host.json_encode(reply.error)) or reply.error
+    return nil, tostring(text)
+  end
+  -- `value = false` / `0` 是真答案，不是"没给"：`or` 会把它们当成缺值吞掉，
+  -- 于是"写 false 成功了"读回来变成 `true`（reply.ok）。有 value 就用 value。
+  if reply.value ~= nil then return reply.value end
+  return reply.ok
 end
 
 function M.stop(id, tree)

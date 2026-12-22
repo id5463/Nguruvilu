@@ -50,7 +50,14 @@ function M.run(positionals, flags)
     io.stderr:write("cli.routes: settings 没加载\n")
     return 2
   end
-  settings.load(host.home)
+  -- 坏设置不该让 routes 崩：这份文件坏时"当前路由"全是默认值，那正是要说的事。
+  -- 以前直接 `settings.load` → 用户拿到的是 Rust 栈回溯。这里不 load，照默认值
+  -- 继续打印（也是在提示"你看到的是默认值"）；文件一个字不动。
+  local loaded, load_err = pcall(settings.load, host.home)
+  if not loaded then
+    io.stderr:write(tostring(load_err):gsub("^.-:%d+: ", ""), "\n")
+    io.stderr:write("（下面的路由按内置默认值算，可能和你配的不一样）\n")
+  end
   local providers = need("llm.providers")
   local catalog = need("llm.catalog")
   local route = settings.route(nil)

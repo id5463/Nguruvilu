@@ -55,6 +55,14 @@ end
 --- 的那层上面，而 next 说的是"从我的位置往下"，站在上面的本不在这一段路上。
 local function trampoline(entry)
   return function(args, next_layer)
+    -- 撤销之后链上可能还留着这一层（`dispatch` 没有"摘一层"这个动作，见
+    -- `M.unregister`）：`entry.gone` 一立起来，这一层就是透明跳板 —— 直接放行，
+    -- 不让已经停掉的插件继续被调到。留着空档而不摘层，是因为链的层号是相对
+    -- 位置算的，抽掉一层会让别人 `next(2)` 跳到另一处去。
+    if entry.gone then
+      return next_layer(1, args)
+    end
+
     local claim = top_of(entry.name)
     if claim then
       if claim.plugin_id == entry.plugin_id then
@@ -65,7 +73,16 @@ local function trampoline(entry)
     end
 
     if entry.handler then
-      return entry.handler(args, next_layer)
+      -- handler 是别人的代码（包里的、进程插件桥接的）。它抛错不该把内核的路由链
+      -- 连坐：`dispatch.call` 明确把错误往外抛，调用方会当成"内核坏了"。这里
+      -- 收成 `nil, 原因`，因为契约里 handler 的两个返回值就是这个形状，调用方
+      -- 已经会读第二个值。不是"不许抛错"的替代品 —— 是别让它变成整链的错。
+      local ran, value, err = pcall(entry.handler, args, next_layer)
+      if not ran then
+        return nil, ("plugin.register: 插件 %q 的 %q 处理时出错：%s")
+          :format(entry.plugin_id, entry.name, tostring(value))
+      end
+      return value, err
     end
 
     -- 进程插件的路由要靠协议层把参数送过去、把结果接回来；没接上就说清楚缺什么，
@@ -76,24 +93,32 @@ local function trampoline(entry)
   end
 end
 
+-- 参数形状的检查。**返回** `nil, 原因` 而不是 error：同一个模块里 `register` 对
+-- 坏参数抛错、缺 dispatch 却返回 false，"失败"有两种读法，调用方没法用一种写法接住。
+-- 现在参数不对和进不了链都是 `false, 原因`（第三个值区分"是参数的问题"），
+-- 调用方能统一写成 `if not ok then 报 why`。
 local function check_id(spec, what)
   if type(spec.plugin_id) ~= "string" or spec.plugin_id == "" then
-    error(("%s: plugin_id 必须是非空字符串，收到 %s"):format(what, type(spec.plugin_id)), 3)
+    return nil, ("%s: plugin_id 必须是非空字符串，收到 %s"):format(what, type(spec.plugin_id))
   end
   if type(spec.name) ~= "string" or spec.name == "" then
-    error(("%s: name 必须是非空字符串，收到 %s"):format(what, type(spec.name)), 3)
+    return nil, ("%s: name 必须是非空字符串，收到 %s"):format(what, type(spec.name))
   end
+  return true
 end
 
 --- 插件声称拥有某条路由。成功返回 `true`；进不了链返回 `false` 和原因。
 function M.register(spec)
   if type(spec) ~= "table" then
-    error(("plugin.register: 参数必须是表，收到 %s"):format(type(spec)), 2)
+    return false, ("plugin.register: 参数必须是表，收到 %s"):format(type(spec))
   end
-  check_id(spec, "plugin.register")
+  local ids_ok, ids_err = check_id(spec, "plugin.register")
+  if not ids_ok then
+    return false, ids_err
+  end
   if spec.handler ~= nil and type(spec.handler) ~= "function" then
-    error(("plugin.register: %q 的 handler 必须是函数，收到 %s")
-      :format(spec.name, type(spec.handler)), 2)
+    return false, ("plugin.register: %q 的 handler 必须是函数，收到 %s")
+      :format(spec.name, type(spec.handler))
   end
 
   local dispatch = dispatch_of(spec)
@@ -123,25 +148,74 @@ function M.register(spec)
   return true
 end
 
+--- 撤销一个插件在某条路由上的注册（`loader.revoke` 停掉插件后走这里）。
+---
+--- # 为什么需要它
+---
+--- 停掉一个插件（`plugin.protocol.stop`）只杀进程，`dispatch` 的链上那一层还挂着。
+--- 链上没有"摘掉一层"的动作（`dispatch` 只导出 register/call/names/has），摘一层会让
+--- 层号对不上别人的 `next(2)`。所以撤销做的是把 `entry.gone` 立起来：那一层从此
+--- 透明（见 `trampoline`），再调到它在路由开头就放行，不再碰死插件。
+---
+--- 幂等：没注册过、已经撤过都返回 `true` —— 卸载路径会重复跑到这里。
+function M.unregister(spec)
+  if type(spec) ~= "table" then
+    return false, ("plugin.unregister: 参数必须是表，收到 %s"):format(type(spec))
+  end
+  local ids_ok, ids_err = check_id(spec, "plugin.unregister")
+  if not ids_ok then
+    return false, ids_err
+  end
+  local owned = routes[spec.name]
+  local entry = owned and owned[spec.plugin_id]
+  if not entry then
+    return true
+  end
+  entry.gone = true
+  entry.handler = nil
+  -- 记录还留着：`next` 要能分辨"这个插件从来没注册过"和"刚被撤掉"，
+  -- 而且重注册要走回 `register` 的"换实现不换位置"那条路。
+  return true
+end
+
+--- 一个插件现在在哪些路由上注册过（撤销后再注册、卸载时按它逐个撤）。
+---
+--- 排序：结果会进日志和断言，pairs 的顺序不保证。
+function M.routes_of(plugin_id)
+  local out = {}
+  for name, owned in pairs(routes) do
+    local entry = owned[plugin_id]
+    if entry and not entry.gone then out[#out + 1] = name end
+  end
+  table.sort(out)
+  return out
+end
+
 --- 插件说"这一跳我不接，从我这层往下数第 layer 层继续"。返回那一层的结果。
 function M.next(spec)
   if type(spec) ~= "table" then
     error(("plugin.next: 参数必须是表，收到 %s"):format(type(spec)), 2)
   end
-  check_id(spec, "plugin.next")
+  local ids_ok, ids_err = check_id(spec, "plugin.next")
+  if not ids_ok then
+    return nil, ids_err
+  end
 
   local layer = spec.layer == nil and 1 or spec.layer
   if type(layer) ~= "number" or layer ~= math.floor(layer) or layer < 1 then
     -- 0 和负数会回到自己或更上面，那是死循环不是放行。
-    error(("plugin.next: layer 必须是不小于 1 的整数，收到 %s"):format(tostring(spec.layer)), 2)
+    return nil, ("plugin.next: layer 必须是不小于 1 的整数，收到 %s")
+      :format(tostring(spec.layer))
   end
   if spec.args ~= nil and type(spec.args) ~= "table" then
-    error(("plugin.next: args 必须是表，收到 %s"):format(type(spec.args)), 2)
+    return nil, ("plugin.next: args 必须是表，收到 %s"):format(type(spec.args))
   end
 
   local owned = routes[spec.name]
-  if not owned or not owned[spec.plugin_id] then
-    return nil, ("plugin.next: 插件 %q 没有注册过路由 %q"):format(spec.plugin_id, spec.name)
+  local entry = owned and owned[spec.plugin_id]
+  if not entry or entry.gone then
+    return nil, ("plugin.next: 插件 %q 没有注册过路由 %q（或已被撤销）")
+      :format(spec.plugin_id, spec.name)
   end
 
   local dispatch = dispatch_of(spec)

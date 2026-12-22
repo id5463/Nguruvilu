@@ -341,6 +341,17 @@ function M.publish_settings()
   local store = package.loaded["settings"]
   if type(store) ~= "table" or type(store.path) ~= "function" then return end
 
+  -- 空数组 vs 空对象：`host.json_encode` 把 Lua 的空表一律编成 `{}`，而前端把
+  -- `model_options` / `model_catalog` / `providers` 当数组读（`?? []` 兜不住 `{}`：
+  -- `{}.map` 不是函数）。解码出来的 `[]` 带着宿主的数组标记，重新编码仍是 `[]`
+  -- （实测 `json_encode({m = json_decode("[]")})` → `{"m":[]}`），所以拿它当
+  -- "空数组"的哨兵。同一个表在多个字段上复用是安全的（实测验过）。
+  local EMPTY_ARRAY = host.json_decode("[]")
+  local function as_array(list)
+    if type(list) ~= "table" or #list == 0 then return EMPTY_ARRAY end
+    return list
+  end
+
   -- 先确保真读过盘：工作进程刚起、还没走过 settings_for 时，store.route(nil) 读到的
   -- 全是默认值（model=deepseek-v4.1-flash、base_url=""），推上去就是个假的当前路由，
   -- 而且 /models 清单会按空 base_url 查成空。
@@ -379,10 +390,15 @@ function M.publish_settings()
 
   local has_key = has["api_key"] ~= nil
 
-  local options = {}
+  -- 默认值要单独一个变量：下面那段会把 `options` 这个名字再定义一次，用来装
+  -- "模型候选"数组 —— 以前两处同名，`local seen, options = {}, {}` 把上一行的
+  -- `store.defaults()` 整份盖掉，于是发出去的 `defaults` 永远是那张候选数组
+  -- （空的时候 encode 成 `{}`，前端 `at(defaults, path)` 一条都查不到 → 默认值
+  -- 一栏全空）。名字分开是唯一可靠的修法，别再共用。
+  local defaults = {}
   if type(store.defaults) == "function" then
-    local ok, defaults = pcall(store.defaults)
-    if ok and type(defaults) == "table" then options = defaults end
+    local ok, got = pcall(store.defaults)
+    if ok and type(got) == "table" then defaults = got end
   end
 
   -- 模型候选来自"最近用过的"，不是写死的四个：写死的名单里没有用户真正在用的那家，
@@ -437,8 +453,9 @@ function M.publish_settings()
 
   local out = {
     layer = layer,
-    model_options = options,
-    defaults = options,
+    -- 数组字段用 as_array：空的时候得编成 `[]`，不是 `{}`（前端按数组读）。
+    model_options = as_array(options),
+    defaults = defaults,
     file = store.path(),
     last_pack = M.last_pack,
     has_api_key = has_key,
@@ -476,7 +493,7 @@ function M.publish_settings()
         list[#list + 1] = { id = item.id, name = item.name,
           context = item.context, endpoints = item.endpoints }
       end
-      out.model_catalog = list
+      out.model_catalog = as_array(list)
     end
     do
       local creds = type(store.credentials) == "function" and store.credentials() or {}
@@ -538,7 +555,7 @@ function M.publish_settings()
           seen[id] = true
         end
       end
-      out.providers = rows
+      out.providers = as_array(rows)
     end
   end
   if type(host.publish_settings) == "function" then
@@ -686,6 +703,12 @@ local SESSION_EDITABLE = {
 --- 把一次改动写进某个会话自己的设置文件。返回写入条数、失败原因。
 function M.apply_session_settings(session, patch)
   if type(session) ~= "string" or session == "" then return 0, "缺会话 id" end
+  -- id 要拼进路径：不拦分隔符和 `..`，这里就成了"在任意目录里写 settings.json"
+  -- （可写 base_url / proxy / packs）。session.lua 的 path_of 早就这么拦了，
+  -- 这个入口漏了 —— 审计实测 `../escape-probe` 真写出来了。
+  if session:find("[/\\]") or session:find("%.%.") then
+    return 0, ("会话 id 里有路径成分：%q"):format(session)
+  end
   local dir = (host.home or ".") .. "/sessions/" .. session
   local made, mkdir_err = host.fs.mkdirp(dir)
   if not made then return 0, ("建不了 %s：%s"):format(dir, tostring(mkdir_err)) end
@@ -914,7 +937,10 @@ function M.publish()
     return rows
   end)
   if ok and type(list) == "table" then
-    host.publish_sessions(host.json_encode(list))
+    -- 空表必须发 `[]` 而不是 `json_encode({})` 出来的 `{}`：前端 api.ts 的 sessions()
+    -- 要求数组，空 home（第一次装）拿到 `{}` 会让侧栏直接报错。同文件装包/包清单
+    -- 两处早就这么写了（`#out == 0 and "[]"`），这里是唯一漏掉的一处。
+    host.publish_sessions(#list == 0 and "[]" or host.json_encode(list))
   else
     io.stderr:write("[serve] 读不了会话列表")
     io.stderr:write("\n")
@@ -1046,6 +1072,15 @@ function M.serve(flags)
   -- 以前文件要等"第一条消息"才写：壳刚点「新对话」时目录里没有它 → 列表里没有 →
   -- 刷新/切走就"对话丢失"。现在工作进程一被起就落文件，壳那边立刻能看到。
   if pinned_session ~= nil then
+    -- 这个 id 来自 `--session <id>`（用户在命令行直接给的），要拼进路径：拦分隔符
+    -- 和 `..`。不拦的话 `--session ../../etc` 就是"在任意目录建 sessions/<id>.jsonl"。
+    -- 拦下来就当成没钉住（服务照常起，只是不在启动时建文件）。
+    if pinned_session:find("[/\\]") or pinned_session:find("%.%.") then
+      io.stderr:write(("[serve] 会话 id 里有路径成分，忽略：%q\n"):format(pinned_session))
+      pinned_session = nil
+    end
+  end
+  if pinned_session ~= nil then
     local path = host.home .. "/sessions/" .. pinned_session .. ".jsonl"
     if not host.fs.exists(path) then
       local store = package.loaded["settings"]
@@ -1069,11 +1104,30 @@ function M.serve(flags)
     end
   end
   local addr = type(flags.serve) == "string" and flags.serve or "127.0.0.1:8765"
-  local port = host.serve { addr = addr, dist = flags.dist or "ui/dist" }
+  -- **必须 pcall**：host.serve 在端口被占用时是抛错（Windows os error 10048），
+  -- 不是返回 nil。以前这里没包，用户拿到的是 Rust 的一串 `Error: runtime error:
+  -- binding … 10048` + 栈回溯，看不出"是端口被占了"也看不出怎么办。同一个文件
+  -- 里的 M.window（:256）早就包了 pcall 并给出可读提示 —— 这里漏了。
+  local ok_bind, port = pcall(host.serve, { addr = addr, dist = flags.dist or "ui/dist" })
+  local why = ok_bind and nil or tostring(port)
+  if ok_bind and not port then why = "宿主没给出端口" end
   -- 没钉住会话 = 这个进程是入口：把回灌地址与口令写给工作进程用。
-  if not port then
-    io.stderr:write("cli.main: 起不了 HTTP 服务 " .. addr)
-    io.stderr:write("\n")
+  if not (ok_bind and port) then
+    -- 分两类说：端口被占用（有救法）、地址写错了（有写法）。混成一句"起不了"
+    -- 会把两种完全不同的事变成同一条要猜的消息。
+    local in_use = type(why) == "string" and (why:find("10048", 1, true) or why:find("already in use", 1, true)
+      or why:find("Address already in use", 1, true) or why:find("addrinuse", 1, true))
+    if in_use then
+      io.stderr:write(("cli.main: %s 已被别的进程占用。\n"):format(addr))
+      io.stderr:write("  换个端口：ngu --serve 127.0.0.1:<别的端口>\n")
+      io.stderr:write("  或者查是谁占着：netstat -ano | findstr LISTENING | findstr <端口>\n")
+    elseif type(why) == "string" and (why:find("invalid socket address", 1, true)
+      or why:find("failed to lookup", 1, true) or why:find("invalid", 1, true)) then
+      io.stderr:write(("cli.main: %q 不是可用的监听地址。\n"):format(addr))
+      io.stderr:write("  写法是 <主机>:<端口>，例：127.0.0.1:8765 或 0.0.0.0:8088\n")
+    else
+      io.stderr:write(("cli.main: 起不了 HTTP 服务 %s：%s\n"):format(addr, tostring(why)))
+    end
     return 1
   end
 
@@ -1087,7 +1141,18 @@ function M.serve(flags)
 
   -- 事件只进本进程的 bus；小前端（iframe）直连它的 /events。
 
-  print(("服务在 http://127.0.0.1:%d/"):format(port))
+  -- 打的是**实际绑定的地址**，不是写死的 127.0.0.1：`--serve 0.0.0.0:8088`（README
+  -- 里 systemd 那条）以前打印"服务在 http://127.0.0.1:8088/"，看输出的人以为只
+  -- 听了本机，另一边手机上却连不上。监听全部网卡时把"本机怎么开"和"别的机器怎么
+  -- 连"分开说，一句话能对上两个场景。
+  local host_part, port_part = tostring(addr):match("^(.*):(%d+)$")
+  local shown_host = (type(host_part) == "string" and host_part ~= "" and host_part ~= "0.0.0.0"
+    and host_part ~= "[::]" and host_part ~= "::") and host_part or "127.0.0.1"
+  print(("服务在 http://%s:%d/"):format(shown_host, port))
+  if shown_host == "127.0.0.1" and type(host_part) == "string"
+    and (host_part == "0.0.0.0" or host_part == "[::]" or host_part == "::") then
+    print(("  已监听全部网卡（%s）：别的机器用 http://<这台机器的地址>:%d/"):format(addr, port))
+  end
   print("Ctrl+C 结束")
 
   -- 工作进程空闲退出：入口（worker_mode=false）永远不退出。
@@ -1217,6 +1282,72 @@ function M.handle_isolated(isolate, flags)
   return true
 end
 
+--- `ngu sessions`：列会话（最近的在前）。只读 `session.list`，不引入任何新逻辑。
+---
+--- 位置参数是过滤词：`ngu sessions delegate` 只看 id/标题里含这个词的。加过滤是因为
+--- 一个用了一阵的 home 有几百条会话（实测 389 个），整份倒出来翻不动。
+local function list_sessions(positionals)
+  local list = need("session.list")
+  local rows, err = list.list(host.home)
+  if not rows then
+    io.stderr:write(tostring(err), "\n")
+    return 1
+  end
+  local needle = type(positionals[1]) == "string" and positionals[1]:lower() or nil
+  local shown = 0
+  for _, row in ipairs(rows) do
+    local id = tostring(row.id or "")
+    local title = tostring(row.title or "")
+    if needle == nil or id:lower():find(needle, 1, true) or title:lower():find(needle, 1, true) then
+      shown = shown + 1
+      -- 标记列：running 是那个对话的进程写的（session.start/end），不是探活。
+      -- 空对话也要列（看上去"没建出来"的那种），所以有一个专门的标记。
+      print(("%-46s %6s %s %s"):format(id:sub(1, 46),
+        type(row.messages) == "number" and tostring(row.messages) or "-",
+        row.running and "*" or (row.empty and "·" or " "),
+        title:gsub("%s+", " "):sub(1, 60)))
+    end
+  end
+  if shown == 0 then
+    print(needle and ("没有含 %q 的会话"):format(needle) or "（还没有会话：ngu --new-session -p \"…\" 开一个）")
+  else
+    -- 图例只在真的出现时才印：空 home 下印一行图例只是噪声。
+    io.stdout:write(("— %d 条（* 在跑 · 空对话）\n"):format(shown))
+  end
+  return 0
+end
+
+--- `ngu stats`：一句话的规模。同样只读 `session.list` 的输出。
+local function stats_sessions()
+  local list = need("session.list")
+  local rows, err = list.list(host.home)
+  if not rows then
+    io.stderr:write(tostring(err), "\n")
+    return 1
+  end
+  local messages, running, empty, newest = 0, 0, 0, nil
+  for _, row in ipairs(rows) do
+    messages = messages + (type(row.messages) == "number" and row.messages or 0)
+    if row.running then running = running + 1 end
+    if row.empty then empty = empty + 1 end
+    local at = type(row.updated_at) == "string" and row.updated_at or nil
+    if at ~= nil and (newest == nil or at > newest) then newest = at end
+  end
+  print(("会话：%d 条（在跑 %d，空对话 %d）"):format(#rows, running, empty))
+  print(("消息：约 %d 条"):format(messages))
+  print(("最近更新：%s"):format(newest or "（还没有）"))
+  local packs = package.loaded["pack.ledger"]
+  if type(packs) == "table" and type(packs.entries) == "function" then
+    local ok, entries = pcall(packs.entries, {})
+    if ok and type(entries) == "table" then
+      local n = 0
+      for _ in pairs(entries) do n = n + 1 end
+      print(("包：装了 %d 个（ngu pack list 看详情）"):format(n))
+    end
+  end
+  return 0
+end
+
 --- 装配并跑一次对话。返回退出码。
 function M.run(argv)
   local args = need("cli.args")
@@ -1225,6 +1356,20 @@ function M.run(argv)
   if not ok_args then
     io.stderr:write(tostring(parsed), "\n")
     return 2
+  end
+
+  -- `-H=<dir>` 这种写法：宿主（host/main.rs）只认 `-H <dir>` 和 `--home=<dir>`，
+  -- 不认 `-H=dir`。内核这一侧把它当 `home` 收下了，于是"参数被接受了、home 却没
+  -- 变" —— 光标看起来正常、跑起来却是另一个 home（实测 `-H=$H config get` 读到的
+  -- 是真 home 的值）。这里不猜，直接说清哪边不支持（改宿主要编译，而这是纯提示）。
+  for _, token in ipairs(argv or {}) do
+    if token == "-H" then break end
+    if type(token) == "string" and token:sub(1, 3) == "-H=" then
+      io.stderr:write(("[warn] %s 这种写法宿主不认：home 没变（还是 %s）。\n")
+        :format(token, tostring(host.home)))
+      io.stderr:write("       请写成 -H <dir> 或 --home=<dir>（这两种宿主都收）\n")
+      break
+    end
   end
 
   -- `--new-session` 明确要新的一份时，忽略 `--session`。
@@ -1248,6 +1393,52 @@ function M.run(argv)
     return 0
   end
 
+  -- `--help` / `-h`：以前它被 args 收下、但没人读 —— 于是 `ngu --help` 没有命令、
+  -- 没有问题，直接掉进「开窗口」那条路，在没有桌面的环境里挂住（实测两个
+  -- `ngu.exe --help` 进程一直挂着）。这里把它真的打出来：谁在承诺就得谁兑现。
+  if parsed.flags and (parsed.flags.help or parsed.flags.h) then
+    print([[
+ngu —— 单个 exe 的 AI 对话 Agent（Rust 宿主 + Lua 5.5 内核 + 一个小界面）
+
+用法:
+  ngu                                  开窗口（双击启动那条路）
+  ngu --serve [地址]                    起服务：默认 127.0.0.1:8765
+      例: ngu --serve 0.0.0.0:8088
+  ngu --serve 127.0.0.1:8792 --session <id>   一个对话一个工作进程（工作进程自己用）
+  ngu --new-session -p "问题" [--json]   命令行跑一轮（--json 一行一个事件）
+  ngu --session <id> -p "问题"           往已有对话里继续
+  ngu --script <file.lua>               拿内核跑一个 Lua 探针（语法检查/调试）
+  ngu routes [--refresh]                看当前路由 + 拉 /models 清单
+  ngu doctor                            自检（home / 设置 / 包 / 网络）
+  ngu pack <子命令>                      看/改某段对话看得见哪些包
+  ngu config <子命令>                    看/改设置
+  ngu --window <url> [--port <n>]       只开窗口指向一个已经在跑的地址
+
+常用旗子:
+  --home <dir>        home 目录（会话/设置/包/索引都从它派生；默认 ~/.nguruvilu）
+  -m, --model <名>    换模型（覆盖设置）
+  --provider <id>     换供应商（见 routes / delegate_models）
+  --base-url <url>    换网关地址
+  --api-key <key>     换密钥（不要写进日志/仓库）
+  --packs all|none|<a,b>   这一段对话看得见哪些包
+  --reasoning_effort <max|high|medium|low>  思考强度
+  --cwd <dir>         换进程当前目录
+  --system <文本>     直接顶掉拼出来的系统提示词
+  --bare              不给包
+  --json              一行一个事件（给程序看的）
+  --quiet             少打日志
+  -v, --version       版本
+  -h, --help          这份帮助
+
+环境变量:
+  NGU_HOME            同 --home          NGU_LUA         内核目录（改内核不用重编）
+  NGU_MODEL / NGU_BASE_URL / NGU_PROVIDER   同对应旗子
+  NGU_API_KEY            没人指定 key 时兜底
+
+文档: README.md（用法/目录/架构）、AGENTS.md（改代码时要守的规矩）]])
+    return 0
+  end
+
   -- 设置相关。这两条必须排在窗口和 `-p` 之前：它们不跑对话，掉了进去就会
   -- 报"没有问题可答"，而那看起来像命令没写对，其实是没有实现。
   if parsed.command == "config" then
@@ -1267,6 +1458,29 @@ function M.run(argv)
   -- `routes`：看/拉模型清单（模型名一直在变，能问 /models 就别手输）。
   if parsed.command == "routes" then
     return need("cli.routes").run(parsed.positionals or {}, parsed.flags)
+  end
+
+  -- `sessions` / `stats`：`args.lua` 的 COMMANDS 表里一直有这两个名字，但这边没有
+  -- 任何分支 —— 于是 `ngu sessions` 掉进下面那条"没有命令"的判断里，再往下走到
+  -- `io.stdin:read("a")` 上**挂住**（实测 8 秒不动、什么都不打印）。既然表里承诺了
+  -- 这两个词，就得有一条路接住它；这里都只读现成的 `session.list`，不引入新逻辑。
+  if parsed.command == "sessions" then
+    return list_sessions(parsed.positionals or {})
+  end
+  if parsed.command == "stats" then
+    return stats_sessions()
+  end
+
+  -- `run`：`ngu run fix the bug` 就是 `ngu -p "fix the bug"`。这个词一直在 COMMANDS 里
+  -- 却没有分支 —— 于是它掉到底下那条把 prompt 交给 stdin 的路，打印一句
+  -- "没有问题可答"（实测）。位置参数拼成提示词之后，剩下的路和 `-p` 一模一样。
+  if parsed.command == "run" then
+    local words = parsed.positionals or {}
+    if #words == 0 then
+      io.stderr:write("用法：ngu run <问题…>      也可以 ngu -p \"问题\"\n")
+      return 2
+    end
+    parsed.flags.prompt = table.concat(words, " ")
   end
 
   -- `--serve` 是另一条路：不跑一轮对话，起服务让浏览器连上来。

@@ -33,6 +33,47 @@ fn is_https(url: &str) -> bool {
     url.get(..8).is_some_and(|head| head.eq_ignore_ascii_case("https://"))
 }
 
+/// 这个 URL 指向本机吗（loopback）。
+///
+/// 必须单独识别：系统代理是给"出网"用的，把 `127.0.0.1:8894` 的请求交给它是
+/// 双重错误 ——
+///
+///   1. 慢：开着 Clash（`ProxyEnable=1` / `ProxyServer=127.0.0.1:7897`）的机器上，
+///      实测一次对 127.0.0.1 的 `host.net.request` 平均 9.8 秒，直连 0.9 秒
+///      （同一个 URL 的 curl 是 0.2 秒）。而内核自己的回环调用 ——
+///      `/api/internal/changed`、`/api/prompt` 自唤醒、转发给工作进程 ——
+///      全是 loopback，全部踩中。
+///   2. 错：代理客户端对 loopback 目标常常直接 403 / 超时，于是"自己调自己"
+///      在装了代理客户端的机器上随机失败 —— 而那正是会话列表不刷新、
+///      自动回传不唤醒时看起来像"内核坏了"的那类现象。
+///
+/// 所以 loopback 永远直连：不管请求自带的、环境变量的还是系统代理。
+fn loopback(url: &str) -> bool {
+    let Some(rest) = url.split_once("://").map(|(_, rest)| rest) else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    // 去掉可能的 `user@` 前缀。
+    let host = authority.rsplit_once('@').map(|(_, host)| host).unwrap_or(authority);
+    // 去掉端口：`[::1]:8080` 要先看方括号，否则按冒号切会切坏。
+    let host = match host.strip_prefix('[') {
+        Some(inner) => inner.split(']').next().unwrap_or(inner),
+        None => host.split(':').next().unwrap_or(host),
+    };
+    let host = host.trim().to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".localhost") || host == "::1" {
+        return true;
+    }
+    // `127.` 前缀不够：`127.0.0.1.example.com` 也以它开头，那是别人家的域名。
+    // 按 IPv4 的四段来认，`127.1` 这种两段写法也收（浏览器与多数解析器都当它
+    // 是 127.0.0.0/8，而内核不会真的这么写）。
+    let octets: Vec<&str> = host.split('.').collect();
+    octets.len() >= 2
+        && octets.len() <= 4
+        && octets[0] == "127"
+        && octets.iter().skip(1).all(|part| part.parse::<u8>().is_ok())
+}
+
 /// `host:port` 还是 `http://host:port` 都收：注册表和环境变量两种写法都有人用，
 /// 而 reqwest 只认带 scheme 的那种。
 fn absolute(raw: &str) -> String {
@@ -62,6 +103,30 @@ fn system() -> Option<Chosen> {
     if !cfg!(windows) {
         return None;
     }
+    // 每次 `reg query` 是一次 CreateProcess + 起一个 conhost，实测两次约 500ms
+    // （装了这个 exe 的机器上"发一条消息"会撞 1~2 次非 loopback 请求）。
+    // 注册表不是热数据：用户的代理开关不会在两次请求之间变，缓存 5 秒足够。
+    // 走 `OnceLock<Mutex<..>>` 而不是 thread_local —— 请求跑在 tokio 的工作
+    // 线程上，thread_local 会让每个线程各读一遍。
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<Option<(std::time::Instant, Option<Chosen>)>>,
+    > = std::sync::OnceLock::new();
+    const TTL: Duration = Duration::from_secs(5);
+    if let Ok(guard) = CACHE.get_or_init(|| std::sync::Mutex::new(None)).lock() {
+        if let Some((at, chosen)) = guard.as_ref() {
+            if at.elapsed() < TTL {
+                return chosen.clone();
+            }
+        }
+    }
+    let chosen = system_uncached();
+    if let Ok(mut guard) = CACHE.get_or_init(|| std::sync::Mutex::new(None)).lock() {
+        *guard = Some((std::time::Instant::now(), chosen.clone()));
+    }
+    chosen
+}
+
+fn system_uncached() -> Option<Chosen> {
     let query = |name: &str| -> Option<String> {
         let output = std::process::Command::new("reg")
             .args([
@@ -103,6 +168,11 @@ fn system() -> Option<Chosen> {
 ///
 /// 优先级：请求自带（内核从设置里读出来、明确传下来的）> 环境变量 > 系统代理。
 pub fn resolve(request_proxy: Option<&str>, url: &str) -> Result<Option<Chosen>> {
+    // loopback 直连，连"请求自带"那一层都不用问：可以是内核从设置里读出来的
+    // 那个代理，但把本机地址交给代理永远是错的（见 `loopback()` 上面的注释）。
+    if loopback(url) {
+        return Ok(None);
+    }
     if let Some(raw) = request_proxy.map(str::trim).filter(|one| !one.is_empty()) {
         return Ok(Some(("设置", absolute(raw))));
     }
@@ -174,5 +244,27 @@ pub fn pick(request_proxy: Option<&str>, url: &str) -> Option<Proxy> {
             eprintln!("[net] {error:#}；这次直连");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// loopback 的识别只看 host，不看端口与路径：这几条覆盖内核真正会打的形状
+    /// （`http://127.0.0.1:8894/api/sessions`、`http://localhost:8765/`）以及
+    /// 几个不该被当成 loopback 的近似项（`127.0.0.1.example.com`）。
+    #[test]
+    fn loopback_is_only_the_local_host() {
+        assert!(loopback("http://127.0.0.1:8894/api/sessions"));
+        assert!(loopback("http://127.0.0.1/"));
+        assert!(loopback("http://localhost:8765/x"));
+        assert!(loopback("http://LOCALHOST/x"));
+        assert!(loopback("http://[::1]:8080/x"));
+        assert!(loopback("http://127.1:80/x"));
+        assert!(!loopback("https://api.deepseek.com/v1/chat"));
+        assert!(!loopback("http://127.0.0.1.example.com/x"));
+        assert!(!loopback("http://example.com/127.0.0.1"));
+        assert!(!loopback("not a url"));
     }
 }

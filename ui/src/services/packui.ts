@@ -19,7 +19,7 @@ import { base } from '../services/api'
 // 整块重写），一个包的 JS 抛错会把整个界面拖下水。iframe 把这两件事都关在门外，
 // 代价只是跨窗口要 `postMessage`。
 
-import { register } from './slots';
+import { register, unregister } from './slots';
 
 interface PackUi {
   id: string;
@@ -39,14 +39,25 @@ const baseOf = (pack: PackUi): string =>
 
 /** 加一张样式表。同一个包重复加载会被记住，不会叠两份。 */
 function addStylesheet(pack: PackUi): void {
+  if (stylesheets().some((link) => link.dataset.nguPack === pack.id)) return;
   const href = `${baseOf(pack)}/theme.css`;
-  if (document.querySelector(`link[data-ngu-pack="${pack.id}"]`) !== null) return;
   const link = document.createElement('link');
   link.rel = 'stylesheet';
   link.href = href;
   link.dataset.nguPack = pack.id;
   link.onerror = () => console.warn(`[ngu] 包的样式加载失败：${href}`);
   document.head.appendChild(link);
+}
+
+/**
+ * 已经加进 <head> 的包样式表。
+ *
+ * 不写 `querySelector('link[data-ngu-pack="…"]')`：包名是磁盘上来的字符串，
+ * 里面有引号或括号就会把选择器拼坏（要么匹配不到，要么匹配到别人的）。逐个比
+ * `dataset` 就没有这一层，而且"是谁的"这个判据和写进去时是同一个字段。
+ */
+function stylesheets(): HTMLLinkElement[] {
+  return Array.from(document.head.querySelectorAll<HTMLLinkElement>('link[data-ngu-pack]'));
 }
 
 /** 右栏面板：一个 iframe，隔离样式和脚本。 */
@@ -67,6 +78,32 @@ function addPanel(pack: PackUi): void {
 }
 
 /**
+ * 撤掉已经不在清单里的包。
+ *
+ * 停用一个包（设置页的启停 / 磁盘上删了）之后，它的样式表、插槽贡献、右栏面板
+ * 都还留在页面上 —— 因为 `loaded` 只记"装过"，没有任何地方做过"卸下"。结果是
+ * 用户点了"停用"、界面一个像素都没变，刷新才生效。
+ *
+ * 判据是清单本身：清单是磁盘的真相（`cli.main.publish_packs` 在那儿看三件文件），
+ * 不在清单里就是不该在页面上。只在清单读成功时才做这件事 —— 读不到时保持现状，
+ * 那才是"后端一时答不上来"而不是"包全没了"。
+ */
+function reconcile(present: Set<string>): number {
+  let dropped = 0;
+  for (const id of Array.from(loaded)) {
+    if (present.has(id)) continue;
+    loaded.delete(id);
+    unregister(`pack:${id}`);
+    for (const link of stylesheets()) {
+      // 只拿掉这个包自己那张：别的包的样式不该跟着掉，所以按 dataset 精确比。
+      if (link.dataset.nguPack === id) link.remove();
+    }
+    dropped += 1;
+  }
+  return dropped;
+}
+
+/**
  * 读一次包清单并把它们装上。返回装上去了几个包。
  *
  * 失败一律吞掉并打日志：包带坏了界面不该让整个页面打不开 —— 但也不能静默，
@@ -83,6 +120,10 @@ export async function loadPackUi(): Promise<number> {
     console.warn('[ngu] 读不到包清单，界面按原生样式跑', e);
     return 0;
   }
+
+  // 清单读到了：先把已经下线的包卸掉，再装新的。顺序不能反 —— 反了的话同一个
+  // 包里被"卸下又装上"会多叠一份样式/一次注册。
+  reconcile(new Set(packs.map((pack) => pack?.id).filter((id): id is string => typeof id === 'string')));
 
   let count = 0;
   for (const pack of packs) {

@@ -13,7 +13,11 @@ pub use stream::stream;
 use anyhow::Result;
 use mlua::{Lua, Table};
 
-type Outcome<T> = std::result::Result<T, String>;
+// 这里以前有一条 `type Outcome<T> = Result<T, String>`：`host.net` 的三个入口
+// 都不返回它 —— `request`/`stream` 把 anyhow 的错转成一句 String 直接回给 Lua
+// （`nil, err` 是 mlua 对 `Result::Err` 的约定，见 `net/mod.rs` 的 `message`），
+// `download` 回的是表。`fs`/`proc` 各自留一份是因为那边真的按两值返回；
+// 照抄到这里只会多一份没人用的别名。
 
 fn message(error: anyhow::Error) -> String {
     format!("{error:#}")

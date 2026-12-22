@@ -66,8 +66,37 @@ try {
   document.documentElement.dataset.theme = 'light';
 }
 
+// 启动期错误（挂载前这一段）要留下一句人话，而不是白屏。
+//
+// index.html 里已经有一层 window.onerror / unhandledrejection 兜底，但它只认得
+// `#ngu-boot` 那个占位节点 —— 一旦 createRoot 挂上去，占位被清掉，它就不再动界面。
+// 所以这里补的是"挂载这一步自己抛了"这类错：DOM 里没有 #root（dist 与 html 不配套）、
+// 或者 render 立刻抛。挂上之后运行期的错照旧走 React 的边界 / console，不在这里吞。
+function bail(what: string, error: unknown): void {
+  const text = error instanceof Error ? error.message : String(error);
+  console.error(`[boot] ${what}`, error);
+  const host = document.getElementById('root') ?? document.body;
+  host.textContent = '';
+  const box = document.createElement('div');
+  box.setAttribute('role', 'alert');
+  box.style.cssText = [
+    'padding:24px', 'font:13px/1.7 system-ui,sans-serif', 'white-space:pre-wrap',
+    'word-break:break-word', 'color:var(--danger,#d33a3a)',
+  ].join(';');
+  box.textContent = `${what}：${text}\n\n刷新一次；若一直如此，多半是界面文件与内核版本不配套`
+    + `（重新构建 ui/dist，或删掉 exe 旁边的 ui/ 让它用内嵌那份）。`;
+  host.appendChild(box);
+}
+
 const root = document.getElementById('root');
 if (root === null) {
-  throw new Error('index.html 里没有 #root');
+  // 以前这里直接 throw：页面上什么都没有，用户只看到白屏 + 控制台里一行
+  // "index.html 里没有 #root"，而那句提示恰恰不在页面上。
+  bail('index.html 里没有 #root', new Error('界面没地方挂载'));
+} else {
+  try {
+    createRoot(root).render(<App />);
+  } catch (error) {
+    bail('界面挂载失败', error);
+  }
 }
-createRoot(root).render(<App />);

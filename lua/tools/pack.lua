@@ -23,6 +23,18 @@ local function trim(text)
   return (tostring(text or ""):gsub("^%s+", ""):gsub("%s+$", ""))
 end
 
+-- 失败必须是一张带 ok=false 的表，不是一句字符串：注册表把"纯字符串"当成成功
+-- （`registry.lua` 的 shape：字符串 = 正文，ok 缺省为 true），于是模型看到的
+-- 是一条 ok=true 的 tool_result —— 它不知道自己没办成事，而 UI 上还打 ✅。
+-- 同样是"返回一句话"，形状差一个 ok 字段，语义就反了。
+local function fail(text)
+  return { ok = false, text = text }
+end
+
+local function done(text)
+  return { ok = true, text = text }
+end
+
 local function module(name)
   local found = package.loaded[name]
   if type(found) == "table" then return found end
@@ -106,8 +118,8 @@ end
 
 --- `pack` 工具的处理函数。参数 `{action, name}`。
 ---
---- 永远返回字符串，从不抛错：工具炸掉会变成一条模型看不懂的 tool_result，而它
---- 需要的是"为什么没成"。
+--- 从不抛错（顶层 pcall 兜住）：工具炸掉会变成一条模型看不懂的 tool_result，而它
+--- 需要的是"为什么没成"。成功/失败由返回表里的 `ok` 说清楚（见上面 fail/done）。
 function M.pack(args)
   args = type(args) == "table" and args or {}
   local action = trim(args.action or "list"):lower()
@@ -115,18 +127,25 @@ function M.pack(args)
   local id = session()
 
   if action == "list" or action == "ls" then
-    return list(id)
+    return done(list(id))
   end
   if action == "load" or action == "install" then
-    local ok, text = pcall(load, name, id)
-    return ok and text or ("装包时抛错：" .. tostring(text))
+    local ok, text, why = pcall(load, name, id)
+    if not ok then return fail("装包时抛错：" .. tostring(text)) end
+    -- load 的第二种失败是 `return nil, "为什么"`（没加载 pack.load 之类）。
+    if text == nil then return fail("装包失败：" .. tostring(why or "没有原因")) end
+    return done(text)
   end
   if action == "unload" or action == "disable" then
-    local ok, text = pcall(unload, name, id)
-    if ok and text == nil then return "撤包失败" end
-    return ok and tostring(text) or ("撤包时抛错：" .. tostring(text))
+    -- 缺 name 是最常见的误用（schema 只把 action 标成必填）：说清楚缺的是哪个参数，
+    -- 模型下一轮就能自己补上。
+    if name == "" then return fail("撤包要带 name：pack { action = \"unload\", name = \"包名\" }") end
+    local ok, text, why = pcall(unload, name, id)
+    if not ok then return fail("撤包时抛错：" .. tostring(text)) end
+    if text == nil then return fail("撤包失败：" .. tostring(why or "没有原因")) end
+    return done(text)
   end
-  return ("认不出 action %q（可用：list / load / unload）"):format(action)
+  return fail(("认不出 action %q（可用：list / load / unload）"):format(action))
 end
 
 return M

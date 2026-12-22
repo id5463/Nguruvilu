@@ -259,6 +259,11 @@ end
 ---
 --- 步骤按 stage 的声明顺序排列，stage 内部再按 `order` 排；`stages` 缺省是空的
 --- （纯外观包只有 `look.json`，清单写 `stages: []`）。
+---
+--- 最后再过一遍 `after` / `before`：那是跨条目的依赖，比 `order`（同级排序）强。
+--- 以前 `respect_dependencies` 写好了却**没有任何调用方**，于是清单里的 `after`
+--- 只是被抄进 step、完全不影响装载顺序——作者写了依赖、装出来不是那个顺序，
+--- 而没有任何地方报错。成环会在这一步当场报错（见那个函数的注释）。
 function M.plan(manifest)
   if type(manifest) ~= "table" then
     fail("manifest", " 必须是表")
@@ -278,7 +283,7 @@ function M.plan(manifest)
     end
     plan_stage(stage, at, defaults, seen, steps)
   end
-  return steps
+  return respect_dependencies(steps, "stages")
 end
 
 return M

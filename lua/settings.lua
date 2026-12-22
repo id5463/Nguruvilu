@@ -241,12 +241,76 @@ end
 --- 顶层的 `[1,2]`、`"x"`、`42` 都是合法 JSON 却不是设置，收进来的后果是
 --- `write` 往一张数组形状的表上挂键，编码回去变成一个谁都没见过的文件。所以
 --- 这里就拒掉，"顶层不是对象"这个说法和报错文案一致。
+---
+--- 判据看**第一个非空白字节是不是 `{`**，而不是 `decoded[1] ~= nil`：空数组 `[]`
+--- 解码出来是一张 `#==0` 的表，`decoded[1]` 是 nil，于是"顶层是数组"这条检查对
+--- `[]` 放行 —— 而它带着数组标记，后面一次 write 会把整份设置编码回 `[]`（实测）。
 local function parse(text)
-  local decoded, err = host.json_decode(text)
-  if type(decoded) ~= "table" or decoded[1] ~= nil then
-    return nil, err or "顶层不是对象"
+  local body = tostring(text or ""):gsub("^\239\187\191", "")
+  -- **必须 pcall**：宿主的 json_decode 出错时是 error()（还带整段栈回溯），不是
+  -- 返回 nil, err。直接调的话下面那句 `if not decoded` 永远走不到 —— 用户拿到的
+  -- 是 `runtime error: EOF while parsing…` 加一串 Lua 栈，看不出是哪个文件、哪一行。
+  local called, decoded, err = pcall(host.json_decode, body)
+  if not called then
+    -- pcall 的第一个返回值就是错误文本本身（含栈回溯），只要第一行。
+    local first = tostring(decoded):match("^(.-)\n")
+    return nil, first or tostring(decoded)
+  end
+  if type(decoded) ~= "table" then return nil, err or "顶层不是对象" end
+  -- 空数组 `[]` 解出来也是一张 #==0 的表：判形状看第一个非空白字节，不看 `decoded[1]`
+  -- （后者对 `[]` 是 nil，于是"顶层是数组"这条检查对它放行 —— 而它带着宿主的数组
+  -- 标记，后面一次 write 会把整份设置编码回 `[]`，实测）。
+  if not body:match("^%s*{") then
+    return nil, "顶层是 " .. (body:match("^%s*(%S)") or "?")
+      .. "，设置文件必须是一个 JSON 对象（最外层是 { }）"
   end
   return decoded
+end
+
+-- 解码器的原话是英文、而且只说"某行某列"。用户要能一眼看出**是哪个文件、哪一行、
+-- 怎么救** —— 真正贵的不是报错，是用户以为改不了于是删掉重写（那会赔掉 api_key、
+-- model、网络参数）。所以这里把最常见的几种翻成人话，并明说"文件原样没动"。
+local KINDS = {
+  { "EOF while parsing", "文件在这里就断了（多半是最后一个括号或引号没写完，或者写盘时被中断）" },
+  { "expected value", "这里需要一个值（多了一个逗号，或该写值的地方空着）" },
+  { "key must be a string", "对象的键必须是带引号的字符串" },
+  { "trailing comma", "多了一个尾逗号" },
+  { "expected `:`", "键后面缺冒号" },
+  { "expected `,`", "两个键之间缺逗号" },
+  { "trailing characters", "JSON 结束了后面还有多余内容" },
+  { "control character", "字符串里有没转义的控制字符（比如真换行）" },
+  { "invalid type", "值类型不对" },
+  { "invalid escape", "字符串里的反斜杠转义写得不对（\\ 要写成 \\\\）" },
+}
+
+--- 一行看不懂的 JSON 错误 → 一段能照着改的说明。返回多行字符串。
+local function explain(path, why, kind)
+  local raw = tostring(why or "")
+  local line = raw:match("at line (%d+)")
+  local column = raw:match("at line %d+ column (%d+)")
+  local lines = { ("%s：%s"):format(kind or "设置文件不是合法的 JSON", path) }
+  if line then
+    lines[#lines + 1] = ("  位置：第 %s 行%s"):format(line, column and (" 第 " .. column .. " 列") or "")
+  end
+  for _, row in ipairs(KINDS) do
+    if raw:find(row[1], 1, true) then
+      lines[#lines + 1] = "  看起来：" .. row[2]
+      break
+    end
+  end
+  lines[#lines + 1] = "  原话：" .. raw
+  lines[#lines + 1] = "  文件原样没动（内核没有覆盖它，也没有清空它）。"
+  lines[#lines + 1] = "  怎么救：改好上面那一处；或者把它改名成 settings.json.bak，内核会按默认值起来，"
+  lines[#lines + 1] = "          改好之后再改回来（改回来还能用，键一个都没丢）。"
+  return table.concat(lines, "\n")
+end
+
+--- 把一个设置文件的错误翻译成人话（给 pcall 了 `load` 的调用方用）。
+---
+--- `load` 抛的错已经带了这些内容，但调用方（doctor/routes/config）要把它和别的
+--- 自检项一起印，所以这里另出一个入口：以后改了文案只有一处要改。
+function M.explain(path, why)
+  return explain(path or M.path(), why)
 end
 
 -- 按 LOW → HIGH 的顺序叠出合并结果。优先级只写在这一行里：改了顺序就是改了
@@ -313,9 +377,19 @@ function M.set_credential(provider, key)
 end
 
 --- 某个会话自己的设置覆盖（sessions/<id>/settings.json）。没有就是空表。
+--- `sessions/<id>/settings.json` 的路径。id 拼进路径前要拦分隔符和 `..`：
+--- 调用方会拿会话名/短号（子代理的 `name`、命令行的 `--session`）来拼，
+--- 不拦就成了"读任意目录的 settings.json"。拒绝时返回 nil，调用方当"没有覆盖"。
+local function session_settings_path(session)
+  if type(session) ~= "string" or session == "" then return nil end
+  if session:find("[/\\]") or session:find("%.%.") then return nil end
+  return (home or ".") .. "/sessions/" .. session .. "/settings.json"
+end
+
 function M.session_overlay(session)
-  if type(session) ~= "string" or session == "" then return {} end
-  local text = host.fs.read((home or ".") .. "/sessions/" .. session .. "/settings.json")
+  local path = session_settings_path(session)
+  if path == nil then return {} end
+  local text = host.fs.read(path)
   if type(text) ~= "string" then return {} end
   local ok, decoded = pcall(host.json_decode, text:gsub("^\239\187\191", ""))
   if not ok or type(decoded) ~= "table" then return {} end
@@ -350,8 +424,9 @@ function M.route(session)
 
   -- 1. 会话覆盖
   local from_session = {}
-  if type(session) == "string" and session ~= "" then
-    local text = host.fs.read((home or ".") .. "/sessions/" .. session .. "/settings.json")
+  local overlay_path = session_settings_path(session)
+  if overlay_path ~= nil then
+    local text = host.fs.read(overlay_path)
     if type(text) == "string" then
       local ok, decoded = pcall(host.json_decode, text:gsub("^\239\187\191", ""))
       if ok and type(decoded) == "table" then from_session = decoded end
@@ -473,14 +548,16 @@ function M.load(home_dir, options)
   if text then
     local decoded, decode_err = parse(text)
     if not decoded then
-      error(("settings.load: %s 不是合法的设置（%s），文件原样没动")
-        :format(path, tostring(decode_err)), 2)
+      -- 报的是**一段能照着改的话**，不是一个英文栈：调用方（doctor/routes/config）
+      -- 都是直接把它印给用户的。`%s` 不在了，因为 path 已经在 explain 里。
+      error(explain(path, decode_err), 2)
     end
     loaded = decoded
   elseif host.fs.exists(path) then
     -- 有文件却读不出来是权限或句柄问题，不是第一次运行。悄悄当空的处理方式会
     -- 让下一次 write 用一份空表覆盖它。
-    error(("settings.load: 读不了 %s：%s"):format(path, tostring(read_err)), 2)
+    error(("settings.load: 读不了 %s：%s（file 还在，没有被清空；查一下权限/占用）")
+      :format(path, tostring(read_err)), 2)
   end
 
   file = loaded

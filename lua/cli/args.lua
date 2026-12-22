@@ -10,7 +10,7 @@
 local M = {}
 
 local COMMANDS = {
-  "run", "sessions", "stats", "config", "pack", "routes", "doctor",
+  "run", "sessions", "stats", "version", "config", "pack", "routes", "doctor",
 }
 
 local IS_COMMAND = {}
@@ -51,9 +51,13 @@ local BOOL = {
   -- 里，缺值时由 cli.main 补默认值。
 }
 
+-- `H = "home"` 与宿主的 `host/main.rs` 对齐：那边 `-H` 和 `--home` 一样收（它在
+-- 起内核之前就要定下 home），而内核只认 `--home`，于是 `-H` 先被 Rust 收下、
+-- 又被 Lua 拒掉成"未知短旗子 -H"——两处判据分裂，用户看不出哪边说了算。
+-- 这里把 `-H` 也登记上，两边对同一个命令行得出同一个答案。
 local SHORT = {
   p = "prompt", m = "model", s = "session", q = "quiet",
-  o = "out", v = "version", h = "help",
+  o = "out", v = "version", h = "help", H = "home",
 }
 
 local function fail(fmt, ...)

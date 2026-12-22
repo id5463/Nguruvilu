@@ -33,27 +33,47 @@ const EMBEDDED_CSS = `
   html[data-embedded] .nv-layout { grid-template-columns: minmax(0,1fr); grid-template-areas: "bar" "main"; }
   html[data-embedded] .nv-sidebar, html[data-embedded] .nv-details { display: none; }
   html[data-embedded] .nv-bar .nv-toggle { display: none; }
-  html[data-embedded] .nv-main { padding: 0 var(--ngu-side-pad, 190px); }
-  /* 窄屏（手机）：两块面板是 fixed 覆盖层、走廊按 380px 算 —— 390px 的屏上正文宽 10px，
-     面板还盖在上面（实测手机截图：只看得见「子代理 / 轨迹」两列，对话看不见）。
-     这里把面板收起、走廊清零，正文占满。 */
+  /* 走廊按边算，左右各一份。
+     以前这里只有一条 \`padding: 0 var(--ngu-side-pad,190px)\`，而 --ngu-side-pad 是
+     **两块面板加起来**的宽度（190+190=380）—— padding 一写就是左右各 380，共 760px。
+     1200px 的窗口里正文只剩 440px、1000px 里只剩 240px，长行被折成一两个字一行；
+     900px 以下靠下面的媒体查询救，所以只有"中等宽度"看着最惨。 */
+  html[data-embedded] .nv-main {
+    padding-left: var(--ngu-pad-left, 190px);
+    padding-right: var(--ngu-pad-right, 190px);
+  }
+  /* 面板的**盒子**用类名而不是 inline display:flex：inline 的优先级比任何样式表都高，
+     于是下面那条窄屏规则只能靠 !important 硬压。改成类名后，窄屏就是一条普通规则。 */
+  html[data-embedded] .nv-panel { display: flex; flex-direction: column; }
+  /* 窄屏（手机/窄窗）：面板本来按 172px（展开）压在正文上，面板加走廊比屏幕还宽 ——
+     实测手机截图只剩「子代理 / 轨迹」两列、对话看不见。以前这里直接
+     display: none（以前）：手机上就再也打不开子代理与工具轨迹（没有替代入口）。
+     改成跟桌面收起态一样的**竖轨**：窄屏下宽 30px、永远在（点它展开成 172px 浮层，
+     点 ⟨ 收起）。正文走廊按 40px 计，390px 屏上正文仍有约 310px。 */
   @media (max-width: 900px) {
-    html[data-embedded] .nv-panel { display: none !important; } /* 面板是 inline style display:flex，必须 !important 才按得住 */
-    html[data-embedded] .nv-main { padding: 0 10px; }
-    html[data-embedded] .nv-main-inner { max-width: 100%; }
+    html[data-embedded] .nv-panel { width: 30px !important; top: 52px !important; bottom: 70px !important; }
+    html[data-embedded] .nv-panel[data-open="1"] { width: 172px !important; z-index: 30; box-shadow: 0 6px 24px rgba(0,0,0,.18); }
+    html[data-embedded] .nv-main { padding-left: 40px; padding-right: 40px; }
     html[data-embedded] .nv-bar { padding: 0 10px; }
     html[data-embedded] .nv-bar .nv-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    html[data-embedded] .nv-bar .nv-crumb { flex: 1 1 auto; min-width: 0; }
   }
 `;
 // 面板盒子：左右由位置定，宽由开合定。**整块**是一个 flex 纵向容器 ——
 // 展开时是 头 + 内容；收起时只有一条竖轨（整条可点）。
+// 这里不写 display：见 EMBEDDED_CSS 里 .nv-panel 那段（inline 样式压不住媒体查询）。
+// 展开宽 188 而不是 172：172 里扣掉 2px 边框 + 16px 内边距只剩 154，而一行要装
+// 「图标 + 名字 + 状态」—— 名字是长英文 id，状态是中文短语，两样在 154px 里挤不下
+// （实测：状态被折成「已停/（没退/出码）」三行竖排）。188 给出 170 的可用宽度，
+// 再把状态写成短的（长解释放 title），两边就都放得下了。
+const PANEL_W_OPEN = 188;
+const PANEL_W_RAIL = 34;
 const panelBox = (side: 'left' | 'right', open: boolean): CSSProperties => ({
   position: 'fixed',
   top: 52,
   bottom: 70,
   [side]: 10,
-  width: open ? 172 : 34,
-  display: 'flex',
+  width: open ? PANEL_W_OPEN : PANEL_W_RAIL,
   flexDirection: 'column',
   overflow: 'hidden',
   border: '1px solid var(--border,#e4e4e7)',
@@ -61,43 +81,72 @@ const panelBox = (side: 'left' | 'right', open: boolean): CSSProperties => ({
   background: 'color-mix(in srgb, var(--bg,#fff) 92%, transparent)',
   zIndex: 5,
 } as CSSProperties);
-const PANEL: Record<string, React.CSSProperties> = {
+// 面板内部的那几格样式。用 `satisfies` 而不是 `Record<string, CSSProperties>`：
+// 后者允许任意键名，写了不存在的键编译期一声不响、渲染时就是 undefined ——
+// `PANEL.name` / `PANEL.meta` / `PANEL.empty` 三格以前正是这样丢的：长名字不截断、
+// 状态不灰、空态没留白。
+const PANEL = {
   head: { display: 'flex', alignItems: 'center', gap: 6, padding: '6px 8px',
           borderBottom: '1px solid var(--border,#e4e4e7)', fontSize: 12, fontWeight: 600,
           color: 'var(--fg,#18181b)', flex: 'none' },
   fold: { border: 'none', background: 'transparent', cursor: 'pointer', padding: '0 2px',
           color: 'var(--muted,#6b7280)', fontSize: 13, lineHeight: 1, marginLeft: 'auto' },
   body: { flex: 1, minHeight: 0, overflowY: 'auto', padding: '6px 8px' },
+  empty: { color: 'var(--muted,#6b7280)', fontSize: 12, lineHeight: 1.6, padding: '4px 2px' },
   rail: { flex: 1, width: '100%', border: 'none', background: 'transparent', cursor: 'pointer',
           display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'flex-start',
           gap: 6, padding: '10px 0', color: 'var(--fg,#18181b)', font: 'inherit' },
   railText: { writingMode: 'vertical-rl', fontSize: 12, letterSpacing: '.08em' },
   railBadge: { fontSize: 11, color: 'var(--muted,#6b7280)' },
-  rowBtn: { display: 'flex', gap: 6, alignItems: 'baseline', width: '100%', padding: '2px 0',
+  // alignItems: center（原来是 baseline）：这一行现在固定单行、状态不折，
+  // 图标是圆点/叉/勾，跟中文名字用基线对齐会把圆点顶到文字上方。
+  rowBtn: { display: 'flex', gap: 6, alignItems: 'center', width: '100%', minWidth: 0, padding: '3px 0',
             border: 'none', background: 'transparent', cursor: 'pointer', font: 'inherit',
             color: 'var(--fg,#18181b)', textAlign: 'left' },
+  // 名字占了剩余宽度：minWidth:0 + ellipsis 才能在窄面板里收住
+  // （flex 子项的 min-width 默认是内容宽，不写这行长工具名会把整行撑出去）。
+  // minWidth: 48 是下限：长英文 id 挤到最后至少要留下半截可认（48px ≈ 4~5 个中文字宽），
+  // 否则名字被压没了，这一行看起来就只剩状态，反而不知道是哪只子代理。
+  name: { flex: '1 1 auto', minWidth: 48, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+  // flex:none + nowrap：状态这一格**不许**参与收缩也不许折行 —— 少了这两条，
+  // 长名字会把状态挤成「已停/（没退/出码）」的竖排（视觉 QA 缺陷 6）。
+  meta: { flex: 'none', fontSize: 11, color: 'var(--muted,#6b7280)',
+          fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' },
   detail: { margin: '2px 0 6px 10px', padding: '4px 6px', borderLeft: '2px solid var(--border,#e4e4e7)' },
   kv: { color: 'var(--muted,#6b7280)', fontSize: 11, marginTop: 2 },
   pre: { margin: '2px 0 4px', padding: 6, borderRadius: 6, background: 'var(--code-bg,#f5f6f8)',
          fontSize: 11, lineHeight: 1.45, maxHeight: 260, overflow: 'auto', whiteSpace: 'pre-wrap',
          wordBreak: 'break-word' },
-};
-const S: Record<'banner' | 'error' | 'composer' | 'build' | 'tools' | 'gear' | 'action', CSSProperties> = {
+} satisfies Record<string, CSSProperties>;
+const S: Record<'banner' | 'error' | 'errorWrap' | 'composer' | 'build' | 'tools' | 'gear' | 'action', CSSProperties> = {
+  // 断线提示：以前是 code-bg 上一行灰字，颜色和"普通信息条"一样，看着像装饰。
+  // 断线是"你现在说的话可能发不出去"的级别，得有颜色；用 danger 的 12% 淡底 + danger 字，
+  // 仍然全部走主题变量，切主题跟着走。
   banner: {
-    flex: 'none', padding: '6px 16px', fontSize: 12.5, textAlign: 'center', color: 'var(--muted,#6b7280)',
-    borderBottom: '1px solid var(--border,#e3e6ea)', background: 'var(--code-bg,#f5f6f8)',
+    flex: 'none', padding: '6px 16px', fontSize: 12.5, textAlign: 'center',
+    color: 'var(--danger,#c62f2f)',
+    background: 'color-mix(in srgb, var(--danger,#c62f2f) 12%, transparent)',
+    borderBottom: '1px solid color-mix(in srgb, var(--danger,#c62f2f) 35%, transparent)',
   },
+  // 错误条和输入框同宽同留白：它是"这一轮怎么失败了"，要和正文列对齐，
+  // 否则在 390px 的屏上它左右顶到边、正文却有 16px 缩进，看着像另一个东西。
+  errorWrap: { ...COLUMN, flex: 'none', padding: '0 16px' },
   error: {
-    ...COLUMN, flex: 'none', margin: '0 auto 8px', padding: '8px 12px', fontSize: 13, lineHeight: 1.6,
-    whiteSpace: 'pre-wrap', borderRadius: 8, color: 'var(--danger,#d33a3a)', border: '1px solid var(--danger,#d33a3a)',
+    margin: '0 0 8px', padding: '8px 12px', fontSize: 13, lineHeight: 1.6,
+    whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', boxSizing: 'border-box',
+    borderRadius: 8, color: 'var(--danger,#c62f2f)',
+    border: '1px solid color-mix(in srgb, var(--danger,#c62f2f) 45%, transparent)',
+    background: 'color-mix(in srgb, var(--danger,#c62f2f) 8%, transparent)',
   },
   composer: { flexShrink: 0, ...COLUMN, flex: 'none', padding: '0 16px 16px' },
   // 侧栏最底下那一行小字：这一份是谁、什么时候编的、home 在哪。
   tools: { flex: 'none', padding: '10px 12px 4px', display: 'flex', gap: 6 },
+  // 顶栏按钮：muted 色在浅色主题里对 --bg 只有 4.5:1，字号又是 12px，
+  // 加上"设置"是个要人找得到的东西 —— 用正文色 + hover 才亮，才看得见它是可点的。
   action: {
     display: 'inline-flex', alignItems: 'center', gap: 5, padding: '4px 10px',
-    fontSize: 12, borderRadius: 8, cursor: 'pointer',
-    border: '1px solid var(--border,#e3e6ea)', background: 'transparent', color: 'var(--muted,#6b7280)',
+    fontSize: 12, borderRadius: 8, cursor: 'pointer', whiteSpace: 'nowrap',
+    border: '1px solid var(--border,#e3e6ea)', background: 'transparent', color: 'var(--fg,#1a1c1f)',
   },
   gear: {
     padding: '4px 10px', fontSize: 12, borderRadius: 8, cursor: 'pointer',
@@ -210,14 +259,66 @@ export function App() {
   //   · 左右各开一个面板：左边子代理，右边轨迹
   // 两个侧边面板的开合（记住选择，重开还是那样）。收起就是一条窄轨 —— dsh 的侧栏也是
   // 折叠成 56px 轨道的做法。
-  const [leftOpen, setLeftOpen] = useState(() => localStorage.getItem('ngu.panel.left') !== '0');
-  const [rightOpen, setRightOpen] = useState(() => localStorage.getItem('ngu.panel.right') !== '0');
+  // 读 localStorage 会抛（隐私模式 / 被策略禁掉）：以前这一抛直接把整个 App 渲染炸了，
+  // 页面白屏。存得住就记住，存不住就用默认（全展开）。
+  const [leftOpen, setLeftOpen] = useState(() => {
+    try { return localStorage.getItem('ngu.panel.left') !== '0'; } catch { return true; }
+  });
+  const [rightOpen, setRightOpen] = useState(() => {
+    try { return localStorage.getItem('ngu.panel.right') !== '0'; } catch { return true; }
+  });
+  // 窄屏（≤900px）的展开态是**另一份**，不复用上面那两个持久化的桌面态。
+  //
+  // 为什么必须分开：上面两个是"桌面习惯"，存进 localStorage 就是 1/1。窄屏下
+  // 一旦也按它渲染，两块 172px 的浮层在 390px 的屏上互相盖住还压着正文
+  // （真 Chrome 实测：两块都 width:172、都在屏内 —— 对话整个看不见）。
+  // 窄屏的语义应该是：默认只有 30px 竖轨，点哪边就展开哪边，同一时刻只开一个。
+  const [narrowOpen, setNarrowOpen] = useState<'left' | 'right' | null>(null);
+  const [narrow, setNarrow] = useState(() => typeof window !== 'undefined'
+    && typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 900px)').matches);
   useEffect(() => {
-    localStorage.setItem('ngu.panel.left', leftOpen ? '1' : '0');
-    localStorage.setItem('ngu.panel.right', rightOpen ? '1' : '0');
-    const pad = (leftOpen ? 190 : 40) + (rightOpen ? 190 : 40);
-    document.documentElement.style.setProperty('--ngu-side-pad', `${pad}px`);
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return undefined;
+    const mq = window.matchMedia('(max-width: 900px)');
+    const sync = () => setNarrow(mq.matches);
+    sync();
+    // addEventListener('change') 在老 Safari 上没有 —— 有 addListener 就用它。
+    if (typeof mq.addEventListener === 'function') { mq.addEventListener('change', sync); return () => mq.removeEventListener('change', sync); }
+    mq.addListener(sync);
+    return () => mq.removeListener(sync);
+  }, []);
+  // 窄屏切到宽屏时把浮层收掉，免得浮层的开合带到桌面上变成"两边都开着"
+  useEffect(() => { if (!narrow) setNarrowOpen(null); }, [narrow]);
+  // 浮层开着时空格/Esc 要能退出去（手机上只有一个浮层盖着，没别的出口）
+  useEffect(() => {
+    if (narrowOpen === null) return undefined;
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setNarrowOpen(null); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [narrowOpen]);
+  useEffect(() => {
+    try {
+      localStorage.setItem('ngu.panel.left', leftOpen ? '1' : '0');
+      localStorage.setItem('ngu.panel.right', rightOpen ? '1' : '0');
+    } catch { /* 存不了就这次会话算数，别把界面带崩 */ }
+    // 每条走廊 = 面板宽 + 面板自己离边 10px + 与正文之间再留 10px。
+    // 以前写死 190/40 且左右共用一个变量，见 EMBEDDED_CSS 里的说明。
+    const root = document.documentElement.style;
+    root.setProperty('--ngu-pad-left', `${(leftOpen ? PANEL_W_OPEN : PANEL_W_RAIL) + 20}px`);
+    root.setProperty('--ngu-pad-right', `${(rightOpen ? PANEL_W_OPEN : PANEL_W_RAIL) + 20}px`);
   }, [leftOpen, rightOpen]);
+  // 真正渲染用的开合：窄屏只看 narrowOpen（同一时刻最多一个），宽屏看各自持久化的态。
+  const leftShown = narrow ? narrowOpen === 'left' : leftOpen;
+  const rightShown = narrow ? narrowOpen === 'right' : rightOpen;
+  // 同一个按钮在两种宽度下的动作不同：窄屏是"开这个浮层（顺手关另一个）"，
+  // 宽屏是"折叠/展开这一栏"（持久化）。
+  const toggleLeft = useCallback(() => {
+    if (narrow) setNarrowOpen((cur) => (cur === 'left' ? null : 'left'));
+    else setLeftOpen((v) => !v);
+  }, [narrow]);
+  const toggleRight = useCallback(() => {
+    if (narrow) setNarrowOpen((cur) => (cur === 'right' ? null : 'right'));
+    else setRightOpen((v) => !v);
+  }, [narrow]);
   const embedded = typeof location !== 'undefined' && location.pathname.startsWith('/c/');
   useEffect(() => {
     if (embedded) document.documentElement.dataset.embedded = '1';
@@ -228,6 +329,10 @@ export function App() {
   const [openAgent, setOpenAgent] = useState('');
   const [logs, setLogs] = useState<Record<string, string>>({});
   const calls = useMemo(() => state.messages.flatMap((m) => m.tools ?? []), [state.messages]);
+  // 下面要交给 ChatStream 的那个数组也必须稳定：它每次是**新数组**时 ChatStream 会当成
+  // "来了新内容"，贴底就跳到底部。而 App 自己因为子代理轮询（3 秒一次 setState）
+  // 会重渲染 —— 于是用户往上翻历史时，每 3 秒被拽回底部一次（只发生在嵌进壳里的页面）。
+  const shown = useMemo(() => visible(state.messages), [state.messages]);
   // 子代理（不是工具调用！）：/api/agents 读 delegate/index.json + jobs/<job>.{meta,exit,log}。
   // 以前这里是 calls.filter(/delegate|subagent|spawn/)：26 次 delegate_check 被当成 26 个
   // "子代理"挂在左栏，日志又去 delegate/ 目录找（新版 delegate 跑在 jobs/ 下）→ 永远显示
@@ -284,11 +389,15 @@ export function App() {
       // 不这么做的话：磁盘上 261 个会话一个不少，但界面永远停在"开始一段对话"，
       // 看起来就是"一刷新对话就丢了"。地址栏优先，其次是 localStorage。
       const fromHash = location.hash.startsWith('#s=') ? decodeURIComponent(location.hash.slice(3)) : '';
+      // 直链 `/c/<id>/`：壳里每个对话是 iframe，地址带 #s=；但直接打开/收藏这个地址时
+      // 没有 hash —— 以前只认 hash，于是 `/c/<id>/` 被当成"新对话"打开（点收藏进来
+      // 看到的是一张空白页）。pathname 里那个 id 是权威的（它决定请求打到哪个工作进程）。
+      const fromPath = /^\/c\/([^/]+)/.exec(location.pathname)?.[1] ?? '';
       let remembered = '';
       try {
         remembered = localStorage.getItem('ngu.session') ?? '';
       } catch { /* 隐私模式 */ }
-      const want = fromHash || remembered;
+      const want = fromPath || fromHash || remembered;
       if (want !== '' && !active.current) openRef.current(want);
     });
     // 包带的界面（主题 / 插槽脚本 / 右栏面板）。失败不影响壳自己跑。
@@ -480,12 +589,18 @@ export function App() {
   // 每次渲染把它指到最新的 `open`：事件流那边只认这个引用。
   openRef.current = open;
 
+  // 消息数组的引用单独留着：`cut` 需要最新的消息，但不该因为"消息变了"就换一个
+  // 新函数 —— 流式期间消息每个 delta 都变，回调跟着变就等于把 ChatStream / ChatMessage
+  // 上的 memo 全废掉（每条消息都跟着重渲染）。
+  const messagesRef = useRef(state.messages);
+  messagesRef.current = state.messages;
+
   // 从这里重写 = 删掉这条及其之后 + **把用户那句话重新发一遍**。
   //
   // 之前只做了前半截：界面把消息截短了，但没有向后端重新发请求 —— 于是"重写"
   // 看起来只是把对话删了一截，模型根本没重新答。用户点的是"重写"，不是"删除"。
   const cut = useCallback((id: string) => {
-    const list = state.messages;
+    const list = messagesRef.current;
     const at = list.findIndex((one) => one.id === id);
     if (at < 0) return;
     // 落在助手消息上时，要连同它上面那条用户消息一起重发：用户想改的是自己的提问。
@@ -505,7 +620,7 @@ export function App() {
         })
         .catch(fail);
     }
-  }, [state.messages, fail]);
+  }, [fail]);
 
   // 从这里分支 = 新建一条独立对话（新 session id + 新 sessions/<新id>.jsonl；旧对话一个字节不改；
   // 不继承旧会话的 sessions/<旧id>/settings.json（packs/模型覆盖等））。只把此条消息为止的历史
@@ -538,9 +653,10 @@ export function App() {
   const title = state.session
     ? list.find((one) => one.id === state.session)?.title || state.session
     : '新对话';
+  // 说清楚"现在还能不能发"：以前只有"连接断了"半句，用户不知道该等还是该动手。
   const hint =
-    link === 'retrying' ? '连接断了，正在重连…'
-      : link === 'closed' ? '连接已关闭，刷新页面重试' : '';
+    link === 'retrying' ? '连不上后端，正在自动重连 —— 这期间发出去的话可能收不到回应'
+      : link === 'closed' ? '连接已关闭，刷新页面才能继续对话' : '';
 
   return (
     <Layout
@@ -571,20 +687,27 @@ export function App() {
           <>
             <style>{EMBEDDED_CSS}</style>
             {/* 左：子代理 */}
-            <aside className="nv-panel" style={panelBox('left', leftOpen)}>
-              {leftOpen ? (
+            <aside className="nv-panel" data-open={leftShown ? '1' : '0'} style={panelBox('left', leftShown)} aria-label="子代理">
+              {leftShown ? (
                 <>
                   <div style={PANEL.head}>
-                    <button style={PANEL.fold} onClick={() => setLeftOpen(false)} title="收起">⟨</button>
                     <span>
                       子代理{agents.length > 0
-                        ? ` · ${agents.length}${agents.some((a) => a.status === 'running') ? `（${agents.filter((a) => a.status === 'running').length} 跑着）` : ''}`
+                        ? ` · ${agents.length}${agents.some((a) => a.status === 'running') ? `（${agents.filter((a) => a.status === 'running').length} 在跑）` : ''}`
                         : ''}
                     </span>
+                    <button
+                      type="button"
+                      style={PANEL.fold}
+                      onClick={() => (narrow ? setNarrowOpen(null) : setLeftOpen(false))}
+                      title="收起子代理面板"
+                      aria-label="收起子代理面板"
+                      aria-expanded
+                    >⟨</button>
                   </div>
                   <div style={PANEL.body}>
                     {agents.length === 0 ? (
-                      <div style={PANEL.empty}>还没有子代理（模型调用 delegate 后会出现在这里）</div>
+                      <div style={PANEL.empty}>还没有子代理。模型调用 delegate 后会出现在这里。</div>
                     ) : (
                       agents.map((a) => {
                         const key = a.job || a.id;
@@ -593,19 +716,32 @@ export function App() {
                         const failed = a.status === 'done' && a.exit !== null && a.exit !== 0;
                         const tint = running
                           ? 'var(--accent,#2f6feb)'
-                          : failed ? 'var(--danger,#d33a3a)'
-                            : stale ? 'var(--muted,#71717a)' : 'var(--ok,#1f9254)';
-                        const state = running ? '跑着' : stale ? '已停（无退出码）' : `退出 ${a.exit ?? '?'}`;
+                          : failed ? 'var(--danger,#c62f2f)'
+                            : stale ? 'var(--muted,#5f6672)' : 'var(--ok,#188049)';
+                        // 面板里只放最短的状态（"已停（没留退出码）"这种解释挪到 title /
+                        // 展开后的详情里）：一行总共 170px，中文长短语会把名字那一格挤成 0，
+                        // 于是状态自己折成竖排（视觉 QA 缺陷 6 的原样）。
+                        const state = running ? '在跑' : stale ? '已停' : `退出 ${a.exit ?? '?'}`;
+                        const stateLong = running ? '子代理正在跑'
+                          : stale ? '已停（没留下退出码）'
+                            : `退出码 ${a.exit ?? '未知'}${failed ? '，失败' : ''}`;
+                        const open = openAgent === key;
                         return (
                           <div key={key + '-' + a.n}>
-                            <button style={PANEL.rowBtn}
+                            {/* aria-expanded 让读屏知道这行能展开；否则只剩一个"名字+状态"的按钮 */}
+                            <button
+                              type="button"
+                              style={PANEL.rowBtn}
                               onClick={() => setOpenAgent((cur) => (cur === key ? '' : key))}
-                              title={a.task}>
-                              <span style={{ color: tint }}>{running ? '●' : failed ? '✗' : stale ? '○' : '✓'}</span>
+                              title={`${a.name || a.id} · ${stateLong}${a.task ? `
+${a.task}` : ''}`}
+                              aria-expanded={open}
+                            >
+                              <span style={{ color: tint }} aria-hidden="true">{running ? '●' : failed ? '✗' : stale ? '○' : '✓'}</span>
                               <span style={PANEL.name}>{a.name || a.id}</span>
-                              <span style={PANEL.meta}>{state} {openAgent === key ? '▾' : '▸'}</span>
+                              <span style={PANEL.meta}>{state} {open ? '▾' : '▸'}</span>
                             </button>
-                            {openAgent === key && (
+                            {open && (
                               <div style={PANEL.detail}>
                                 <div style={PANEL.kv}>任务：{a.task || '（没记）'}</div>
                                 <div style={PANEL.kv}>
@@ -621,50 +757,79 @@ export function App() {
                   </div>
                 </>
               ) : (
-                <button style={PANEL.rail} onClick={() => setLeftOpen(true)} title="展开子代理">
+                <button
+                  type="button"
+                  style={PANEL.rail}
+                  onClick={() => (narrow ? toggleLeft() : setLeftOpen(true))}
+                  title="展开子代理"
+                  aria-label={`展开子代理面板${agents.length > 0 ? `（${agents.length} 只）` : ''}`}
+                  aria-expanded={false}
+                >
                   <span style={PANEL.railText}>子代理</span>
                   {agents.length > 0 && <span style={PANEL.railBadge}>{agents.length}</span>}
                 </button>
               )}
             </aside>
             {/* 右：轨迹 */}
-            <aside className="nv-panel" style={panelBox('right', rightOpen)}>
-              {rightOpen ? (
+            <aside className="nv-panel" data-open={rightShown ? '1' : '0'} style={panelBox('right', rightShown)} aria-label="工具调用轨迹">
+              {rightShown ? (
                 <>
                   <div style={PANEL.head}>
                     <span>轨迹 · {calls.length} 次调用</span>
-                    <button style={PANEL.fold} onClick={() => setRightOpen(false)} title="收起">⟩</button>
+                    <button
+                      type="button"
+                      style={PANEL.fold}
+                      onClick={() => (narrow ? setNarrowOpen(null) : setRightOpen(false))}
+                      title="收起轨迹面板"
+                      aria-label="收起轨迹面板"
+                      aria-expanded
+                    >⟩</button>
                   </div>
                   <div style={PANEL.body}>
-                    {calls.map((c) => (
-                      <div key={c.id}>
-                        <button
-                          style={PANEL.rowBtn}
-                          onClick={() => setOpenCall((cur) => (cur === c.id ? '' : c.id))}
-                          title={String(c.args?.command ?? c.args?.path ?? '')}
-                        >
-                          <span>{c.ok === false ? '✗' : c.ok === undefined ? '●' : '✓'}</span>
-                          <span style={PANEL.name}>{c.name}</span>
-                          <span style={PANEL.meta}>{c.ms !== undefined ? `${c.ms}ms` : ''} {openCall === c.id ? '▾' : '▸'}</span>
-                        </button>
-                        {openCall === c.id && (
-                          <div style={PANEL.detail}>
-                            <div style={PANEL.kv}>参数</div>
-                            <pre style={PANEL.pre}>{JSON.stringify(c.args ?? {}, null, 1).slice(0, 2000)}</pre>
-                            {c.body !== undefined && (
-                              <>
-                                <div style={PANEL.kv}>结果</div>
-                                <pre style={PANEL.pre}>{String(c.body).slice(0, 3000)}</pre>
-                              </>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    ))}
+                    {calls.length === 0 && (
+                      <div style={PANEL.empty}>这段对话还没有工具调用。</div>
+                    )}
+                    {calls.map((c) => {
+                      const open = openCall === c.id;
+                      return (
+                        <div key={c.id}>
+                          <button
+                            type="button"
+                            style={PANEL.rowBtn}
+                            onClick={() => setOpenCall((cur) => (cur === c.id ? '' : c.id))}
+                            title={String(c.args?.command ?? c.args?.path ?? c.name)}
+                            aria-expanded={open}
+                          >
+                            <span aria-hidden="true">{c.ok === false ? '✗' : c.ok === undefined ? '●' : '✓'}</span>
+                            <span style={PANEL.name}>{c.name}</span>
+                            <span style={PANEL.meta}>{c.ms !== undefined ? `${c.ms}ms` : ''} {open ? '▾' : '▸'}</span>
+                          </button>
+                          {open && (
+                            <div style={PANEL.detail}>
+                              <div style={PANEL.kv}>参数</div>
+                              <pre style={PANEL.pre}>{JSON.stringify(c.args ?? {}, null, 1).slice(0, 2000)}</pre>
+                              {c.body !== undefined && (
+                                <>
+                                  <div style={PANEL.kv}>结果</div>
+                                  <pre style={PANEL.pre}>{String(c.body).slice(0, 3000)}</pre>
+                                </>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 </>
               ) : (
-                <button style={PANEL.rail} onClick={() => setRightOpen(true)} title="展开轨迹">
+                <button
+                  type="button"
+                  style={PANEL.rail}
+                  onClick={() => (narrow ? toggleRight() : setRightOpen(true))}
+                  title="展开轨迹"
+                  aria-label={`展开轨迹面板${calls.length > 0 ? `（${calls.length} 次调用）` : ''}`}
+                  aria-expanded={false}
+                >
                   <span style={PANEL.railText}>轨迹</span>
                   {calls.length > 0 && <span style={PANEL.railBadge}>{calls.length}</span>}
                 </button>
@@ -676,9 +841,9 @@ export function App() {
           <Slot name="main.above" ctx={{ session: state.session ?? undefined, packs: activePacks }} />
           {hint !== '' && <div role="status" style={S.banner}>{hint}</div>}
           <ChatStream
-          session={state.session}
-          packs={activePacks}
-            messages={visible(state.messages)}
+            session={state.session}
+            packs={activePacks}
+            messages={shown}
             running={state.running}
             onBranch={cut}
             onFork={fork}
@@ -686,7 +851,11 @@ export function App() {
             loaded={window_.loaded}
             onLoadOlder={loadOlder}
           />
-          {state.error !== undefined && <div role="alert" style={S.error}>{state.error}</div>}
+          {state.error !== undefined && (
+            <div style={S.errorWrap}>
+              <div role="alert" style={S.error}>{state.error}</div>
+            </div>
+          )}
           <div style={S.composer}>
             <Slot name="composer.above" ctx={{ session: state.session ?? undefined, packs: activePacks }} />
             <Composer

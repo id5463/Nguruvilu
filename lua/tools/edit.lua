@@ -36,10 +36,123 @@ local function endings(text, crlf)
   return body
 end
 
+-- 下面是"找不到 old 时给线索"用的工具。**它们不参与找到/找不到的判定**：
+-- 判定仍然只认逐字比对，否则"宽容匹配"会把该报错的地方悄悄改掉文件。
+-- 线索为什么重要：模型抄来的 old 常常只差缩进或行尾空白，而以前它只得到一句
+-- "没有 old"，既不知道差在哪也不知道该改哪儿 —— 于是它只能把整段重新猜一遍。
+
+local function lines_of(text)
+  local out = {}
+  for line in ((text:gsub("\r\n", "\n")) .. "\n"):gmatch("(.-)\n") do
+    out[#out + 1] = line
+  end
+  -- 末尾那个空项是上面补的 `\n` 造出来的，不是文件里的一行。
+  if out[#out] == "" then out[#out] = nil end
+  return out
+end
+
+local function skel(line)
+  return (line:gsub("^[ \t]+", ""):gsub("[ \t]+$", ""))
+end
+
+local function indent_of(line)
+  return line:match("^[ \t]*") or ""
+end
+
+local function trail_of(line)
+  return line:match("[ \t]*$") or ""
+end
+
+-- 一个窗口里每行"去掉首尾空白后"都对得上 → 差异只可能在缩进/行尾空白/换行上。
+-- 行数不一致的窗口不比，省掉 O(n·m) 的假线索。
+local function window_at(file_lines, old_lines)
+  local span = #old_lines
+  if span == 0 or #file_lines < span then return nil end
+  for at = 1, #file_lines - span + 1 do
+    local ok = true
+    for k = 1, span do
+      if skel(file_lines[at + k - 1]) ~= skel(old_lines[k]) then
+        ok = false
+        break
+      end
+    end
+    if ok then return at end
+  end
+  return nil
+end
+
+-- 共同前缀 + 共同后缀长度。够用来排"最像的那一行"，而这不需要 Levenshtein：
+-- 模型要做的是改一处空白，不是做编辑距离的学术题。
+local function alike(a, b)
+  local limit = math.min(#a, #b)
+  local head = 0
+  while head < limit and a:byte(head + 1) == b:byte(head + 1) do head = head + 1 end
+  local tail = 0
+  while tail < limit - head and a:byte(#a - tail) == b:byte(#b - tail) do tail = tail + 1 end
+  return head + tail
+end
+
+--- 找不到 old 时的线索：它在哪一行附近、差的是哪种空白。找不到线索返回 nil
+--- （"附近"是猜的，没把握就不说 —— 一句错的行号比没有行号更糟）。
+local function nearest(text, old, crlf)
+  local file_lines, old_lines = lines_of(text), lines_of(old)
+  if #old_lines == 0 or #file_lines == 0 then return nil end
+
+  local at = window_at(file_lines, old_lines)
+  if at then
+    local notes = {}
+    for k = 1, #old_lines do
+      local have, want = file_lines[at + k - 1], old_lines[k]
+      if have ~= want then
+        local where = at + k - 1
+        local hi, wi = indent_of(have), indent_of(want)
+        if hi ~= wi then
+          notes[#notes + 1] = ("第 %d 行缩进不同：文件是 %q，old 是 %q"):format(where, hi, wi)
+        end
+        local ht, wt = trail_of(have), trail_of(want)
+        if ht ~= wt then
+          notes[#notes + 1] = ("第 %d 行行尾空白不同：文件是 %q，old 是 %q"):format(where, ht, wt)
+        end
+        if #notes == 0 then
+          notes[#notes + 1] = ("第 %d 行的空白和 old 对不上"):format(where)
+        end
+        if #notes >= 3 then break end
+      end
+    end
+    if #notes > 0 then
+      return ("最接近的是第 %d 行起的一段（%d 行）：%s。"):format(at, #old_lines, table.concat(notes, "；"))
+    end
+  end
+
+  -- 空白也不是：给"最像的那一行"，但要求长得像才算，否则不给行号。
+  local want = old_lines[1]
+  local best, score = nil, 0
+  for index, line in ipairs(file_lines) do
+    local got = alike(line, want)
+    if got > score then best, score = index, got end
+  end
+  if best and score >= 3 and score * 2 >= #want then
+    local have = file_lines[best]
+    local tail = ("最接近的是第 %d 行：文件是 %q，old 的第一行是 %q。"):format(best, have, want)
+    if crlf and not old:find("\r", 1, true) then
+      tail = tail .. "文件是 CRLF 换行。"
+    end
+    return tail
+  end
+  if crlf and not old:find("\r", 1, true) then
+    return "文件是 CRLF 换行，old 里没有 \\r（换行会自动折算，所以这不是原因，只是线索）。"
+  end
+  return nil
+end
+
 function M.run(args)
-  local path = args and args.path
-  local old = args and args.old
-  local new = args and args.new
+  -- 非表参数兜成空表而不是去索引它：注册表会把非表参数挡在门外，但包 / 脚本会
+  -- 直接调这个函数（`tools.edit{...}`），而那时 `args.path` 会抛
+  -- "attempt to index a number value" —— 一句对调用方毫无信息量的错。
+  args = type(args) == "table" and args or {}
+  local path = args.path
+  local old = args.old
+  local new = args.new
 
   if type(path) ~= "string" or path == "" then
     return fail("edit: 需要 path（非空字符串）")
@@ -68,8 +181,10 @@ function M.run(args)
   end
 
   if count == 0 then
-    return fail(("edit: %s 里没有 old。逐字比对：缩进、行尾空白、行尾是 CRLF 还是 LF 都算差别")
-      :format(path))
+    -- 一句"没有 old"之外还要给线索：模型看不到文件全文，光靠这句话它只能重猜整段。
+    local hint = nearest(text, old, crlf)
+    return fail(("edit: %s 里没有 old。逐字比对：缩进、行尾空白、行尾是 CRLF 还是 LF 都算差别。%s")
+      :format(path, hint and ("线索：" .. hint) or ""))
   end
   if count > 1 then
     return fail(("edit: %s 里 old 出现了 %d 次，不唯一，请给更多上下文"):format(path, count))

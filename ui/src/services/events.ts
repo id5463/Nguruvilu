@@ -234,6 +234,32 @@ export function reduce(state: ChatState, ev: Ev): ChatState {
       return say(state, 'system',
         typeof ev.tools === 'number' ? `包集合变了，现在有 ${ev.tools} 个工具` : '包集合变了')
 
+    // loop.lua 真会发的另外四条，以前落到 default 被静默丢掉：
+    //   llm.retry —— 请求失败/只思考没正文后按退避重试（用户看到的「突然卡了几秒」就这一条）；
+    //   compact.fallback / compact.dropped —— 摘要失败退回裁剪、或摘要后仍超窗被硬截断，
+    //     这是「模型突然忘事」的直接原因；
+    //   prune.record_failed —— 剪枝生效但没记进会话文件。
+    case 'llm.retry': {
+      const bits: string[] = []
+      if (typeof ev.attempt === 'number') bits.push(`第 ${ev.attempt} 次`)
+      const reason = str(ev.reason)
+      if (reason !== '') bits.push(reason)
+      return say(state, 'system', `重试请求：${bits.length > 0 ? bits.join('，') : '稍后再试'}`)
+    }
+
+    case 'compact.fallback':
+      return say(state, 'system',
+        `摘要失败，退回裁剪${str(ev.reason) !== '' ? `（${str(ev.reason)}）` : ''}`)
+
+    case 'compact.dropped':
+      return say(state, 'system',
+        typeof ev.dropped === 'number'
+          ? `摘要后仍超窗口，硬截断了 ${ev.dropped} 条消息`
+          : '摘要后仍超窗口，硬截断了一些消息')
+
+    case 'prune.record_failed':
+      return say(state, 'system', `剪枝生效了，但没记进会话文件：${str(ev.reason)}`)
+
     default:
       return state;
   }

@@ -1,4 +1,4 @@
-import { useState, type CSSProperties } from 'react';
+import { memo, useState, type CSSProperties } from 'react';
 import type { ToolCall } from '../types';
 
 export type ToolRowProps = {
@@ -91,7 +91,10 @@ const clip = (s: string): { text: string; cut: number } => {
   return { text: `${s.slice(0, head)}\n…\n${s.slice(-tail)}`, cut: s.length - MAX_BODY };
 };
 
-export default function ToolRow({ call }: ToolRowProps) {
+// memo：流式输出时父组件每个 delta 重渲染，而一个回合里可能有几十个工具行。
+// `call` 是 events.ts 里按 id 换新对象的，所以只有真正变了的那一行才会重渲染 ——
+// 已完成的工具行不会跟着正文一起重算（也要留着自己的展开状态）。
+const ToolRow = memo(function ToolRow({ call }: ToolRowProps) {
   const [open, setOpen] = useState(false);
   const status = statusOf(call.ok);
   const preview = previewOf(call.args);
@@ -136,4 +139,6 @@ export default function ToolRow({ call }: ToolRowProps) {
       )}
     </div>
   );
-}
+});
+
+export default ToolRow;
