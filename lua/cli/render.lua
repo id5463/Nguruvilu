@@ -144,18 +144,10 @@ local function error_line(ev)
   note("! " .. tostring(ev.message or "error"))
 end
 
-local function injection_line(ev)
-  local names = type(ev.activated) == "table" and table.concat(ev.activated, ",") or ""
-  local budget = type(ev.budget_used) == "number" and (" %d"):format(ev.budget_used) or ""
-  note(("inject: %s%s"):format(names, budget))
-end
-
-local function compaction_line(ev)
-  local parts = {}
-  if type(ev.removed) == "number" then parts[#parts + 1] = ("removed %d"):format(ev.removed) end
-  if type(ev.kept) == "number" then parts[#parts + 1] = ("kept %d"):format(ev.kept) end
-  note("compact: " .. (#parts > 0 and table.concat(parts, ", ") or "-"))
-end
+-- 这里以前还有 injection_line / compaction_line 两个 handler：`injection` 与
+-- `compaction` 两个事件名前端 types.ts 里也有类型 —— 但内核从没 `emit` 过它们
+-- （grep `ev = "` 出来 20 个名字里没有这两个；真正的压缩事件叫 `compact`）。
+-- 没有生产者就永远等不到，留在 HANDLERS 里只会让人以为"还有这两路"。
 
 -- 下面这几组事件是 loop.lua 真会发的（`compact` / `compact.skipped` / `compact.fallback` /
 -- `compact.dropped` / `compact.record_failed` / `prune` / `prune.record_failed` / `packs` /
@@ -220,8 +212,6 @@ local HANDLERS = {
   ["session.start"] = session_start,
   ["session.end"] = session_end,
   error = error_line,
-  injection = injection_line,
-  compaction = compaction_line,
   compact = compact_line,
   ["compact.skipped"] = compact_ok_line("跳过压缩"),
   ["compact.fallback"] = compact_ok_line("摘要失败，退回裁剪"),

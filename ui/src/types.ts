@@ -52,17 +52,9 @@ export type UsageEv = EvBase & {
   cached?: number
 }
 
-export type InjectionEv = EvBase & {
-  ev: 'injection'
-  activated: string[]
-  budget_used: number
-}
-
-export type CompactionEv = EvBase & {
-  ev: 'compaction'
-  removed: number
-  kept: number
-}
+// （这里以前有 InjectionEv / CompactionEv：`injection`、`compaction` 两个事件名
+// 是死契约 —— 内核的 `emit` 从没发过它们（真正的压缩事件叫 `compact`，已经在上面的
+// CompactEv 里）。留着类型会让 `switch` 永远等不到这两支，改事件时也会被它误导。）
 
 /**
  * 压缩。字段都可缺：内核只带这次真的有的那几个。
@@ -172,8 +164,6 @@ export type Ev =
   | ToolStartEv
   | ToolEndEv
   | UsageEv
-  | InjectionEv
-  | CompactionEv
   | CompactEv
   | CompactSkippedEv
   | CompactRecordFailedEv
@@ -282,6 +272,12 @@ export type KernelMessage = {
   line?: number
   type?: string
   created_at?: string
+  /**
+   * 后端发的"这条还在流"的标记：`session_read.rs` 合并 `.partial` 草稿时补的
+   * `streaming:true` 消息。前端目前不读它（流式态由事件驱动），但字段确实在
+   * JSON 里 —— 以前类型里没有它，`hydrate` 拿到的对象和类型声明对不上。
+   */
+  streaming?: boolean
 }
 
 export type SessionRead = {
