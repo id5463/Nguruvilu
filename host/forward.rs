@@ -2,7 +2,8 @@
 //!
 //! # 为什么在这层
 //!
-//! 一个对话可以由它自己的进程服务（`sessions/<id>/endpoint` 记着那个地址）。但界面
+//! 一个对话可以由它自己的进程服务（端口记在入口的登记簿里：内存 + `<home>/workers.json`，
+//! 见 `registry.rs`；老的 `sessions/<id>/endpoint` 文件已经不读了）。但界面
 //! **不该知道**这件事：它只跟自己的来源说话，地址栏永远不变。于是由这一层把请求转过去 ——
 //! 前端是前端，后端是后端。
 //!
@@ -22,8 +23,9 @@ use std::path::Path;
 
 /// 这个会话自己的进程在哪个回环端口上。没有就是 `None`。
 ///
-/// 只认回环地址：`endpoint` 是别的机器的地址时不该被当成"内部工作进程"去连，
-/// 那会把一台机器上的请求转发到另一台上去。
+/// 登记簿里存的就是一个 16 位端口，本来就只可能是本机的；探活连的是
+/// `127.0.0.1:<port>`（`registry::alive`）—— 连不上就把那条记录当死的忘掉，
+/// 而不是报一个连不到的地址让上层去等超时。
 pub fn loopback_port(home: &Path, session: &str) -> Option<u16> {
     // 端口不再写在 sessions/<id>/endpoint 里 —— 由入口的登记簿回答（见 registry.rs）。
     crate::registry::port(home, session)

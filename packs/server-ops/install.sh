@@ -16,8 +16,14 @@ set -euo pipefail
 
 HOME_DIR="${NGU_HOME:-$HOME/.nguruvilu}"
 PREFIX="${NGU_PREFIX:-$HOME/guruvilu2}"
-# 这两个只在测试/非标准布局时用：install.sh 自己住在 packs/server-ops/ 里，
-# 所以"脚本在哪"和"仓库根在哪"是两件事，默认值按仓库布局推。
+# 以下四个环境变量都是**部署用的开关，不是测试钩子**，不设时一律走生产默认值：
+#   NGU_HOME       默认 ~/.nguruvilu       （会话/包/账本所在的家目录）
+#   NGU_PREFIX     默认 ~/guruvilu2        （ngu 二进制 + lua/ + ui/dist 装哪）
+#   NGU_SYSTEMD_DIR 默认 /etc/systemd/system（单元文件装哪；沙箱里指向临时目录才不会写系统）
+#   NGU_SRC        只在 `curl … | bash`（管道）时有用：仓库位置，默认 $PWD
+# 这里**不再**有 NGU_PACK_SRC / NGU_APP_SRC 两个覆盖：它们会插在默认候选**前面**，
+# 设错一个就把 lua/ 从别的树拷进 $PREFIX（或者装错包），而它们能做的事
+# `NGU_SRC` + 目录布局已经能做 —— 两个来源不明的候选只会让人分不清到底装了哪份。
 SYSTEMD_DIR="${NGU_SYSTEMD_DIR:-/etc/systemd/system}"
 
 say() { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
@@ -49,10 +55,10 @@ find_root() {
   return 1
 }
 
-PACK_SRC="$(find_root ngu.index.json \
-  "${NGU_PACK_SRC:-}" "$HERE/packs/server-ops" "$HERE" || true)"
-APP_SRC="$(find_root lua \
-  "${NGU_APP_SRC:-}" "$HERE" "$HERE/../.." "$HERE/.." || true)"
+# 包在哪、仓库根在哪：按目录布局推，不再有 `NGU_PACK_SRC` / `NGU_APP_SRC` 两个覆盖
+# （见上面的说明）—— 脚本在 packs/server-ops 里跑，或从仓库根 `bash packs/server-ops/install.sh`，两条都找得到。
+PACK_SRC="$(find_root ngu.index.json "$HERE/packs/server-ops" "$HERE" || true)"
+APP_SRC="$(find_root lua "$HERE" "$HERE/../.." "$HERE/.." || true)"
 if [ -z "$PACK_SRC" ]; then
   warn "找不到这个包（要在 packs/server-ops 里，或 ngu.index.json 在 $HERE）"
   exit 1
@@ -102,13 +108,21 @@ else
   fi
 fi
 
-# 界面与内核是**目录**：放上去就生效，改它们不用重编二进制
-for part in lua ui; do
+# 界面与内核是**目录**：放上去就生效，改它们不用重编二进制。
+#
+# 界面**只拷 `ui/dist`**：exe 找的是 `<exe 目录>/ui/dist/index.html`（host/lua.rs 的三级
+# 回退），而 `ui/` 里还有 src/ 和 69MB 的 node_modules —— 服务器上一个都不需要。
+# 以前整份 `ui/` 拷过去：69MB 走 HDD 慢，还把一台服务的盘塞满源码。
+for part in lua; do
   if [ -n "$APP_SRC" ] && [ -d "$APP_SRC/$part" ]; then
     copy_dir "$APP_SRC/$part" "$PREFIX/$part"
     say "    $part → $PREFIX/$part"
   fi
 done
+if [ -n "$APP_SRC" ] && [ -d "$APP_SRC/ui/dist" ]; then
+  copy_dir "$APP_SRC/ui/dist" "$PREFIX/ui/dist"
+  say "    ui/dist → $PREFIX/ui/dist"
+fi
 
 say "2/3 装 server-ops 包"
 mkdir -p "$HOME_DIR/packs"

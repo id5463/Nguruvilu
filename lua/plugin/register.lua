@@ -138,6 +138,11 @@ function M.register(spec)
     if spec.handler ~= nil then
       entry.handler = spec.handler
     end
+    -- `gone` 必须清掉：撤掉一个包之后又重新装载它，插件会再发一遍 register。
+    -- 留着 gone 的后果是那一条路由**永远**是透明跳板 —— 装回来了、进程在跑、
+    -- 描述也对，但每一次调用都落到内核那层，看起来像插件拒绝了路由
+    -- （`trampoline` 只在 gone 时才放行）。重注册就是"我要这条路由了"的意思。
+    entry.gone = nil
     return true
   end
 
@@ -157,10 +162,37 @@ end
 --- 层号对不上别人的 `next(2)`。所以撤销做的是把 `entry.gone` 立起来：那一层从此
 --- 透明（见 `trampoline`），再调到它在路由开头就放行，不再碰死插件。
 ---
---- 幂等：没注册过、已经撤过都返回 `true` —— 卸载路径会重复跑到这里。
+--- # 两种调用形状
+---
+--- `unregister { plugin_id = 谁, name = 哪条路由 }` —— 撤一条（注册的那一侧知道路由名）。
+--- `unregister(plugin_id)` —— 把这个插件**所有**路由都撤掉，返回撤了几条。
+---
+--- 第二种是给 `loader.revoke` 用的：撤销手里只有账本/清单上的那一步 id（就是插件 id），
+--- 没有路由名的任何线索 —— 路由名是插件自己在 describe / register 里说的，从没记进
+--- 包清单。以前只收表，于是 revoke 那侧连一行都写不出来；而"要撤的人只有 id"是常态，
+--- 所以形状就该在**本模块**补，别让调用方拿 `routes_of` 拼一圈再逐条撤（那多出一步
+--- 遍历，还会在两条之间留下"撤了一半"的窗口）。
+---
+--- 幂等：没注册过、已经撤过都返回 `true`（按 id 撤则返回 0）—— 卸载路径会重复跑到这里。
 function M.unregister(spec)
+  if type(spec) == "string" or type(spec) == "number" then
+    -- 按 id 来：这个插件注册过的每条路由都立起 gone。
+    local id = tostring(spec)
+    local cleared = 0
+    -- `routes` 的键顺序不保证，但这里只计数、不看顺序；每条都是独立的两行赋值。
+    for _, entry in pairs(routes) do
+      local one = entry[id]
+      if one and not one.gone then
+        one.gone = true
+        one.handler = nil
+        cleared = cleared + 1
+      end
+    end
+    return cleared
+  end
   if type(spec) ~= "table" then
-    return false, ("plugin.unregister: 参数必须是表，收到 %s"):format(type(spec))
+    return false, ("plugin.unregister: 参数必须是表或插件 id 字符串，收到 %s")
+      :format(type(spec))
   end
   local ids_ok, ids_err = check_id(spec, "plugin.unregister")
   if not ids_ok then

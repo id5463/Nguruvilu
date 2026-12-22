@@ -126,6 +126,50 @@ local function detach(registry, owner)
   return removed or 0
 end
 
+-- 插件在 `dispatch` 链上占的那一层也要撤。
+--
+-- 停进程只杀掉那个子进程（`plugin.protocol.stop`），`plugin.register.register` 往
+-- `dispatch` 里插的那一层还挂着：链上没有"摘一层"的动作（`dispatch` 只导出
+-- register / call / names / has），所以撤销做的是把 `entry.gone` 立起来，那一层
+-- 从此透明（见 `plugin.register.unregister`）。不接这一步，撤掉一个包之后那条路由名
+-- 仍然 `dispatch.has(name) == true`，提示词/模型仍以为有人在接，真调到它时要么落进
+-- 一个死插件的跳板、要么拿到"没有可执行的 handler"。
+--
+-- 路由名靠 `routes_of(plugin_id)` 问出来：撤销时手里只有 id，而注册时用的
+-- `plugin_id` 就是装载器起的那个 id（`loader.apply` 的 `plugin.start { id = step.id }`），
+-- 两边是同一个值，所以账本不用再存一份路由表。
+--
+-- 返回撤掉几条和出错说明。`plugin.register` 没在装配里（纯 MCP 的环境）不是失败：
+-- 那意味着这个进程里没有插件注册过路由，没什么可撤的。
+local function detach_routes(deps, id)
+  local register = sibling(deps, "plugin.register")
+  if type(register) ~= "table" then return 0 end
+  if type(register.routes_of) ~= "function" or type(register.unregister) ~= "function" then
+    return 0, "plugin.register 缺 routes_of / unregister，撤不掉它在 dispatch 链上的注册"
+  end
+  local ok, names = pcall(register.routes_of, id)
+  if not ok then
+    return 0, ("问 plugin.register 要 %q 的路由表时出错：%s"):format(id, tostring(names))
+  end
+  if type(names) ~= "table" then return 0 end
+  local gone, first_err = 0, nil
+  for _, name in ipairs(names) do
+    if type(name) == "string" and name ~= "" then
+      -- unregister 的坏参数走 `false, 原因`，抛错走 pcall 的第二个返回值：两种都要
+      -- 接住，否则"这条路由没撤掉"会被当成撤掉了。
+      local ran, fine, err = pcall(register.unregister, { plugin_id = id, name = name })
+      if not ran then
+        first_err = first_err or ("撤 %q 的路由注册时抛错：%s"):format(name, tostring(fine))
+      elseif fine == false then
+        first_err = first_err or ("撤 %q 的路由注册失败：%s"):format(name, tostring(err))
+      else
+        gone = gone + 1
+      end
+    end
+  end
+  return gone, first_err
+end
+
 -- 一步的撤销。先摘工具再停进程：反过来的话，进程已经没了而工具还挂在表上，模型一旦
 -- 调到它拿到的是一台死服务器，而不是"这个工具不存在了"。
 local function revoke_one(out, step, deps, pack)
@@ -177,6 +221,21 @@ local function revoke_one(out, step, deps, pack)
   local registry = sibling(deps, "tools.registry")
   out.tools = out.tools + detach(registry, "mcp:" .. id) + detach(registry, "plugin:" .. id)
 
+  -- 插件在 dispatch 链上的注册先撤，再停进程。
+  --
+  -- 顺序和工具表同一条道理：进程先死、链上那一层还活着，这中间的一瞬能调到它；先
+  -- 立 `gone` 再杀进程，那一层立刻变透明，任何调用都直接往下放行。mcp 不撤这一层：
+  -- `plugin.register` 只管插件（mcp 的工具走工具表那条路，没有链上注册）。
+  if kind == "plugin" then
+    local gone, route_err = detach_routes(deps, id)
+    out.routes = out.routes + gone
+    if route_err then
+      -- 路由没撤掉不是"撤不了这个包"：进程和工具都已经撤了，但这条要说出来 —— 否则
+      -- 链上留着一个死插件的跳板，下一次调用它的路由会得到一个空结果。
+      out.failed[#out.failed + 1] = { id = id, why = route_err }
+    end
+  end
+
   local done, why = stop(deps, kind, id)
   if done then
     out.stopped[#out.stopped + 1] = id
@@ -187,14 +246,15 @@ end
 
 --- 撤掉一个包贡献的全部东西。从不抛错。
 --- opts = { pack = <包名>, session = <会话 id 或 nil>, deps = <可选，兄弟模块替身> }
---- 返回 { pack = <包名>, stopped = { <id 列表> }, tools = <摘掉几个工具>, failed = { {id, why} } }
+--- 返回 { pack = <包名>, stopped = { <id 列表> }, tools = <摘掉几个工具>,
+---        routes = <摘掉几条 dispatch 路由注册>, failed = { {id, why} } }
 ---
 --- `session` 原样交给 `ledger.entries`：哪几层账本算数由那里回答（不传就是"当前没有
 --- 会话时的可见范围"），本文件不自己拼第二份分层规则。
 function M.revoke(opts)
   opts = type(opts) == "table" and opts or {}
   local pack = opts.pack
-  local out = { pack = pack, stopped = {}, tools = 0, failed = {} }
+  local out = { pack = pack, stopped = {}, tools = 0, routes = 0, failed = {} }
   local deps = type(opts.deps) == "table" and opts.deps or {}
 
   if type(pack) ~= "string" or text_of(pack) == "" then

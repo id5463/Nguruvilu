@@ -25,13 +25,78 @@ local function need(name)
   return module
 end
 
---- settings 查询函数。优先级：命令行 > 环境变量 > 设置文件。
+--- 取开头 count 个**字符**（不是字节）。终端打印用。
 ---
---- 命令行那一层必须在这里叠上去：`settings.load` 只读文件，让它知道参数就得把
---- 参数解析塞进 settings —— 那是耦合。
+--- 中文一个字三字节，`text:sub(1, 60)` 会把第 20 个字劈成两半 —— 终端上留一个
+--- 乱码字（实测 `ngu sessions` 每一行末尾都有）。`utf8.len` 解不开的值（外面写坏
+--- 的字节）退回按字节切，别让打印自己崩。
+local function utf8_head(text, count)
+  local chars = utf8.len(text)
+  if not chars then return text:sub(1, count) end
+  if chars <= count then return text end
+  local stop = utf8.offset(text, count + 1)
+  return stop and text:sub(1, stop - 1) or text
+end
+
+--- 安全编码：`host.json_encode` 在两种情况下**抛错**而不是返回 nil —— 值里有
+--- 非法 UTF-8（模型/工具输出里按字节切开的半个汉字），或者值里有它编不了的
+--- 类型。两者都是外面来的数据，不是"程序写错了"。
+---
+--- 注意 `pcall(host.emit, host.json_encode(event))` 这种写法**挡不住**：json_encode
+--- 是实参，在 pcall 调之前就已经算完了 —— 那一抛就是一个栈回溯，`--serve` 直接
+--- 退出。事件流、任务回传、`--json` 的 stdout 都会拿到模型/工具的原样文本，
+--- 所以每一条路都先过这里。
+---
+--- 编不出来时返回一份**能编的替身**（只剩 ev 和一条 encoder_error），而不是 nil：
+--- 调用方拿到的仍是一条合法 JSON 行，界面能看到"这条事件丢了"，而不是整条流断。
+local function safe_encode(value)
+  local ok, text = pcall(host.json_encode, value)
+  if ok and type(text) == "string" then return text end
+  local ev = type(value) == "table" and type(value.ev) == "string" and value.ev or "?"
+  local first = tostring(text):match("^(.-)\n") or tostring(text)
+  local made, fallback = pcall(host.json_encode, { ev = ev, encoder_error = first })
+  return made and type(fallback) == "string" and fallback or "{}"
+end
+
+--- 最近一次「读设置失败」的原因（`settings.load` 抛出的那段人话）。nil = 这一轮读到了。
+---
+--- 为什么要有这个字段：`settings.load` 遇坏文件是 `error`（文件存在但解析不了是
+--- 错误 —— 调用方紧接着要写，拿默认值去写会毁掉用户能救回来的那份）。而
+--- `--serve` 的主循环以前在 pcall 之外调 `settings_for`，一抛整进程退（实测：
+--- 一份截断的 settings.json 让服务在 3 秒内消失、端口空掉）。
+--- 现在这条失败被记下来：进程继续跑、界面能问出原因、盘上那份一个字不动。
+M.settings_error = nil
+
+-- 同一句话只打一次 stderr。--serve 的主循环每 0.5 秒问一次设置，一份一直坏着的
+-- 文件会把同一段话说几百遍 —— 真正的线索被自己的重复埋掉，日志也很快滚没。
+-- 键是"哪一类错"（固定的短标签），值是那句话本身：答案变了就照打。
+local last_reported = {}
+local function report_once(what, message)
+  local text = tostring(message):gsub("%s+$", "")
+  if last_reported[what] == text then return end
+  last_reported[what] = text
+  io.stderr:write(what, "：", text, "\n")
+end
+
 local function settings_for(flags)
   local settings = need("settings")
-  settings.load(host.home)
+  -- **必须 pcall**：`settings.load` 对坏文件是 error，不是返回 nil, err。
+  --
+  -- 失败时的语义是"设置坏了就是坏了，但服务不该陪葬"：
+  --   · 内存里那一层**保持上一份** —— `settings.load` 只在解析成功后才替换内部
+  --     的 file，所以这里读到的还是上一次成功 load 的那份（对应 settings.lua 里
+  --     "先把盘上那份解析出来，成功了才替换内存里的状态"那条注释）；
+  --   · 盘上那份**一个字都没动**：这次失败不触发任何写路径（settings.write 自己
+  --     还会再拒一次：解析不了就一直拒绝覆盖）；
+  --   · 原因记进 M.settings_error，调用方打一行 / 界面上一行说明；
+  --   · 进程继续跑（一次性命令除外：`M.run` 会照着这个字段退 1）。
+  local loaded_ok, load_err = pcall(settings.load, host.home)
+  if loaded_ok then
+    M.settings_error = nil
+  else
+    -- 去掉 "…/settings.lua:571: " 这段位置前缀，剩下的就是 settings.explain 的人话。
+    M.settings_error = tostring(load_err):gsub("^.-:%d+: ", ""):gsub("%s+$", "")
+  end
 
   local overrides = {
     model = flags.model or host.env("NGU_MODEL"),
@@ -327,11 +392,80 @@ end
 --- 白名单而不是"把整个文件发出去"：设置文件里可能有别人塞进来的键（包层的、
 --- 手写的），界面保存时会把整份 POST 回来 —— 没有白名单的话，一次保存就把
 --- 不认识的键一起抹掉了。
--- 哪些键是数字。写错了就是写错，不做"猜你想说的是几"。
+-- 哪些键是数字、以及它们的最小值。写错了就是写错，不做"猜你想说的是几"。
+--
+-- 这张表以前是**死代码**（定义之后 0 处引用，第二轮复测点出来的）：数字键的取值范围
+-- 只有前端 `Settings.tsx` 的 `min` 在拦，而界面能绕开（手写 settings.json、
+-- `ngu config set estimate_ascii_per_token 0`、别的进程/旧版本写的文件）。
+-- 实测 `estimate_ascii_per_token = 0` → `estimate.text("abcdefgh") = inf`：估算变
+-- inf 之后"该不该压"永远为真、摘要后又永远 after>=before 拒绝应用 —— 一条设置
+-- 把压缩卡死。所以这里给每条数字键一个**下限**，写入路径按它拒。
+-- （读侧也有一层回落，见 settings.lua 的 MIN_VALUE —— 文件是手改的那条路只有
+-- 读侧挡得住。）
 local NUMERIC = {
-  context_window = true, max_output_tokens = true, compact_percent = true,
-  tool_timeout_secs = true,
+  -- 窗口/输出：`lua/window.lua:28` 的 MIN_PLAUSIBLE = 1000 是内核收数的下限。
+  context_window = 1000,
+  max_output_tokens = 1,
+  fallback_context_window = 1000,
+  -- `agent/loop.lua:721` 用 `math.min(percent, 95)`：写 0 或负数等于"永远不压"。
+  compact_percent = 1,
+  compact_min_summarize = 1,
+  compact_chunk_tokens = 800,
+  compact_keep_recent = 0,
+  compact_keep_tokens = 0,
+  compact_max_facts = 0,
+  -- 除数：`<= 0` 会算出 inf / 负数（判据在 numeric_ok 里单列：只拒 0 及以下，
+  -- 0.5 是"一个 ASCII 字符算 2 token"的合法用法）。
+  estimate_ascii_per_token = 0,
+  -- 固定开销：负数等于替模型减 token。
+  estimate_per_message = 0,
+  max_steps = 1,
+  tool_timeout_secs = 1,
+  subagent_max_depth = 1,
+  -- `plugin_timeout_secs` / `subagent_wall_secs` / `job_wait_secs` **不在表里**：
+  -- 代码里 0 是"不设上限 / 不等"（见 plugin/protocol.lua 的 `timeout_of` 与
+  -- job_tools.lua 的 `≤0 就是 0`）。给它们设下限 = 把一个有意的开关禁掉。
+  mcp_timeout_secs = 1,
+  download_timeout_secs = 1,
+  pack_copy_timeout_secs = 1,
+  stream_idle_secs = 1,
+  llm_retry_times = 0,        -- 0 = 不重试（agent/loop.lua 注释里写明的）
+  session_list_count = 1,
+  session_open_radius = 0,
+  image_compress_over_kb = 0,
+  image_max_side = 1,
+  image_jpeg_quality = 1,
 }
+
+--- 这个数字键的取值合不合法。返回 true | false, 说明。
+---
+--- 只看顶层键名（`tool_output.head_chars` 这类嵌套的数字不在这里判：它们各自有
+--- 消费方的夹取）。只判"下限 + 是不是有限数"：0.5 个字符一 token 是合法的
+--- （`estimate_ascii_per_token` 写 0.5 实测得 16，界面也允许小数）。
+local function numeric_ok(key, value)
+  local floor = NUMERIC[key]
+  if floor == nil then return true end
+  local number = tonumber(value)
+  if not number then
+    return false, ("%s: 需要数字，收到 %s"):format(key, tostring(value))
+  end
+  if number ~= number or number == math.huge or number == -math.huge then
+    return false, ("%s: 不是有限的数（%s）"):format(key, tostring(value))
+  end
+  -- `estimate_ascii_per_token` 的边界是"**大于 0**"（0 会让估算算出 inf），
+  -- 不是"不小于 1"：0.5 是合法用法（估高一点）。
+  if key == "estimate_ascii_per_token" then
+    if number <= 0 then
+      return false, ("%s: 必须大于 0（收到 %s）—— 0 会让 token 估算算出 inf"):format(
+        key, tostring(value))
+    end
+    return true
+  end
+  if number < floor then
+    return false, ("%s: 不能小于 %s（收到 %s）"):format(key, tostring(floor), tostring(value))
+  end
+  return true
+end
 
 --- 把生效中的设置推给 HTTP 线程（界面读它）。
 ---
@@ -340,6 +474,19 @@ local NUMERIC = {
 function M.publish_settings()
   local store = package.loaded["settings"]
   if type(store) ~= "table" or type(store.path) ~= "function" then return end
+
+  -- JSON 编码的**失败是抛错**（不是返回 nil）：一个含非法 UTF-8 的串（比如按字节
+  -- 切开的密钥掩码）会让 `host.json_encode` error，而这里以前是裸调 —— 那一抛会
+  -- 掉整条 drain_settings 路，`--serve` 进程直接退出（实测：密钥里带中文 →
+  -- `deserialize error: invalid type: byte array` + 栈回溯，服务没了）。
+  -- 推快照是"尽力而为"的事：编不出来宁可推一份只有说明的快照，也不能让界面
+  -- 和整个服务一起死。
+  local function encode_out(value)
+    local ok, text = pcall(host.json_encode, value)
+    if ok and type(text) == "string" then return text, nil end
+    local first = tostring(text):match("^(.-)\n") or tostring(text)
+    return nil, first
+  end
 
   -- 空数组 vs 空对象：`host.json_encode` 把 Lua 的空表一律编成 `{}`，而前端把
   -- `model_options` / `model_catalog` / `providers` 当数组读（`?? []` 兜不住 `{}`：
@@ -355,7 +502,18 @@ function M.publish_settings()
   -- 先确保真读过盘：工作进程刚起、还没走过 settings_for 时，store.route(nil) 读到的
   -- 全是默认值（model=deepseek-v4.1-flash、base_url=""），推上去就是个假的当前路由，
   -- 而且 /models 清单会按空 base_url 查成空。
-  if type(store.load) == "function" then pcall(store.load, host.home) end
+  --
+  -- 这次 load 是**尽力而为**（失败就按内存里上一份继续），但 `M.settings_error`
+  -- 要跟着更新 —— 否则文件修好之后快照里那句"读不了设置"还挂着（实测：把
+  -- settings.json 改回合法内容、等了一轮，页面拿到的 settings_error 仍是旧的）。
+  if type(store.load) == "function" then
+    local loaded_ok, load_err = pcall(store.load, host.home)
+    if loaded_ok then
+      M.settings_error = nil
+    else
+      M.settings_error = tostring(load_err):gsub("^.-:%d+: ", ""):gsub("%s+$", "")
+    end
+  end
 
   -- 发**文件那一层**（含嵌套），不是合并后的值：设置页编辑的就是这个文件，
   -- 合并结果里混着包层和命令行层的覆盖，照着它显示会让人"改完发现没生效"。
@@ -368,25 +526,96 @@ function M.publish_settings()
 
   -- 密钥只报"有没有"和提示：真值进浏览器就等于躺在任何一个开发者工具里。
   --
-  -- 这里**按路径逐个抹**而不是只抹 api_key：实测 search.apiKey（Tavily 的密钥）
-  -- 是原样发出去的 —— 页面上能直接读到一个 tvly-dev-… 的明文。凡是名字像密钥的
-  -- 都算，包括以后新增的。
-  local SECRETS = { "api_key", "search.apiKey", "search.api_key", "relay_token", "relay_url_token" }
+  -- 以前是**按路径逐个抹**的白名单（`SECRETS = {"api_key", "search.apiKey", …}`）：
+  -- 白名单永远补不完 —— 实测 `providers.deepseek.api_key`、`providers.deepseek.token`
+  -- 和 `proxy = "http://user:pass@proxy:8080"` 里的 `user:pass@` 依然原样带出
+  -- （`providers.<id>.*` 的 id 是用户自己起的，路径根本列不完）。所以改成
+  -- **按名字递归**：不看它在第几层，键名像密钥就把字符串值抹掉。
   local has = {}
-  for _, path in ipairs(SECRETS) do
-    local node = layer
-    local parts = {}
-    for part in path:gmatch("[^%.]+") do parts[#parts + 1] = part end
-    for i = 1, #parts - 1 do
-      node = type(node) == "table" and node[parts[i]] or nil
+
+  -- 提示按**字符**切，不按字节：密钥里可以有中文/日文，`sub(1, 3)` 会把一个字
+  -- 劈成两半 → 非法 UTF-8 → `host.json_encode` 直接抛（实测整个 --serve 进程
+  -- 退出，栈顶就是这一行）。`utf8.len` 解不开的值（外面写坏的字节）不切，
+  -- 只说"已设置"。
+  local function hint_of(value)
+    local chars = utf8.len(value)
+    if chars and chars > 8 then
+      local head_end = utf8.offset(value, 4) - 1
+      local tail_start = utf8.offset(value, chars - 3)
+      if head_end and tail_start then
+        return value:sub(1, head_end) .. "…" .. value:sub(tail_start)
+      end
     end
-    local leaf = type(node) == "table" and parts[#parts] or nil
-    local value = leaf and node[leaf] or nil
-    if type(value) == "string" and value ~= "" then
-      has[path] = #value > 8 and (value:sub(1, 3) .. "…" .. value:sub(-4)) or "已设置"
-      node[leaf] = host.json_null
+    return "已设置"
+  end
+
+  -- 键名像密钥吗。判的是**键名**而不是值的样子（`model = "sk-…"` 那种值是用户
+  -- 自己写的模型名，不该被抹）。
+  --
+  -- `token` / `key` 要按**整段**比：`max_output_tokens`、`compact_keep_tokens`
+  -- 名字里都有 tokens，它们是数字，抹掉就变成"设置页少了一栏"。
+  local function looks_secret(name)
+    if type(name) ~= "string" then return false end
+    local lower = name:lower()
+    if lower:find("api_key", 1, true) or lower:find("apikey", 1, true) then return true end
+    if lower:find("secret", 1, true) or lower:find("password", 1, true)
+      or lower:find("passwd", 1, true) then return true end
+    -- `estimate_ascii_per_token` 名字里带 token，可它是个比例（几个 ASCII 字符算
+    -- 1 token），不是凭据 —— 抹了界面上那一栏就没法编辑了。
+    if lower:match("_per_token$") then return false end
+    return lower == "key" or lower:match("_key$") ~= nil
+      or lower == "token" or lower:match("_token$") ~= nil
+  end
+
+  -- 代理地址里的 userinfo（`http://user:pass@proxy:8080` 的 `user:pass@`）是真能用
+  -- 的凭据 —— 任何能 GET /api/settings 的本机进程、任何打开这个页面的人都能拿到。
+  -- 只抹 userinfo，scheme 和 host:port 留着：设置页还看得出配了哪个代理，字段名
+  -- 也不动（`proxy` 还是 `proxy`）。
+  local function mask_userinfo(value, allow_schemeless)
+    local scheme, rest = value:match("^([%a][%w%+%-%.]*://)(.*)$")
+    if not scheme then
+      -- `proxy` 也可以写成 `user:pass@proxy:8080`（不带 scheme）；别的键不这么猜。
+      if not allow_schemeless then return value end
+      scheme, rest = "", value
+    end
+    -- 取**最后一个** `@`：`user:p@ss@host` 这种带 @ 的口令也能整段抹掉。
+    local at = rest:match("^.*()@")
+    if not at then return value end
+    local userinfo = rest:sub(1, at - 1)
+    -- `@` 前面有 `/` 说明这个 @ 在路径里（`http://host/a@b`），不是凭据。
+    if userinfo == "" or userinfo:find("/", 1, true) then return value end
+    return scheme .. "***@" .. rest:sub(at + 1)
+  end
+
+  -- **按名字递归**。同时把 `has[路径]` 记上（提示用，路径用 `.` 拼，和原来的
+  -- SECRETS 写法一致 —— 下面的 has_api_key / search_key_hint 判据仍然是
+  -- `has["api_key"]` 与 `has["search.apiKey"]`）。
+  local function scrub(node, prefix)
+    if type(node) ~= "table" then return end
+    -- 先把键名抄一份：遍历时删键（赋 nil）虽然 Lua 允许，但显式抄一遍更好读。
+    local keys = {}
+    for key in pairs(node) do keys[#keys + 1] = key end
+    for _, key in ipairs(keys) do
+      local value = node[key]
+      local path = prefix == "" and tostring(key) or (prefix .. "." .. tostring(key))
+      if type(value) == "table" then
+        scrub(value, path)
+      elseif type(value) == "string" and value ~= "" and looks_secret(key) then
+        has[path] = hint_of(value)
+        -- 抹成"这个键不存在"而不是写 JSON null：宿主没有 `host.json_null`
+        -- （它是 nil，赋值等于删键），而 null 解码回 Lua 是个 userdata，会让后面
+        -- 所有 `type(v) == "string"` 的判空悄悄失效（ui/src/components/Settings.tsx
+        -- 里那段注释讲的就是这件事）。
+        node[key] = nil
+      elseif type(value) == "string" and value ~= "" then
+        -- userinfo 不管藏在哪个键里都是能用的凭据：`proxy` 最常见，但
+        -- `base_url = "https://user:pass@api.example.com/v1"` 一样会原样带出去。
+        local masked = mask_userinfo(value, tostring(key):lower():find("proxy", 1, true) ~= nil)
+        if masked ~= value then node[key] = masked end
+      end
     end
   end
+  scrub(layer, "")
 
   local has_key = has["api_key"] ~= nil
 
@@ -406,6 +635,31 @@ function M.publish_settings()
   end
   if not has_key and key_from_credentials then
     has_key = true
+  end
+
+  -- 还有第三个来源：环境变量（`NGU_API_KEY` / `OPENAI_API_KEY`，以及选了某家之后
+  -- 那个厂商自己的 `NGU_<ID>_API_KEY` / `env_keys`）。`routes` 与 `doctor` 都认它 ——
+  -- 以前这里的判据只有"文件里有"和"凭据表里有"，于是同一时刻设置页说"还没设置"、
+  -- routes 说"key=有（env:…）"，看的人分不出哪边算数。判据统一成"这一轮到底有没有
+  -- key"，只报有没有、不报值（环境变量的值同样不该进浏览器）。
+  if not has_key and type(host.env) == "function" then
+    local names = { "NGU_API_KEY", "OPENAI_API_KEY" }
+    local provider_name = type(layer.route) == "table" and layer.route.provider or ""
+    if type(provider_name) == "string" and provider_name ~= "" then
+      names[#names + 1] = "NGU_" .. provider_name:upper():gsub("[^%w]", "_") .. "_API_KEY"
+      local identity = package.loaded["llm.providers"]
+        or (pcall(require, "llm.providers") and package.loaded["llm.providers"]) or nil
+      if type(identity) == "table" and type(identity.get) == "function" then
+        local okd, row = pcall(identity.get, provider_name)
+        if okd and type(row) == "table" and type(row.env_keys) == "table" then
+          for _, one in ipairs(row.env_keys) do names[#names + 1] = one end
+        end
+      end
+    end
+    for _, name in ipairs(names) do
+      local value = host.env(name)
+      if type(value) == "string" and value ~= "" then has_key = true break end
+    end
   end
 
   -- 默认值要单独一个变量：下面那段会把 `options` 这个名字再定义一次，用来装
@@ -478,10 +732,16 @@ function M.publish_settings()
     last_pack = M.last_pack,
     has_api_key = has_key,
     -- 凭据表里存的那份没有 hint 可报（我们确实不读它的值来拼提示）；只说"已配置"。
-    api_key_hint = has["api_key"] or (has_key and key_from_credentials and "已配置" or ""),
+    -- 提示（掩码）：文件里的那把 → 按字符打的掩码；只来自凭据表/环境变量的那把
+    -- 没有掩码可给（我们确实不读那种来源的值来拼提示），只说"已配置"。
+    api_key_hint = has["api_key"] or (has_key and "已配置" or ""),
     has_search_key = has["search.apiKey"] ~= nil or has["search.api_key"] ~= nil,
     search_key_hint = has["search.apiKey"] or has["search.api_key"] or "",
     last_apply = M.last_apply,
+    -- 盘上那份设置读不出来的原因（`settings_for` 记的，见文件开头）。空串 = 这一轮
+    -- 读到了。文件坏了的时候**进程还在跑**，靠这个字段让界面说得出来是哪坏了 ——
+    -- 否则设置页只是一片默认值，"我的配置怎么全没了"。
+    settings_error = M.settings_error or "",
   }
 
   -- 设置页要的三样：当前路由、可选模型（/models 缓存）、各家供应商（key 只报有没有）。
@@ -536,12 +796,26 @@ function M.publish_settings()
         return false
       end
       -- legacy：平铺 base_url / api_key / model 的那套（老配置就是它）
+      --
+      -- `has_key` 必须是 legacy **自己**能不能拿到 key，而不是前面那个"任意一家的
+      -- 凭据表非空"的 has_key：实测 credentials 里只有 deepseek 的 key 时，这一行
+      -- 会报 has_key=true，而 routes 同时说"key=无" —— 界面给一个根本打不通的
+      -- 配置打上"有 key"的绿勾。legacy 的 key 只有三个来源：平铺 api_key、
+      -- credentials.legacy、环境变量 NGU_API_KEY / OPENAI_API_KEY。
+      local legacy_has_key = has["api_key"] ~= nil
+        or (type(creds["legacy"]) == "string" and creds["legacy"] ~= "")
+      if not legacy_has_key and type(env) == "function" then
+        for _, name in ipairs({ "NGU_API_KEY", "OPENAI_API_KEY" }) do
+          local value = env(name)
+          if type(value) == "string" and value ~= "" then legacy_has_key = true break end
+        end
+      end
       rows[#rows + 1] = {
         id = "legacy", name = "legacy（平铺配置）",
         api = type(out.route_now) == "table" and out.route_now.api or "openai-completions",
         base_url = (type(out.route_now) == "table" and out.route_now.base_url)
           or (type(layer.base_url) == "string" and layer.base_url) or "",
-        has_key = has_key == true, active = active == "legacy" or active == "",
+        has_key = legacy_has_key, active = active == "legacy" or active == "",
         legacy = true,
       }
       seen["legacy"] = true
@@ -578,7 +852,21 @@ function M.publish_settings()
     end
   end
   if type(host.publish_settings) == "function" then
-    host.publish_settings(host.json_encode(out))
+    -- 编码失败不能把进程带走（见本函数开头的 encode_out）：退一份**形状完全一样、
+    -- 但每个字段都是空值**的快照，并在 error 字段里说清是哪一次编码失败了。
+    -- 界面那边读不到 defaults 就是"默认值一栏空着"，比服务死掉好太多。
+    local text, encode_err = encode_out(out)
+    if text == nil then
+      io.stderr:write(("[serve] 设置快照编不出来：%s\n"):format(tostring(encode_err)))
+      text = encode_out({
+        layer = {}, model_options = EMPTY_ARRAY, model_catalog = EMPTY_ARRAY,
+        defaults = EMPTY_ARRAY, providers = EMPTY_ARRAY, file = store.path(),
+        has_api_key = has_key, has_search_key = out.has_search_key,
+        publish_error = tostring(encode_err),
+        settings_error = M.settings_error or "",
+      }) or "{}"
+    end
+    host.publish_settings(text)
   end
 end
 --- 把"装了哪些包、哪些停着"推给界面（设置页那一栏读它）。
@@ -609,7 +897,17 @@ function M.publish_installed()
 
   if type(host.publish_installed) == "function" then
     -- 空表会被编码成 {} 而不是 []（和 /api/packs 同一个坑）。
-    host.publish_installed(#out == 0 and "[]" or host.json_encode(out))
+    --
+    -- 编码要包 pcall：包名/版本号来自用户磁盘上的目录名，里面可以有非法 UTF-8
+    -- 的字节，而 `host.json_encode` 遇到它是**抛错**，会把推清单这条循环带崩。
+    -- 编不出来就退一份空数组：界面显示"没有装包"，比服务死掉好。
+    local ok_enc, text = pcall(host.json_encode, out)
+    if not ok_enc or type(text) ~= "string" then
+      io.stderr:write("[serve] 已装包清单编不出来："
+        .. (tostring(text):match("^(.-)\n") or tostring(text)) .. "\n")
+      text = "[]"
+    end
+    host.publish_installed(#out == 0 and "[]" or text)
   end
 end
 
@@ -674,7 +972,13 @@ function M.drain_packs(wait_ms)
   if type(host.next_pack_toggle) ~= "function" then return false end
   local text = host.next_pack_toggle(wait_ms or 0)
   if type(text) ~= "string" then return false end
-  local ok, why = M.apply_pack_toggle(text)
+  -- 同 drain_settings：主循环每 0.5 秒调一次，不能让它把服务带走（apply_pack_toggle
+  -- 里要读账本、写标记、推两份快照 —— 每一处都会抛）。
+  local called, ok, why = pcall(M.apply_pack_toggle, text)
+  if not called then
+    report_once("[serve] 切包出错（服务继续跑）", ok)
+    return true
+  end
   if not ok and type(host.log) == "function" then
     host.log { level = "warn", text = "切包失败：" .. tostring(why) }
   end
@@ -819,10 +1123,21 @@ function M.apply_settings(text)
 
   -- 先读盘。没有这一步，`settings.write` 拿到的是空表，一次保存就能把整份
   -- 设置压成一条（实测真的发生了）。
-  local loaded, load_err = store.load(host.home)
+  --
+  -- **必须 pcall**：`settings.load` 对坏文件是 error 而不是返回 nil, err（文件
+  -- 存在但解析不了是错误 —— 调用方紧接着要写，拿默认值去写会毁掉它能救回来的
+  -- 内容）。而这个函数是 `drain_settings` 在 `--serve` 主循环里每 0.5 秒调一次
+  -- 的：裸调的话，一份坏 settings.json + 界面上任何一次保存 = 服务整个退掉。
+  local loaded_call, loaded, load_err = pcall(store.load, host.home)
+  if not loaded_call then
+    local why = tostring(loaded):gsub("^.-:%d+: ", ""):gsub("%s+$", "")
+    M.settings_error = why
+    return 0, ("读不了现有设置，为了不覆盖它，这次一个字都没写：%s"):format(why)
+  end
   if not loaded then
     return 0, ("读不了现有设置，为了不覆盖它，这次一个字都没写：%s"):format(tostring(load_err))
   end
+  M.settings_error = nil
 
   local wrote, failed = 0, {}
   for key, value in pairs(patch) do
@@ -845,13 +1160,24 @@ function M.apply_settings(text)
           expected = type(node)
         end
       end
-      if expected == "number" and value ~= false then
+      -- `NUMERIC` 里的键**一定**是数字（哪怕 DEFAULTS 里没有它 —— `max_output_tokens`
+      -- 就是故意的"不设默认"，于是只看 `expected == "number"` 会漏掉它：实测
+      -- POST {"max_output_tokens": 0} 被写进去了，而内核那边 0 = 不发这一项）。
+      if (expected == "number" or NUMERIC[key] ~= nil) and value ~= false then
         local number = tonumber(value)
         if not number then
           failed[#failed + 1] = ("%s: 需要数字，收到 %s"):format(key, tostring(value))
           value = nil
         else
-          value = number
+          -- 范围校验（NUMERIC）：`estimate_ascii_per_token = 0` 会让估算算出 inf，
+          -- 而那时候界面已经回了一句"已保存"。这里拒掉、原值不动。
+          local fit, why_not = numeric_ok(key, number)
+          if not fit then
+            failed[#failed + 1] = why_not
+            value = nil
+          else
+            value = number
+          end
         end
       end
       if value ~= nil then
@@ -861,6 +1187,7 @@ function M.apply_settings(text)
       end
     end
   end
+  -- 写完之后重读一次，让内存里的合并结果跟上（写了几个键就有几个键变了）。
   pcall(store.load, host.home)
   local why = #failed > 0 and table.concat(failed, "; ") or nil
   -- 记一笔给界面看：一次保存里哪些键被拒，页面上要说得出来，否则"点了保存什么
@@ -874,8 +1201,24 @@ function M.drain_settings(wait_ms)
   if type(host.next_settings) ~= "function" then return false end
   local text = host.next_settings(wait_ms or 0)
   if type(text) ~= "string" then return false end
-  M.apply_settings(text)
-  M.publish_settings()
+  -- **必须 pcall**：这个函数是 `--serve` 主循环每 0.5 秒调一次的，一抛整进程退。
+  -- 一份坏 settings.json、一条带非法 UTF-8 的键值都能让 apply_settings/publish 抛
+  -- （实测过：密钥里带中文 → json_encode 抛 → 服务没了）。排进来的这条改动没写成
+  -- 就是没写成，回一句 stderr 就好，服务得活着等下一次。
+  local applied, wrote_or_err, why = pcall(M.apply_settings, text)
+  if not applied then
+    report_once("[serve] 应用设置出错（服务继续跑）", wrote_or_err)
+  elseif type(why) == "string" and why ~= "" then
+    -- 有键被拒：`apply_settings` 自己已经把细节写进 `M.last_apply`（含 models /
+    -- credential 两条附注），界面读得到 —— 这里**不要**用一份简版盖掉它。
+    -- stderr 也要有一行（界面可能没有人在看），同一句只打一次。
+    report_once("[serve] 这次保存有键被拒", why)
+  end
+  -- 快照同步也要兜：里面还有 json_encode（非法 UTF-8 会抛）。
+  local pushed, push_err = pcall(M.publish_settings)
+  if not pushed then
+    report_once("[serve] 推设置快照出错（服务继续跑）", push_err)
+  end
   return true
 end
 
@@ -929,7 +1272,15 @@ function M.publish_packs()
   if type(host.publish_packs) == "function" then
     -- 空表会被编码成 `{}` 而不是 `[]`（Lua 的空表既可能是字典也可能是数组），
     -- 而页面那边按数组读 —— 收到 `{}` 就是"一个包都没有"，永远装不上任何界面。
-    host.publish_packs(#packs == 0 and "[]" or host.json_encode(packs))
+    -- 编码包 pcall：`id` / `dir` 来自磁盘上的目录名（可以是非法 UTF-8），而
+    -- json_encode 遇到那种串是抛错 —— 一抛就把推清单这条路带崩。
+    local ok_enc, text = pcall(host.json_encode, packs)
+    if not ok_enc or type(text) ~= "string" then
+      io.stderr:write("[serve] 包清单编不出来："
+        .. (tostring(text):match("^(.-)\n") or tostring(text)) .. "\n")
+      text = "[]"
+    end
+    host.publish_packs(#packs == 0 and "[]" or text)
   end
   return packs
 end
@@ -959,7 +1310,16 @@ function M.publish()
     -- 空表必须发 `[]` 而不是 `json_encode({})` 出来的 `{}`：前端 api.ts 的 sessions()
     -- 要求数组，空 home（第一次装）拿到 `{}` 会让侧栏直接报错。同文件装包/包清单
     -- 两处早就这么写了（`#out == 0 and "[]"`），这里是唯一漏掉的一处。
-    host.publish_sessions(#list == 0 and "[]" or host.json_encode(list))
+    -- 编码包 pcall：会话 id 与标题来自磁盘上的文件（标题是模型/用户的原样文本，
+    -- 可以含非法 UTF-8），而 json_encode 遇到那种串是抛错 —— 一抛就把推清单这条
+    -- 循环带崩。编不出来退一份空数组（侧栏空着，但服务还活着）。
+    local ok_enc, text = pcall(host.json_encode, list)
+    if not ok_enc or type(text) ~= "string" then
+      io.stderr:write("[serve] 会话清单编不出来："
+        .. (tostring(text):match("^(.-)\n") or tostring(text)) .. "\n")
+      text = "[]"
+    end
+    host.publish_sessions(#list == 0 and "[]" or text)
   else
     io.stderr:write("[serve] 读不了会话列表")
     io.stderr:write("\n")
@@ -1048,7 +1408,12 @@ function M.handle_prompt(flags, wait_ms)
         end
       end
       -- 事件只进本进程的 bus（host.emit）—— 小前端（iframe）直连它的 /events。
-      local emit_ok, emit_err = pcall(host.emit, host.json_encode(event))
+      --
+      -- **先编码再 pcall**：`pcall(host.emit, host.json_encode(event))` 里的
+      -- json_encode 是实参，pcall 还没调它就先算完了 —— event 里带着模型/工具的
+      -- 原样文本（可以是非法 UTF-8），那一抛就绕过 pcall 把 --serve 带走。
+      -- safe_encode 编不出来会退一条只剩 ev 的替身：流不断，界面也知道丢了一条。
+      local emit_ok, emit_err = pcall(host.emit, safe_encode(event))
       if not emit_ok then
         io.stderr:write("[serve] emit 失败: " .. tostring(emit_err))
         io.stderr:write("\n")
@@ -1056,7 +1421,7 @@ function M.handle_prompt(flags, wait_ms)
     end,
   })
   if not run_ok then
-    host.emit(host.json_encode({ ev = "error", message = tostring(run_err) }))
+    host.emit(safe_encode({ ev = "error", message = tostring(run_err) }))
   end
 
 
@@ -1116,7 +1481,9 @@ function M.serve(flags)
         pcall(host.net.request, {
           url = entry .. "/api/internal/changed", method = "POST",
           headers = { { "content-type", "application/json" } },
-          body = host.json_encode({ session = pinned_session, reason = "session.new" }),
+          -- `session.new` / `session.start` 这种通知里的会话 id 也来自命令行/磁盘，
+          -- 一样可能带非法 UTF-8 —— 编码失败会让 `pcall(net.request, ...)` 之前就抛。
+          body = safe_encode({ session = pinned_session, reason = "session.new" }),
           timeout = 2,
         })
       end
@@ -1204,19 +1571,19 @@ function M.serve(flags)
   -- 而不是自己 while 空转：宿主的实现里，等 0 毫秒就是立刻返回，于是这个循环
   -- 会以 CPU 能做到的最快速度重复问"有活吗"——实测空闲时占满一个核。
   -- 500 毫秒只是"没有活时最长睡多久"，有活立刻醒，所以它不影响响应速度。
+  -- 上一轮推上去的 `settings_error` 结论（见循环末尾那句：变了就重推一次快照）。
+  local last_settings_error = M.settings_error
   while true do
     -- 每轮先把界面提交的设置/启停写完：改了，这一轮就该用新值。
     M.drain_settings(0)
     M.drain_packs(0)
-    -- 会话清单定期重推：它是**快照**，而 sessions/<id>/endpoint 这类文件会被
-    -- 别的进程随时写出/删掉（比如 server-ops 起了一份对话进程）。不重推的话，
-    -- 界面要等到某个回合结束才看见"这个对话已经有自己的端口了"。
-    -- 每 20 圈推一次（默认一圈 500ms 等待，约 10 秒），开销是读一遍清单。
+    -- 兜底重推：清单是**快照**（running / streaming 都从 `.running` / `.partial` 标记算出来，
+    -- 见 session/list.lua），而这些标记会被那个对话**自己的进程**随时写出/删掉 —— 包括
+    -- 别人起的进程（server-ops 的 `ngu-conversation start`）。正常路径是事件触发（下面那条），
+    -- 这一条只兜住"外部 CLI 直接改盘、没人通知入口"：每 20 圈（约 10 秒）重推一次。
+    -- 注意别指望 port / endpoint：清单里本来就没有端口这一列，端口的事在 workers.json
+    -- （见 host/registry.rs）与 /api/procs。
     publish_tick = publish_tick + 1
-    -- 每 2 圈（约 1 秒）推一次：回合跑在别的工作进程里时，这边只能靠定时推送
-    -- 把 running / 标题 / 次序更新给界面，20 圈（约 10 秒）太慢。
-    -- 1 秒一次。缓存之后整份清单只要 3 毫秒（命中缓存时），这个频率很便宜 ——
-    -- 而"回合跑在别的工作进程里"时，入口只能靠定时推送才知道它结束了。
     -- 触发式重推：脏位来自工作进程（或自己那一轮）的 POST；置了才重推，
     -- 并 emit 一条 sessions.changed → 壳的 EventSource 立刻去取列表。
     if type(host.sessions_dirty) == "function" and host.sessions_dirty() then
@@ -1225,7 +1592,7 @@ function M.serve(flags)
         pcall(host.emit, host.json_encode({ ev = "sessions.changed" }))
       end
     end
-    -- 兜底（外部 CLI 直接改盘、没人通知入口时）：每 20 圈（约 10 秒）重推一次。
+    -- 兜底那一条（见上）。
     if publish_tick % 20 == 0 then
       M.publish()
     end
@@ -1235,7 +1602,34 @@ function M.serve(flags)
     -- 子进程那套（serve/isolate.lua、agent.spawn）是**给包做子代理**用的：
     -- 一个包可以让别的对话当它的子代理，或者让自己成为别人的子代理。
     -- 把它放进核心循环，就把"平等实例"变成了"上下级" —— 那是错的位置。
-    M.handle_prompt(flags, 500)
+    --
+    -- **必须 pcall**：这个循环是 `--serve` 进程的命。以前这里是裸调，一抛就整进程
+    -- 退 —— 实测一份截断的 settings.json 让服务在 3 秒内消失、端口空掉（用户看到
+    -- 的是"服务没了"，而正确行为是"这一轮跳过 + 一行说明"）。`settings_for` 现在
+    -- 自己兜住了 `settings.load`，但 `handle_prompt` 里还调 llm / tools / 包 ——
+    -- 那些也都是会抛的，同样不该把服务带走。
+    local turned, turn_err = pcall(M.handle_prompt, flags, 500)
+    if not turned then
+      -- 同一类错只打一次（每 0.5 秒一轮，一份一直坏着的文件会说几百遍）。
+      report_once("[serve] 这一轮出错（服务继续跑）", turn_err)
+    end
+    -- 设置文件读不出来时**也说一句**：`settings_for` 现在不抛了（抛会把服务带走），
+    -- 但那样一来坏文件就静默了 —— 用户只看到"设置页一片默认值"。这一行是那件事
+    -- 唯一的出口（同一句话只打一次；文件修好之后 M.settings_error 会变 nil，下次
+    -- 再坏还会重新说一遍）。
+    if M.settings_error then
+      report_once("[serve] 读不了设置（服务继续跑；盘上那份一个字没动）", M.settings_error)
+    end
+    -- 那句原因变了（坏了 → 修好了 → 又坏了）就重推一次快照：界面上的
+    -- `settings_error` 不能停在旧结论上 —— 文件修好之后还挂着"读不了设置"，
+    -- 看的人只会以为自己的修复没生效。
+    if M.settings_error ~= last_settings_error then
+      last_settings_error = M.settings_error
+      local pushed = pcall(M.publish_settings)
+      if not pushed then
+        io.stderr:write("[serve] 推设置快照失败（服务继续跑）\n")
+      end
+    end
 
     -- 后台作业/子代理完成自动回传（回合外）：结算的 notify 作业 → 合成一条提示，
     -- POST 给自己的 /api/prompt，让这个会话自动开下一轮。
@@ -1253,7 +1647,9 @@ function M.serve(flags)
             url = ("http://127.0.0.1:%d/api/prompt"):format(port),
             method = "POST",
             headers = { { "content-type", "application/json" } },
-            body = host.json_encode(body),
+            -- 作业输出是子进程的原样字节（可以是非法 UTF-8）：encode 是实参，在
+            -- pcall 之前就求值了 —— 一抛就是"后台作业回传把服务打死"。
+            body = safe_encode(body),
             timeout = 2,
           })
           if not okp or sent == nil then
@@ -1324,7 +1720,9 @@ local function list_sessions(positionals)
       print(("%-46s %6s %s %s"):format(id:sub(1, 46),
         type(row.messages) == "number" and tostring(row.messages) or "-",
         row.running and "*" or (row.empty and "·" or " "),
-        title:gsub("%s+", " "):sub(1, 60)))
+        -- 标题截断按**字符**不按字节：标题是中文时 `sub(1, 60)` 会切在某个字中间，
+        -- 终端上留下一个乱码字（实测每行末尾都有）。id 是 ASCII，按字节切没问题。
+        utf8_head(title:gsub("%s+", " "), 60)))
     end
   end
   if shown == 0 then
@@ -1516,6 +1914,17 @@ ngu —— 单个 exe 的 AI 对话 Agent（Rust 宿主 + Lua 5.5 内核 + 一�
   end
 
   local get = settings_for(parsed.flags)
+  -- 一次性命令（`-p` / `--json`）遇坏 settings.json：**照 `config` 的语义退 1**。
+  --
+  -- 为什么不跟 `--serve` 一样继续跑：这条路会真的发一次请求、把结果打到 stdout。
+  -- 读的是默认值（没有 key、没有 base_url）却装作成功了，脚本那边只会把"没回复"
+  -- 当成模型的问题。退 1 + 一句人话，让调用方知道是配置坏了、该改哪。
+  -- 文件仍然一个字没动（load 失败不触发任何写路径）。
+  if M.settings_error then
+    io.stderr:write(M.settings_error .. "\n")
+    io.stderr:write("cli.main: 设置文件读不出来，这次请求没有发出去（文件原样没动）。看 `ngu doctor`。\n")
+    return 1
+  end
 
   local prompt = parsed.flags.prompt
   if prompt == nil or prompt == "-" then
@@ -1535,8 +1944,12 @@ ngu —— 单个 exe 的 AI 对话 Agent（Rust 宿主 + Lua 5.5 内核 + 一�
   -- worker 拿不到 session 的原因 —— 它们连这句话都没等到。
   local sink
   if parsed.flags.json then
+    -- 一行一个事件，而不是一行一个人看的排版：调用方（派子代理的程序）按行解析。
+    -- 模型/工具的原样文本可以带非法 UTF-8（半个汉字），`host.json_encode` 遇到它
+    -- 是**抛错** —— 这里以前是裸调，那一抛会打断整轮并把栈回溯混进 stdout 的
+    -- 事件流里。`safe_encode` 编不出来会退一条只剩 ev 的替身，流仍是合法 JSONL。
     sink = function(event)
-      io.stdout:write(host.json_encode(event), "\n")
+      io.stdout:write(safe_encode(event), "\n")
       io.stdout:flush()
     end
   end

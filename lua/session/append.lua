@@ -197,6 +197,11 @@ function M.partial(session, turn, text, thinking)
   if type(session) ~= "table" or type(session.id) ~= "string" or session.id == "" then
     return nil, "session.partial: 第一个参数必须是一个会话"
   end
+  -- id 要拼进路径：`path_of`（jsonl 那条）早就拦了 `[/\\]`，这里漏了 ——
+  -- 审计实测 `session.id = "../../escape-p2"` 会把 `.partial` 写到 home 外。
+  if session.id:find("[/\\]") or session.id:find("%.%.") then
+    return nil, ("session.partial: 会话 id 里有路径成分：%q"):format(session.id)
+  end
   if type(turn) ~= "string" or turn == "" then
     return nil, "session.partial: turn 必须是非空字符串"
   end

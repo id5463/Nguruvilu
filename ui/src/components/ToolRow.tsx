@@ -1,4 +1,4 @@
-import { memo, useState, type CSSProperties } from 'react';
+import { memo, useEffect, useRef, useState, type CSSProperties } from 'react';
 import type { ToolCall } from '../types';
 
 export type ToolRowProps = {
@@ -36,6 +36,9 @@ const S: Record<string, CSSProperties> = {
   ms: { flex: 'none', color: 'var(--muted, #71717a)', fontSize: 12, fontVariantNumeric: 'tabular-nums' },
   note: { flex: 'none', fontSize: 12, fontWeight: 600 },
   arg: { flex: '1 1 auto', minWidth: 0, overflow: 'hidden', whiteSpace: 'nowrap', textOverflow: 'ellipsis', color: 'var(--muted, #71717a)', fontFamily: MONO, fontSize: 12 },
+  // 被裁时的那一句提示。不抢参数的颜色（muted，但比参数再小半号），也不允许被压掉
+  // （flex: none）—— 它存在的全部意义是"在被裁的时候还在"。
+  more: { flex: 'none', color: 'var(--muted, #71717a)', fontSize: 11, whiteSpace: 'nowrap', opacity: 0.9 },
   chev: { flex: 'none', marginLeft: 'auto', paddingLeft: 4, color: 'var(--muted, #71717a)', fontSize: 10, transition: 'transform .12s ease' },
   panel: { padding: '2px 11px 11px', borderTop: '1px dashed var(--border, #e4e4e7)' },
   // 大写微标签：一眼区分"输入"和"输出"，比中文标签占的横向空间小
@@ -77,7 +80,19 @@ const previewOf = (args: unknown): string => {
   return text.length > MAX_PREVIEW ? `${text.slice(0, MAX_PREVIEW - 1)}…` : text;
 };
 
-// 空对象也当没参数：展开后只看到一个 `{}` 对用户没有信息量。
+/**
+ * 这一行的参数在**这一行上**是不是没显示全。
+ *
+ * 判据有两个来源，缺一个都会漏：
+ *   1. `previewOf` 自己截了（超过 MAX_PREVIEW 就由它补了 `…`）—— 与容器宽度无关。
+ *   2. 没超 MAX_PREVIEW 但容器太窄，CSS 的 `textOverflow: ellipsis` 把它裁了。
+ *      这一条只有渲染后才知道（`scrollWidth > clientWidth`），所以是 ref + 副作用，
+ *      并挂一个 ResizeObserver 跟窗口宽度变化。
+ *
+ * 为什么要报：以前窄屏上参数被裁在字符中间，视觉上像"参数就是这么短"，
+ * 用户根本不知道展开这一行能看到完整的（真机 390 截图就是这么误读的）。
+ * 所以截断时在同一行末尾明确写一句"展开看全部"，而不是只靠一个可能被切掉的省略号。
+ */
 const argsPretty = (args: unknown): string => {
   const empty = typeof args === 'object' && args !== null && !Array.isArray(args) && Object.keys(args).length === 0;
   return args === undefined || args === null || empty ? '（无参数）' : serialize(args, true);
@@ -102,6 +117,21 @@ const ToolRow = memo(function ToolRow({ call }: ToolRowProps) {
   const clipped = clip(body);
   const ms = typeof call.ms === 'number' ? call.ms : null;
 
+  // 参数预览是不是被容器裁了（见预览处的注释）。折起来的时候量一次，展开后不用量。
+  const argRef = useRef<HTMLSpanElement | null>(null);
+  const [argCut, setArgCut] = useState(false);
+  useEffect(() => {
+    const el = argRef.current;
+    if (el === null) return undefined;
+    const measure = () => setArgCut(el.scrollWidth > el.clientWidth + 1);
+    measure();
+    // 拖动窗口宽度（或者别的面板挤过来）都要重量：裁不裁是布局出来的，不是算出来的。
+    const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(measure) : null;
+    observer?.observe(el);
+    return () => observer?.disconnect();
+  }, [preview, open]);
+  const hidden = argCut || preview.endsWith('…');
+
   return (
     <div style={S.row}>
       <button
@@ -117,7 +147,10 @@ const ToolRow = memo(function ToolRow({ call }: ToolRowProps) {
         <span style={S.name}>{call.name}</span>
         {status === 'ok' && ms !== null && <span style={S.ms}>{ms}ms</span>}
         {status === 'error' && <span style={{ ...S.note, ...TONE.error }}>报错</span>}
-        <span style={S.arg}>{preview}</span>
+        <span ref={argRef} style={S.arg}>{preview}</span>
+        {/* 截断了就明说"还有内容，点这行看" —— 说的和做的在同一行上，不用去猜。
+            只在折叠时出现：展开后参数就在下面，这话就多余了。 */}
+        {hidden && !open ? <span style={S.more} aria-hidden="true">·展开看全部</span> : null}
         <span style={{ ...S.chev, transform: open ? 'rotate(90deg)' : 'none' }} aria-hidden="true">
           ▶
         </span>

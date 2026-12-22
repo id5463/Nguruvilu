@@ -120,6 +120,20 @@ function Probe([string]$code) {
   return (Ngu @('--script', 'tmp\cert-probe.lua'))
 }
 
+# 写探针用的 YAML/JSON：**不带 BOM**。
+#
+# `Set-Content -Encoding UTF8` 在 PS 5.1 里写 BOM（EF BB BF），pwsh 7 里不写 ——
+# 同一个脚本在两个 shell 下跑出的文件字节不同，于是"认证"的结果跟着不同：
+#   * assembly.yaml 带 BOM 时 `assembly.read` 认不出首行的 `stages:`，
+#     报"这一行既不是 key: value 也不是 - item"（实测 5.1 = READ ERROR，7 = lua=2 mcp=2）。
+#   * bundle.json 带 BOM 时 `host.json_decode` 直接解不开（实测 with_bom=false）。
+# 这两个解析器都是仓库自己的代码（不在我这次的改动范围里），所以不指望它们去 BOM；
+# 认证脚本自己写出去的东西就该是两边一致的字节。这里沿用上面 Probe 已经用过的那条
+# `UTF8Encoding($false)` 写法 —— 同一件事在同一个文件里不该有两种做法。
+function Write-Utf8NoBom([string]$path, [string]$text) {
+  [IO.File]::WriteAllText($path, $text, (New-Object Text.UTF8Encoding($false)))
+}
+
 # ---------------------------------------------------------------- 各节
 
 function Section-程序 {
@@ -224,7 +238,7 @@ function Section-包 {
   $yaml = Join-Path $repo 'tmp\cert\yamltest'
   Remove-Item $yaml -Recurse -Force -ErrorAction SilentlyContinue
   New-Item -ItemType Directory -Force -Path $yaml | Out-Null
-  @"
+  $yamlDoc = @"
 version: 1
 name: t
 stages:
@@ -239,7 +253,8 @@ stages:
     command: node
   - id: y
     command: node
-"@ | Set-Content (Join-Path $yaml 'assembly.yaml') -Encoding UTF8
+"@
+  Write-Utf8NoBom (Join-Path $yaml 'assembly.yaml') $yamlDoc
   $probe = @'
 require("assembly.read")
 local doc = require("assembly.read").read("__DIR__")
@@ -261,7 +276,7 @@ print(("lua=%d mcp=%d"):format(#(s.lua or {}), #(s.mcp or {})))
 
   $bundlePath = Join-Path $repo 'tmp\cert\bundle.json'
   $fixtures = (Join-Path $repo 'scripts\fixtures') -replace '\\', '/'
-  @"
+  $bundleDoc = @"
 {
   "name": "cert-bundle", "version": "1.0.0",
   "requires": [ { "name": "一个命令行工具", "check": "ver > nul", "install": "echo ok" } ],
@@ -270,7 +285,8 @@ print(("lua=%d mcp=%d"):format(#(s.lua or {}), #(s.mcp or {})))
     { "name": "demo-ui", "url": "$fixtures/demo-ui-pack" }
   ]
 }
-"@ | Set-Content $bundlePath -Encoding UTF8
+"@
+  Write-Utf8NoBom $bundlePath $bundleDoc
   $bhome = NewHome 'bundle'
   $first = (WithHome $bhome { Ngu @('pack', 'bundle', $bundlePath) 40 })
   $second = (WithHome $bhome { Ngu @('pack', 'bundle', $bundlePath) 40 })

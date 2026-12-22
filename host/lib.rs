@@ -39,8 +39,16 @@ use std::path::PathBuf;
 /// 会话列表由内核发布、看得见，点进去却 404 —— HTTP 线程在进程的当前目录里找
 /// `<id>.jsonl`。两处兜底不一样，就等于两个 home，而那种 404 看起来像"会话不存在"。
 pub fn home_dir() -> PathBuf {
+    // 空串等于"没设"：启动器/包装脚本常把环境变量写成 `NGU_HOME=`，而
+    // `var_os` 对空串照样给 `Some("")` —— 于是 `host.home` 变成空串，所有
+    // `settings.path()` 都指向空路径。实测 `--home=` 起服务：HTTP 端口先绑好、
+    // `--serve` 打印"服务在 ..."，然后 `publish_settings` 一句
+    // `settings.path: 没有 home 目录` 的栈回溯收场。宁可退回默认 home，也不要
+    // 一个"服务起来了却什么都读不到"的半截进程。
     if let Some(dir) = std::env::var_os("NGU_HOME") {
-        return PathBuf::from(dir);
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
+        }
     }
     let base = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))

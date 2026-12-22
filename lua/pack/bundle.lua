@@ -94,23 +94,71 @@ end
 
 -- 一条记录追加进 bundles.json。和 `pack.ledger` 的 mutate_file 同一条道理，也同一
 -- 种做法：读→改→写期间别人可能也写了这份文件，所以每轮重读原始字节、重算新表、
--- 落盘前再比一次；变了就整轮重来。（宿主没有原子 CAS，所以窗口缩到最小而不是零；
--- 这里不写"锁文件"——没有 O_EXCL 的锁在并发下是假的，比不做更坏，见 pack/ledger。）
+-- 落盘前再比一次；变了就整轮重来。
+--
+-- # 这不是锁，也别假装是
+--
+-- 宿主的 fs 既没有独占创建（O_EXCL）也没有 rename-if-equal / lockf，
+-- `host.fs.write` 是无条件覆盖。Lua 侧用 `exists → write` 拼出来的"锁文件"在两个
+-- 写者同一毫秒进来时两边都判"空"，那不是互斥，那是一个看起来像锁的竞态 —— 比不写
+-- 更坏，因为读代码的人会以为这里安全（见 `pack.ledger` 里那段同样的说明）。
+--
+-- 这里能做的只有把竞态窗口缩到最小：每轮重读字节，落盘前再比一次。真正的修法是
+-- 宿主给一个 `host.fs.claim(path)`（O_CREAT|O_EXCL，返回是否真拿到）或一个
+-- `host.fs.cas(path, 旧字节, 新字节)`，那时把这里换成 `claim` + `cas` 就是十几行。
+--
+-- # 为什么再加一次 stat 门槛（文件大小 + mtime）
+--
+-- 上面那次重读是"把整份文件读进 Lua 再逐字节比"：bundles.json 会长到几百 KB，而
+-- 绝大多数轮次里它根本没变。先用 `host.fs.list(父目录)` 那一行里已有的 size/mtime
+-- 判一次"变了没有"（一次目录 readdir、一个 stat），没变才读内容；变了（或 stat
+-- 拿不到）就照旧走重读比对那条路 —— 于是"正常一次追加"少一次整文件读，而并发时
+-- 该重试的还是重试。stat 只当快路径的门槛，不当真相：判"没变"的依据仍然是字节相等。
 local APPEND_TRIES = 8
+
+-- 文件在不在、多大、mtime 多少：从父目录的 `list` 一眼看过去（`host.fs.list` 每条
+-- 都带 size 和 mtime，见 host/fs/list.rs）。父目录列不出来（或条目不是文件）就
+-- 返回 nil —— 调用方那时只能退回"读出来比"那条路。
+local function stat_of(path)
+  local parent, name = path:match("^(.*)/([^/]+)$")
+  if not parent or not name then return nil end
+  if parent == "" then parent = "/" end
+  local entries = host.fs.list(parent)
+  if type(entries) ~= "table" then return nil end
+  for _, entry in ipairs(entries) do
+    if entry.name == name then
+      if entry.is_dir then return nil end
+      return { size = entry.size, mtime = entry.mtime }
+    end
+  end
+  -- 不在 = 还没人写过它。返回一个"空"的 stat，让调用方知道"这次是首次创建"。
+  return { size = 0, mtime = 0, absent = true }
+end
+
+local function same_stat(a, b)
+  if a == nil or b == nil then return false end
+  if a.absent or b.absent then return (a.absent or false) == (b.absent or false) end
+  return a.size == b.size and a.mtime == b.mtime
+end
 
 local function append_doc(record)
   local path = ledger_path()
   local last_why
   for _ = 1, APPEND_TRIES do
     local before = host.fs.exists(path) and host.fs.read(path) or nil
+    local before_stat = stat_of(path)
     local doc, read_err = read_doc()
     if not doc then return nil, read_err end
     doc.bundles[#doc.bundles + 1] = record
-    local now = host.fs.exists(path) and host.fs.read(path) or nil
-    if now == before then
-      local wrote, why = write_doc(doc)
-      if not wrote then return nil, why end
-      return true
+    -- 先 stat、再重读字节：stat 说"没变"而字节其实变了（同一秒里写的两遍、stat 拿
+    -- 不到）时，字节比对仍然抓得住它。两道任一不过就重来。
+    if same_stat(before_stat, stat_of(path)) then
+      local now = host.fs.exists(path) and host.fs.read(path) or nil
+      if now == before then
+        local wrote, why = write_doc(doc)
+        if not wrote then return nil, why end
+        return true
+      end
     end
     last_why = "bundles.json 在读和写之间变了"
   end
@@ -123,6 +171,29 @@ local function is_remote(source)
   return source:match("^https?://") ~= nil or source:match("^github:") ~= nil
 end
 
+-- 一份清单/目录最多多大。清单是外部输入（URL 拿来的，别人给的），`host.json_decode`
+-- 会把它整份吃进内存、再展开成一棵 Lua 表（表比 JSON 文本大几倍）。`host.fs.read`
+-- 那条路自己就有 64 MiB 上限（见 host/fs/read.rs），但 `host.net.download` 落到盘上
+-- 那一条没有 —— 所以这里量一次再读，不把一份几百 MB 的"清单"读进 Lua。
+local MAX_DOC_BYTES = 8 * 1024 * 1024
+
+local function doc_size_ok(path, what)
+  local entries = host.fs.list(path:match("^(.*)/[^/]+$") or ".")
+  local name = path:match("([^/]+)$")
+  if type(entries) == "table" then
+    for _, entry in ipairs(entries) do
+      if entry.name == name and not entry.is_dir then
+        local size = tonumber(entry.size) or 0
+        if size > MAX_DOC_BYTES then
+          return nil, ("%s 有 %d 字节，超过上限 %d；这不像一份清单"):format(what, size, MAX_DOC_BYTES)
+        end
+        return true
+      end
+    end
+  end
+  return true
+end
+
 local function fetch_text(url)
   if type(host.net) ~= "table" or type(host.net.download) ~= "function" then
     return nil, "宿主没有 host.net.download"
@@ -132,6 +203,12 @@ local function fetch_text(url)
   local wait = tonumber(setting("download_timeout_secs", 300)) or 300
   local got, err = host.net.download { url = url, path = path, timeout = wait }
   if not got then return nil, tostring(err) end
+  -- 超了就不读、立刻删掉临时文件：留着它谁也不再管。
+  local fine, size_err = doc_size_ok(path, url)
+  if not fine then
+    pcall(host.fs.remove, path)
+    return nil, ("下载清单 %s 失败：%s"):format(url, tostring(size_err))
+  end
   local body = host.fs.read(path)
   pcall(host.fs.remove, path)
   if type(body) ~= "string" then return nil, ("读不了下载下来的 %s"):format(url) end
@@ -150,6 +227,10 @@ function M.read(source)
     body, err = fetch_text(source)
     if not body then return nil, ("下载清单 %s 失败：%s"):format(source, tostring(err)) end
   else
+    -- 本地那份也量一次：`host.fs.read` 自己有 64 MiB 上限，但这里的清单本来
+    -- 几百 KB 就够大了，超了就早说，别先把一份 50 MB 的"清单"读进 Lua。
+    local fine, size_err = doc_size_ok(source, source)
+    if not fine then return nil, size_err end
     body = host.fs.read(source)
     if type(body) ~= "string" then return nil, ("读不了 %s"):format(source) end
   end

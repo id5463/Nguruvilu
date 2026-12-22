@@ -21,14 +21,25 @@ local function show(value, mask)
     return "(没有)"
   end
   if type(value) == "string" then
+    -- 打码按**字符**切，不按字节：key 里可以有中文，`sub(1, 4)` 会把一个字劈成两半
+    -- → 终端上一段乱码（往 JSON 里写就是非法 UTF-8，host.json_encode 直接抛）。
     if mask and #value > 4 then
-      return value:sub(1, 4) .. "..." .. ("(%d 位)"):format(#value)
+      local chars = utf8.len(value)
+      local head = chars and value:sub(1, utf8.offset(value, math.min(3, chars + 1)) - 1)
+        or value:sub(1, 4)
+      return head .. "..." .. ("(%d 位)"):format(#value)
     end
     return value
   end
   if type(value) == "table" then
-    local encoded = host.json_encode and host.json_encode(value)
-    return encoded or "(表)"
+    -- pcall：打印的值来自用户/包的 settings.json，里面可以是非法 UTF-8 或函数；
+    -- 裸调 `host.json_encode` 遇到那种值是**抛错**，`ngu config list` 会崩在
+    -- 半路（前面几行已经打出去了）。编不出来就说"(表)"。
+    if type(host) == "table" and type(host.json_encode) == "function" then
+      local ok, encoded = pcall(host.json_encode, value)
+      if ok and type(encoded) == "string" then return encoded end
+    end
+    return "(表)"
   end
   return tostring(value)
 end

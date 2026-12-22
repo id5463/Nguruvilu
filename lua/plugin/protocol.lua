@@ -47,7 +47,23 @@ local function request(entry, frame, timeout, fallback)
   if not sent then
     return nil, ("写不进插件 %q 的 stdin"):format(entry.id)
   end
+  -- 超时的归一化只在这一处做：调用方可以传 nil（用默认值）、正数（秒数）、
+  -- 0 或负数（不设上限）。以前这里是 `(timeout or 5) * 1000` —— 0 在 Lua 里是
+  -- 真值，于是 `plugin_timeout_secs = 0` 一路传下来会变成"deadline 就是现在"，
+  -- 调用当场报"0 秒内没有回答"，看起来像插件坏了。pack.load 那一侧做过一次
+  -- 迂回（把 0 换成 2 百万秒），但别的调用方（探针、包里的 Lua、宿主桥）传 0
+  -- 照样会炸 —— 所以语义必须落在本函数里，别指望每个调用方都替我们翻译。
   local limit = timeout_of(timeout, fallback or CALL_TIMEOUT)
+  -- 「不设上限」这条路的出口只有两个：插件回话，或者它退出（下面的 `alive`）。
+  -- 宿主没装 `proc.alive` 时第二个出口不存在，nil 会变成一个真的死循环 —— 那种
+  -- 情况下宁可退回默认等待：卡着不回答至少报得出来。
+  --
+  -- `alive` 先取成局部量：以前循环里直接写 `host.proc.alive(pid)`，宿主少装这个
+  -- 函数时整个调用会炸在"调用 nil"，而报出来的那句话跟插件、跟超时都没关系。
+  local alive = type(host.proc.alive) == "function" and host.proc.alive or nil
+  if limit == nil and alive == nil then
+    limit = fallback or CALL_TIMEOUT
+  end
   local deadline = limit and (host.now() + limit * 1000) or nil
   local stderr_seen = {}
   local dropped, too_big = 0, 0
@@ -85,7 +101,7 @@ local function request(entry, frame, timeout, fallback)
         return message
       end
     end
-    if not host.proc.alive(entry.pid) then
+    if alive and not alive(entry.pid) then
       local tail = #stderr_seen > 0 and ("；它说：" .. table.concat(stderr_seen, " / ")) or ""
       return nil, ("插件 %q 已退出%s"):format(entry.id, tail)
     end
@@ -101,9 +117,11 @@ local function request(entry, frame, timeout, fallback)
   if dropped > 0 then
     notes[#notes + 1] = ("%d 帧因堆不下被挤掉"):format(dropped)
   end
-  return nil, ("插件 %q 在 %s 秒内没有回答 %s%s")
-    :format(entry.id, tostring(limit or 0), frame.op,
-      #notes > 0 and ("；" .. table.concat(notes, "；")) or "")
+  -- 措辞按有没有上限分两种：`limit == nil` 时打一句"在 0 秒内"是假的 —— 那是
+  -- "不设上限"，而不是"零秒就超时"，两种读法对应完全不同的排查方向。
+  local span = limit and ("在 %s 秒内"):format(tostring(limit)) or "在不设上限的等待里"
+  return nil, ("插件 %q %s没有回答 %s%s"):format(entry.id, span, frame.op,
+    #notes > 0 and ("；" .. table.concat(notes, "；")) or "")
 end
 
 --- 起一个插件并问它有什么。

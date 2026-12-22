@@ -8,7 +8,7 @@ import ChatStream from '../components/ChatStream';
 import Composer from '../components/Composer';
 import {
   base, cancel, forkSession, openSession, prompt, sessions as listSessions,
-  listAgents, agentLog, type AgentRow,
+  listAgents, agentLog, isTimeout, type AgentRow,
 } from '../services/api';
 import { connect } from '../services/sse';
 import type { LinkState } from '../services/sse';
@@ -159,7 +159,14 @@ const S: Record<'banner' | 'error' | 'errorWrap' | 'composer' | 'build' | 'tools
   },
 };
 
-const reasonOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+// 等太久（`api.ts` 的 TimeoutError）与"服务端说不"要分开说：前者是"后端可能没在跑
+// 或这一步太慢"（可以重试/看状态），后者是"它明确拒绝了你"。以前一律只印 message，
+// 两种长得一样。`isTimeout` 是 api.ts 早就导出的判据，这里第一次用上。
+const reasonOf = (e: unknown): string => {
+  const message = e instanceof Error ? e.message : String(e);
+  if (isTimeout(e)) return `等太久：${message}`;
+  return message;
+};
 
 /**
  * 这一份是哪个程序、什么时候编的、home 在哪。
@@ -434,7 +441,11 @@ export function App() {
             // 新对话一开就刷侧栏：后端在 session.start 时会重推清单，这里立刻取一次，
             // 否则"刚开的对话"要等回合结束才出现在列表里。
             void refresh();
-          } else if (ev.session !== active.current) {
+          } else if (typeof ev.session === 'string' && ev.session !== active.current) {
+            // 只滤"别的会话"的事件。**没有 ev.session 的全局事件要放行**：
+            // `sessions.changed` 这种整份清单变更的事件就是这种 —— 以前它带着
+            // undefined 来比 `!== active.current` 必然成立，被静默丢掉（壳层认它、
+            // 界面一层零命中）。放行之后 `reduce` 的 default 分支会兜住它（不改状态）。
             return;
           }
           // 回合一开始就刷一次侧栏 —— 绿点（running）是这个清单里的字段，

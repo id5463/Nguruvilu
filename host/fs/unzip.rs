@@ -49,6 +49,22 @@ pub fn unzip(archive_path: &str, dest_dir: &str, strip: Option<&str>) -> Result<
             .by_index(index)
             .with_context(|| format!("reading entry {index} of {archive_path}"))?;
         let raw = entry.name().replace('\\', "/");
+        // 绝对路径条目显式拒绝，而不是靠后面"重建相对路径 + 前缀比对"变成"没逃出去"。
+        // 为什么：`/tmp/evil-abs.txt` 单看各段都普通（没有 `..`，重建出的相对路径也在
+        // 目标目录之内），于是它会被**静默地**当成 `tmp/evil-abs.txt` 写下去 —— 既不是
+        // 调用方要的东西，也不像被拒绝过。归档里出现绝对路径本身就是个信号：要么打包
+        // 脚本写错了，要么是冲着写到目标目录外来设的；让装包停下来报出来，比悄悄换个
+        // 落点更诚实。这里看的是 `entry.name()`（压缩包里的原样名字），不是
+        // `mangled_name()`/`enclosed_name()` 那种已经洗过一遍的，所以前导 `/` 还在。
+        if raw.starts_with('/') {
+            bail!("{archive_path} 里的条目 {raw} 是绝对路径，拒绝解压（只接受相对条目）");
+        }
+        // 盘符（`C:/x`、`C:x`）同理：在 Windows 上它是一段 Prefix，在 Unix 上会被当成
+        // 一个普通目录名 "C:" —— 同一个归档在两个平台上一个被拒一个被写下，不如所有
+        // 平台都拒掉，行为可预期。
+        if raw.as_bytes().get(1) == Some(&b':') {
+            bail!("{archive_path} 里的条目 {raw} 带盘符（类似 C:），拒绝解压");
+        }
         let mut parts: Vec<&str> = Vec::new();
         for part in raw.split('/') {
             if part.is_empty() || part == "." {

@@ -48,6 +48,15 @@
   .item .t { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .item:hover { background: rgba(127,127,127,.12); }
   .item.on { background: rgba(47,111,235,.20); }
+  /* 空对话（只有 header、一句都没说过）：内核的清单一直带 `empty` 字段，壳以前
+     根本没读它 —— 于是"点了新对话还没说话"的行和聊了几十轮的行同字号、同颜色、
+     同权重，点进去才发现什么都没有。这里只做视觉分层（颜色降一档 + 斜体 + 一枚
+     「空」小标），排序和点击行为一个字都不动：顺序仍然是服务端按 mtime 给的。 */
+  .item.empty .t { color: var(--dim); font-style: italic; }
+  .item.empty .tag {
+    flex: none; align-self: center; padding: 0 5px; border: 1px solid var(--border);
+    border-radius: 999px; font-size: 10.5px; line-height: 1.5; color: var(--dim);
+  }
   /* 键盘用户靠这一圈知道焦点在哪：默认 outline 会被 `border:0` 和 overflow 吃掉 ——
      shell 的列表项是唯一能到达对话的入口，看不见焦点就等于没法用键盘打开对话。 */
   .item:focus-visible, button.new:focus-visible, #menu:focus-visible {
@@ -159,13 +168,18 @@ const pending = new Map();  // id -> 占位标题
 // （取清单是事件触发的），可"这个 id 在不在清单里"只有清单知道 —— 存一份给它用。
 let latest = [];
 
-function item(id, title, when, running) {
+function item(id, title, when, running, empty) {
   const b = document.createElement('button');
-  b.className = 'item';
+  b.className = empty ? 'item empty' : 'item';
   b.dataset.id = id;
   // 完整标题放 title 属性：按钮里的文字是被 CSS 截断的那个，悬停要能看全。
-  b.title = (running ? (title || id) + " · 运行中" : (title || id));
+  b.title = (running ? (title || id) + " · 运行中" : (title || id))
+    + (empty ? " · 空对话（还没发过消息）" : "");
   b.dataset.title = title || id;
+  // 空对话这件事也要能用非视觉通道读出来：上面只是降了颜色，屏幕阅读器/色弱用户
+  // 拿到的是同一个按钮。aria 里给它一句（标题本身已经被内核写成"（新对话 · 还没发消息）"，
+  // 但那是标题文本、不是状态）。
+  if (empty) b.dataset.empty = '1';
   if (running) {
     const d = document.createElement('span');
     d.className = 'dot';
@@ -175,6 +189,12 @@ function item(id, title, when, running) {
   label.className = 't';
   label.textContent = title || id;
   b.appendChild(label);
+  if (empty) {
+    const tag = document.createElement('span');
+    tag.className = 'tag';
+    tag.textContent = '空';
+    b.appendChild(tag);
+  }
   if (when) {
     const s = document.createElement('span');
     s.className = 'when';
@@ -302,12 +322,18 @@ async function load() {
     const list = document.getElementById('list');
     list.replaceChildren();
     for (const row of rows.slice(0, 200)) {
-      list.appendChild(item(row.id, row.title || row.id, ago(row.mtime ? row.mtime * 1000 : 0), row.running === true));
+      // `row.empty` 是内核给的（`count==0 and not streaming`，见 lua/session/list.lua）。
+      // 严格 `=== true`：旧内核/别处给的清单里这个字段可能缺，缺了就当"不空"（
+      // 保持老样子渲染，比给所有会话都打上「空」要安全）。
+      list.appendChild(item(row.id, row.title || row.id, ago(row.mtime ? row.mtime * 1000 : 0), row.running === true, row.empty === true));
     }
     // 清单里还没出现的 pending 会话：先挂在最上面（服务端推出来之后自动接手）。
     for (const [id, title] of pending) {
       if (!rows.some((row) => row.id === id)) {
-        list.prepend(item(id, title, '', false));
+        // 占位那条也标成空：它正是"刚建好、还没发消息"的对话，服务端清单推出来
+        // 之后行会换成真行（`empty:true` 同样成立）—— 不统一的话列表刷新时同一行
+        // 会先灰一下、再恢复成正常权重，看着像状态变了。
+        list.prepend(item(id, title, '', false, true));
       }
     }
     if (shown.id) {
@@ -384,9 +410,27 @@ document.getElementById('new').onclick = async () => {
 // 触发 `hashchange`，这份脚本不会再跑一遍 —— 以前那种情况壳会停在上一个会话，
 // 地址栏与画面不一致（实测 CDP Page.navigate 到 `#s=不存在` 时，画面还是旧那一条，
 // `#note` 那句提示也不会出现）。这里同时挂 hashchange，把两种入口并成一条路。
-function fromHash() {
+
+// 从地址栏的 `#s=<会话>` 里取出会话 id（没有就是空串）。两个入口共用这一份。
+//
+// 为什么不是一行 `decodeURIComponent(m[1])`：那个函数遇到非法 `%` 序列
+// （`#s=%`、`#s=%zz`、`#s=100%` 里那个落单的 %）会 **抛 URIError**。以前它裸在
+// `fromHash()` 和 `hashchange` 的顶层 —— 实测（CDP，headless Chrome）：`/` 带 `#s=%`
+// 加载时 `fromHash()` 抛出，`await load()` 之后那段启动脚本就地死掉（列表照出、
+// 但一个 iframe 都没挂、`#note` 不吭声）；`hashchange` 那条更明显 —— 改 hash 到
+// `#s=%` 时 URIError 直接扔在监听器里，画面还停在旧对话。地址栏是用户/书签/
+// 别的页面能直接改的东西，不该成为"整个壳白掉/画面与地址不一致"的入口。
+// 解不开就退回原始串：`#s=100%` 这种手写 id 里的 % 本来就可能是字面量，退回
+// 去至少让地址栏与画面对得上（`show()` 之后会用 encodeURIComponent 把它重新
+// 编码进 iframe 地址，`note()` 也会说清单里没有这个对话），比静默切到别的对话好。
+function hashId() {
   const m = /#s=([^&]+)/.exec(location.hash);
-  const want = m ? decodeURIComponent(m[1]) : '';
+  if (!m) return '';
+  try { return decodeURIComponent(m[1]); } catch (e) { return m[1]; }
+}
+
+function fromHash() {
+  const want = hashId();
   if (want) {
     show(want);
     return;
@@ -399,7 +443,7 @@ function fromHash() {
   fromHash();
 })();
 window.addEventListener('hashchange', () => {
-  if (decodeURIComponent((/#s=([^&]+)/.exec(location.hash) || [0, ''])[1]) === shown.id) return;
+  if (hashId() === shown.id) return;
   fromHash();
 });
 

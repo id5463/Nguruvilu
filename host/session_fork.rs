@@ -116,6 +116,12 @@ pub fn fork(home: &str, session: &str, at: &str) -> Result<Forked> {
             if t.is_empty() {
                 return None;
             }
+            // 外部编辑器/Windows 工具写的会话文件可能带 UTF-8 BOM。serde_json 不认它，
+            // 于是一整行解析失败：带 BOM 的 header 行就成了"没有 header"，fork 出来的
+            // 新会话 header 悄悄丢掉 model / cwd（实测：BOM 会话 fork 后 header 只剩
+            // type/id/时间戳）。读端（Lua 的 session.list/read）是剥 BOM 的，这里也得剥，
+            // 否则 fork 是唯一把带 BOM 的 "好文件" 判成 "没有 header" 的地方。
+            let t = t.strip_prefix('\u{feff}').unwrap_or(t);
             serde_json::from_str::<Value>(t).ok()
         })
         .collect();
@@ -234,6 +240,11 @@ pub fn fork(home: &str, session: &str, at: &str) -> Result<Forked> {
     let mut messages = 0usize;
     for i in include {
         let raw = lines[i].trim();
+        // 上面解析时剥了 BOM，这里复制也要剥：带 BOM 的文件第一行如果正好是一条消息
+        // （没有 header 的老文件），原样抄过去就是"新文件中间某行以 U+FEFF 开头" —— 读端
+        // 解那行会失败（`session.read` 对坏行是报错而不是跳过），fork 反而把一份能读的
+        // 会话变成读不了的。BOM 只该出现在文件最开头，而新文件的第 1 行是我们自己写的 header。
+        let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
         out.push_str(raw);
         out.push('\n');
         if parsed.get(i).and_then(|v| v.as_ref()).is_some_and(|r| r.get("role").is_some()) {

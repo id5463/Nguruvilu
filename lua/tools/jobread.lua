@@ -20,6 +20,65 @@ local text_util = require("text")
 local DEFAULT_BYTES = 1024 * 1024
 local MAX_BYTES = 4 * 1024 * 1024
 
+-- 长凭据 token 的掩码（和 host/agents.rs 的 `redact` 同一套规则、同一个输出形状）。
+--
+-- 为什么在 Lua 这边也做一份、而不是只靠 Rust 读口：`--serve` 的两条 HTTP 读口
+-- （/api/log、/api/agents*）只有 Rust 管得到，但 `delegate_check` / `jobs.take` 的
+-- 输出是**直接进模型上下文和回传消息**的 —— 子代理的日志里本来就有
+-- `API_KEY=sk-…`、`Authorization: Bearer …`（审计实测 job-1.log 一条 90 字节里 4 次），
+-- 不抹的话 key 就顺着"它最后的回答"进下一轮 prompt。
+--
+-- 为什么只按前缀白名单（sk- / tvly- / user_ / Bearer ）：通用"长随机串"规则会把
+-- base64 图片、sha256、长 hash 全误伤 —— 那些是正常内容。前缀前一字节还必须是
+-- 空白/标点（不能是字母数字），否则 `task-list-of-things` 这种普通长词里的 `sk-`
+-- 会被当成 key 抹掉。
+--
+-- 掩码形如 `sk-FAKE…7890`（首尾各留 4 字）：够人认出"是哪把 key"，不够任何人拿它
+-- 发请求。这个函数**幂等**（掩码里 `…` 不在字符集内，剩下的 4 字又不到阈值），
+-- 所以读口里外各套一层不会越抹越长。
+local LEAD, TAIL = 4, 4
+local RULES = {
+  { prefix = "sk-", set = "[A-Za-z0-9_%-]", min = 20 },
+  { prefix = "tvly-", set = "[A-Za-z0-9_%-]", min = 20 },
+  { prefix = "user_", set = "[A-Za-z0-9_]", min = 40 },
+  { prefix = "Bearer ", set = "[A-Za-z0-9_.%-]", min = 20 },
+}
+
+local function boundary(text, at)
+  if at <= 1 then return true end
+  local prev = text:sub(at - 1, at - 1)
+  return prev:match("[A-Za-z0-9_%-%.]") == nil
+end
+
+function M.redact(text)
+  if type(text) ~= "string" or text == "" then return text end
+  local out, copied, pos, len = {}, 1, 1, #text
+  while pos <= len do
+    local start, stop
+    for _, rule in ipairs(RULES) do
+      if text:sub(pos, pos + #rule.prefix - 1) == rule.prefix and boundary(text, pos) then
+        local after = pos + #rule.prefix
+        local s, e = text:find(rule.set .. "+", after)
+        -- find 回的是"第一个出现的位置"：只有正好落在前缀后面才算这个 token 的身体。
+        if s == after and (e - s + 1) >= rule.min then
+          start, stop = after, e
+        end
+        break
+      end
+    end
+    if start then
+      out[#out + 1] = text:sub(copied, start - 1)
+      out[#out + 1] = text:sub(start, start + LEAD - 1) .. "…" .. text:sub(stop - TAIL + 1, stop)
+      copied = stop + 1
+      pos = stop + 1
+    else
+      pos = pos + 1
+    end
+  end
+  out[#out + 1] = text:sub(copied)
+  return table.concat(out)
+end
+
 local function raw_tail(path, bytes)
   bytes = tonumber(bytes) or DEFAULT_BYTES
   if bytes < 4096 then bytes = 4096 end
@@ -124,7 +183,12 @@ function M.summary(path, opts)
       summary.failure = tostring(ev.message or "错误")
     end
   end
-  summary.answer = table.concat(texts)
+  -- 抹掉凭据再交出去：`answer` 会进 delegate_check 的"它最后的回答"，也就是
+  -- **下一轮 prompt 和回传消息** —— key 不该走这条路。`failure` 同理：401 的报错
+  -- 原文会把收到的 key 回显一遍（lua/llm.lua 的 redact 只按"已知 key 字面值"替换，
+  -- 子代理命令行里的那把不是父进程手里那把，这里只能按形状认）。
+  summary.answer = M.redact(table.concat(texts))
+  if type(summary.failure) == "string" then summary.failure = M.redact(summary.failure) end
   return summary
 end
 
@@ -157,6 +221,9 @@ function M.readable(path, opts)
     local body_lines = {}
     for index = started, #lines do body_lines[#body_lines + 1] = lines[index] end
     local body = table.concat(body_lines, "\n")
+    -- 先抹再切：反过来切在 token 中间会留下一个不到阈值的半截 key（<20 字就不匹配），
+    -- 那半截照样是真值的开头。redact 幂等，多套一层无害。
+    body = M.redact(body)
     if #body > chars then body = "…" .. text_util.tail(body, chars) end
     return body, { thinking = thinking, events = 0, tools = 0, json_lines = total }
   end
@@ -197,7 +264,7 @@ function M.readable(path, opts)
   if #out == 0 and thinking > 0 then
     out[#out + 1] = ("（尾段只有思考 %d 条，还没有正文）"):format(thinking)
   end
-  local body = table.concat(out, "\n")
+  local body = M.redact(table.concat(out, "\n"))
   if #body > chars then body = "…" .. text_util.tail(body, chars) end
   return body, { thinking = thinking, events = #events, tools = tools, json_lines = total }
 end

@@ -44,6 +44,7 @@ fn parse(lua: &Lua, raw: Table) -> mlua::Result<Request> {
         body: raw.get("body")?,
         timeout: raw.get("timeout")?,
         idle_timeout: raw.get("idle_timeout")?,
+        drain_after_stop_secs: raw.get("drain_after_stop_secs")?,
         proxy: raw.get("proxy")?,
     })
 }
@@ -70,9 +71,13 @@ pub fn install(lua: &Lua, host: &Table) -> Result<()> {
     // Lua registry rather than borrowed. The alternative — passing a borrowed
     // Function into a `Box<dyn Fn>` — cannot work, because the box makes no
     // promise about which Lua state it belongs to.
+    // `drain_after_stop_secs`：第三位置参数，也认请求表里的同名字段（和
+    // `idle_timeout` 一个规矩）。见 `stream.rs` 里 `run()` 那段 —— 回调说"停"
+    // 之后还读多久，只有调用方（哪家协议、要不要等 usage 帧）知道答案。
+    // 不给 = 0 = 说了停就关 socket（旧行为）。
     table.set(
         "stream",
-        lua.create_function(|lua, (raw, idle): (Table, Option<u64>)| {
+        lua.create_function(|lua, (raw, idle, drain): (Table, Option<u64>, Option<u64>)| {
             let req = parse(lua, raw.clone())?;
             let callback: mlua::Function = raw.get("on_event")?;
             let key = lua.create_registry_value(callback.clone())?;
@@ -81,6 +86,7 @@ pub fn install(lua: &Lua, host: &Table) -> Result<()> {
             let result = stream(
                 req,
                 idle,
+                drain,
                 Box::new(move |event| {
                     let Ok(callback) = state.registry_value::<mlua::Function>(&key) else {
                         return false;

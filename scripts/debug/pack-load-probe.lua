@@ -1,4 +1,7 @@
--- 包系统装载探针：把 pack.load 需要的兄弟模块装好，按账本装载包，打印 报告 + override marker + 插件工具是否可用。\n-- 用法：NGU_HOME=<临时 home> ngu --script scripts/debug/pack-load-probe.lua [PROBE_SESSION=<会话id>]\n-- 把 pack.load 需要的兄弟模块先加载进 package.loaded（正常流程由 init.lua 装好）
+-- 包系统装载探针：把 pack.load 需要的兄弟模块装好，按账本装载包，打印 报告 + override marker + 插件工具是否可用。
+-- 用法：NGU_HOME=<临时 home> ngu --script scripts/debug/pack-load-probe.lua [PROBE_SESSION=<会话id>]
+-- 把 pack.load 需要的兄弟模块先加载进 package.loaded（正常流程由 init.lua 装好）
+-- （上面三行原来把 "\n" 写成了字面量，注释读成一行 —— 现在各占一行。）
 for _, mod in ipairs({ "pack.scope", "pack.ledger", "pack.content", "pack.install", "pack.uninstall", "pack.manifest",
   "settings", "state", "mcp.client", "mcp.tools", "plugin.protocol", "plugin.register",
   "assembly.read", "assembly.plan", "loader.apply", "tools.registry", "tools.builtin" }) do

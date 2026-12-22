@@ -32,7 +32,13 @@ local function mask(value)
   if #value <= 4 then
     return ("(%d 位)"):format(#value)
   end
-  return value:sub(1, 4) .. "..." .. ("(%d 位)"):format(#value)
+  -- 按**字符**切前 4 个，不按字节：key 里可以有中文/日文，按字节切会把一个字劈成
+  -- 两半 —— 终端上是一段乱码，而这份文本再往 JSON 里走就会抛（非法 UTF-8）。
+  -- `utf8.len` 解不开的（外面写坏的字节）退回按字节，别让 doctor 自己崩。
+  local chars = utf8.len(value)
+  local head = chars and value:sub(1, utf8.offset(value, math.min(4, chars + 1)) - 1)
+    or value:sub(1, 4)
+  return head .. "..." .. ("(%d 位)"):format(#value)
 end
 
 --- 发一个最小的请求，看 key 和地址通不通。返回 true | false, 说明。
@@ -278,9 +284,19 @@ function M.run(flags)
 
   print("")
   print("凭据")
+  -- 报的是**这一轮真正会发出去的那把 key**，不是只报 settings.json 的平铺 api_key。
+  --
+  -- 以前只读平铺 api_key：按推荐做法把 key 存进 credentials.json（界面「存 key」就是
+  -- 这条）或者配了该厂商的环境变量之后，doctor 仍然打 `[!!] api_key 空 —— 发不出
+  -- 请求`，而 routes 同一时刻说"key=有（credentials:deepseek）"。两处判据分裂，
+  -- 用户看不出哪边说了算 —— 就变成"体检说我没 key，可我明明刚存了"。
+  local route = settings.route(nil)
   local key = get("api_key")
   if type(key) == "string" and key ~= "" then
     ok("api_key", mask(key))
+  elseif type(route.key) == "string" and route.key ~= "" then
+    -- 有 key，但不在平铺那一格：说清是从哪来的（不印值）。
+    ok("api_key", ("有（%s，不在 settings.json 的 api_key 里）"):format(tostring(route.key_from)))
   else
     bad("api_key", "空 —— 发不出请求")
   end
@@ -288,6 +304,19 @@ function M.run(flags)
   print("")
   print("其他")
   note("compact_percent", tostring(get("compact_percent")))
+  -- 估算系数：写坏了（0 / 负数 / 不是数）要说出来。否则"我在文件里写了 0，
+  -- 怎么还是按 4 算"没有下文 —— 而 0 会让 `estimate.text()` 算出 inf（压缩门
+  -- 永远超阈值、摘要后又永远 after>=before 拒绝应用），这条恰恰是最该在体检里
+  -- 被指出来的那类问题。读侧回落了但**文件没改**，所以这里报的是"文件该改"。
+  local per_note = type(settings.sanitized) == "function" and settings.sanitized() or nil
+  local per_bad = type(per_note) == "table" and per_note["estimate_ascii_per_token"] or nil
+  if type(per_bad) == "table" then
+    bad("estimate_ascii_per_token",
+      ("不是正数（文件里写的是 %s），这次按默认值 %s 算 —— 文件一个字没改，去改掉或删掉它")
+      :format(tostring(per_bad.got), tostring(per_bad.used)))
+  else
+    note("estimate_ascii_per_token", tostring(get("estimate_ascii_per_token")))
+  end
   -- max_steps 内核不读（预算属于包，契约 §5.7）：印出来必须说清，否则它看起来像个
   -- 有的旋钮 —— 用户改了没反应，只会怀疑设置没存进去。
   note("max_steps", ("%s（内核不读这一项；步数上限属于包）"):format(tostring(get("max_steps"))))
@@ -303,7 +332,13 @@ function M.run(flags)
     return 0
   end
   if type(key) ~= "string" or key == "" then
-    note("跳过", "没有 api_key")
+    -- 平铺 api_key 空不表示"没 key"：credentials.json 或环境变量里有一把（上面那条
+    -- 凭据已经说过了）。用路由解析出的那把来判，否则"有 key 却被跳过"。
+    if type(route.key) ~= "string" or route.key == "" then
+      note("跳过", "没有 api_key")
+      return 0
+    end
+    note("跳过", "key 不在 settings.json 的 api_key 里（在 credentials/环境变量）—— 这一项只做配置链路的自检，不发请求")
     return 0
   end
 

@@ -65,6 +65,22 @@ end
 
 -- 一个窗口里每行"去掉首尾空白后"都对得上 → 差异只可能在缩进/行尾空白/换行上。
 -- 行数不一致的窗口不比，省掉 O(n·m) 的假线索。
+--
+-- # 为什么有个上限
+--
+-- 这个函数是 O(文件行数 × old 行数)：模型把几百行整段贴进 old 而差了一处空白时，
+-- 滑动找窗口要比较几十万次（20000 行文件 × 300 行 old = 6M 次 ≈ 135ms 实测，
+-- 每 100 万次约 45ms）。这一步只是**失败之后找线索**：线索值 50ms，不值 2 秒的
+-- 停顿，更不该让"没找到"看起来像卡死。
+-- 上限按"比较次数的预算"写，而不是"old 最多 50 行"：后者会把最常见的场景一起
+-- 挡掉（3000 行文件里贴 80 行 old 只差一处空白 —— 那正是最需要线索的时候），
+-- 而次数是真正决定耗时的那个量。100 万次 ≈ 45ms，是能接受的线索预算。
+--
+-- 超上限的退路是**一条不需要对齐的提示**（old 几行、文件几行、乘积超了、把它缩到
+-- 要改的那几行再调），不是沉默：**判定仍然只认逐字比对**，这里只是少给一行
+-- "最接近第 N 行"的猜测，绝不能因为不做窗口对齐就让 ok 变宽或变窄。
+local WINDOW_LIMIT = 1000000 -- 比较次数上限（= 文件行数 × old 行数）
+
 local function window_at(file_lines, old_lines)
   local span = #old_lines
   if span == 0 or #file_lines < span then return nil end
@@ -97,6 +113,19 @@ end
 local function nearest(text, old, crlf)
   local file_lines, old_lines = lines_of(text), lines_of(old)
   if #old_lines == 0 or #file_lines == 0 then return nil end
+
+  -- 窗口对齐是 O(文件行数 × old 行数)。超上限就跳过它（原因见 WINDOW_LIMIT 上面那段），
+  -- 但仍要给一句有用的东西：说明"没逐字命中"这件事没变，只是不再猜行号。
+  if #file_lines * #old_lines > WINDOW_LIMIT then
+    local hint = ("old 有 %d 行、这份文件有 %d 行，乘积 %d 超过窗口对齐的上限 %d，所以不再找"
+      .. "\"最接近第几行\"。把 old 缩到你真要改的那几行（带上下一两行上下文）再调，"
+      .. "就能拿到行号/空白差异的线索 —— 逐字比对的判定不受影响，它本来就只认原文。")
+      :format(#old_lines, #file_lines, #file_lines * #old_lines, WINDOW_LIMIT)
+    if crlf and not old:find("\r", 1, true) then
+      hint = hint .. "另外：文件是 CRLF 换行。"
+    end
+    return hint
+  end
 
   local at = window_at(file_lines, old_lines)
   if at then

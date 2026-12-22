@@ -70,6 +70,21 @@ function M.job_list()
   return table.concat(lines, "\n")
 end
 
+--- wait_ms 没给时的默认等待：`settings.job_wait_secs`（秒）→ 毫秒；没设或 ≤0 就是 0。
+---
+--- 为什么敢把它当默认（上一轮不敢）：那时 jobs.wait 对"不存在的作业 / 已死的 pid"
+--- 会阻塞满预算 —— `job_output { id = "job-999", wait_ms = 60000 }` 真的卡 60 秒。
+--- 现在 wait 第一圈就越过这些（.exit 已落盘、meta 不存在、pid 已不在、按了停止），
+--- 已经结算的作业毫秒级返回，只有"真在跑"的作业才会等 —— 而这正是"读它的输出"时
+--- 模型想要的：等到它结算，一次拿到完整答案，而不是轮询十几遍。
+--- 预算本身和 `jobs.wait` 用的是同一个数（wait_cap_ms），一处改两处生效。
+local function default_wait_ms(mod)
+  if type(mod.wait_cap_ms) ~= "function" then return 0 end
+  local ok, cap = pcall(mod.wait_cap_ms)
+  if ok and type(cap) == "number" and cap > 0 then return math.floor(cap) end
+  return 0
+end
+
 function M.job_output(args)
   args = type(args) == "table" and args or {}
   local id = trim(args.id)
@@ -77,8 +92,15 @@ function M.job_output(args)
   if id == "" then return "要给 id（job 号）。" end
   local mod = jobs()
   if not mod then return "内核里没有 tools.jobs。" end
-  local wait_ms = tonumber(args.wait_ms) or 0
-  if wait_ms > 0 then pcall(mod.wait, id, wait_ms) end
+  -- 没给 wait_ms 才用默认；显式给 0 就是"看一眼，不等"（模型轮询时不该被卡）。
+  local wait_ms = tonumber(args.wait_ms)
+  if wait_ms == nil then wait_ms = default_wait_ms(mod) end
+  local waited = 0
+  if wait_ms > 0 then
+    local clock = host.now and host.now() or nil
+    pcall(mod.wait, id, wait_ms)
+    if clock and host.now then waited = math.max(0, host.now() - clock) end
+  end
   local ok, out, err = pcall(mod.output, id, tonumber(args.tail) or 60)
   if not ok then return "job_output 失败：" .. tostring(out) end
   if not out then return tostring(err) end
@@ -86,6 +108,16 @@ function M.job_output(args)
   local head = code ~= nil
     and ("作业 %s：已结束，退出码 %s"):format(id, tostring(code))
     or ("作业 %s：还在跑（还没有退出码）"):format(id)
+  -- 等了多久要说出来：默认等（job_wait_secs）之后模型才知道"还没跑完"是等过了才说的，
+  -- 以及下一把可以给 wait_ms = 0 只看一眼、别每次都等满。
+  if wait_ms > 0 then
+    local cap = default_wait_ms(mod)
+    head = head .. ("（等了 %dms%s）"):format(
+      math.floor(waited), waited >= wait_ms and "，到上限" or "")
+    if cap > 0 then
+      head = head .. ("；不等要给 wait_ms = 0；上限是 settings.job_wait_secs=%d 秒"):format(math.floor(cap / 1000))
+    end
+  end
   local body = tostring(out.text or "")
   if body == "" then return head .. "\n（还没有输出）" end
   return head .. "\n输出（末尾）：\n" .. body

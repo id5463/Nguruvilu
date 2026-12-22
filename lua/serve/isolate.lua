@@ -69,8 +69,16 @@ function M.run_turn(flags, body, wait_ms)
     local count = 0
     for _, line in ipairs(lines) do
       if type(line) == "string" and line ~= "" then
-        host.emit(line)
-        count = count + 1
+        -- `host.emit` 收的是 Rust 的 String：**非法 UTF-8 会抛**（`bad argument #1:
+        -- incomplete utf-8 byte sequence`）。子进程 stdout 是它原样吐的字节（工具
+        -- 输出/模型文本可以是半个汉字），以前这里裸调 —— 一抛就把父进程（入口）
+        -- 带走。转发本来就是"能转就转"，转不了就报一行到 stderr，别把父进程打死。
+        local emitted, why = pcall(host.emit, line)
+        if emitted then
+          count = count + 1
+        else
+          io.stderr:write("[isolate] 子进程有一行事件转不了：" .. tostring(why):sub(1, 120) .. "\n")
+        end
       end
     end
     return count

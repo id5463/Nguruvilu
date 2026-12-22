@@ -17,6 +17,36 @@ local text_util = require("text")
 
 local DEFAULT_TAIL = 200
 
+-- # 为什么**落盘侧不掩码**（.sh / .meta / .log 一律原样写）
+--
+-- 作业的 `.sh`（`job.start` 写的命令脚本）和 `.meta` 里第 1 段（command）是**要真的
+-- 拿去执行的**：把 `API_KEY=sk-…` 改成 `sk-FAK…7890`，子代理/后台命令就拿到一把
+-- 无效的 key，作业当场跑不起来 —— 掩码是为了不泄露，不是为了把活弄坏。
+--
+-- `.log` 是子进程自己 stdout/stderr 的重定向（`RUNNER` 里的 `> "$2"`），Lua 这边
+-- 根本没有机会"写之前掩"：内容由被跑的那个进程决定。
+--
+-- 所以掩码只在**读口**做（jobs.output / jobs.take / jobread.readable 与
+-- summary / delegate_check / Rust 的 /api/log 与 /api/agents* 全走同一套规则），
+-- 盘上那份原件留着（它是排障证据）。剩下的风险：home 目录本身被同步/备份出去，
+-- 那属于文件权限与 home 位置的边界（见 README 的 home 一节），不在这一层的职责里。
+--
+-- 掩码函数只有一份：`tools.jobread.redact`（懒取：本文件不 require 兄弟模块的
+-- 顶层，和取 jobread 的另外两处一样）。
+local function redact_of(text)
+  if type(text) ~= "string" or text == "" then return text end
+  local jr = package.loaded["tools.jobread"]
+  if type(jr) ~= "table" then
+    local ok, loaded = pcall(require, "tools.jobread")
+    jr = ok and type(loaded) == "table" and loaded or nil
+  end
+  if jr and type(jr.redact) == "function" then
+    local ok, masked = pcall(jr.redact, text)
+    if ok and type(masked) == "string" then return masked end
+  end
+  return text
+end
+
 -- "$0" 是壳自己，"$1" 是命令脚本；路径用参数传，省掉给命令和日志路径加引号。
 local RUNNER = '"$0" "$1" > "$2" 2>&1; echo $? > "$3"'
 
@@ -167,7 +197,9 @@ function M.list()
       local code = exit_code(id)
       jobs[#jobs + 1] = {
         id = id,
-        command = meta.command,
+        -- 命令串只给界面 / job_list 显示（clip 到 90 字），**不拿去执行** —— 所以掩码
+        -- 安全：.sh / .meta 里那份原件留着自己跑（见文件头那段"落盘侧不掩码"）。
+        command = redact_of(meta.command),
         running = code == nil and type(meta.pid) == "number" and host.proc.alive(meta.pid),
         exit = code,
         notify = meta.notify,
@@ -203,7 +235,9 @@ function M.output(id, tail)
     for index = math.max(1, #lines - keep + 1), #lines do
       kept[#kept + 1] = lines[index]
     end
-    return { text = table.concat(kept, "\n") }
+    -- 读口掩码：日志里的 `API_KEY=sk-…` / `Authorization: Bearer …` 抹成首尾各 4 字。
+    -- job_output 的 text 直接回给模型，模型会把它写进回答/摘要（真值就顺着转出去了）。
+    return { text = redact_of(table.concat(kept, "\n")) }
   end
   local lines, read_err = host.fs.read_lines(log, 1, 0)
   if not lines then
@@ -213,7 +247,7 @@ function M.output(id, tail)
   for index = math.max(1, #lines - keep + 1), #lines do
     kept[#kept + 1] = lines[index]
   end
-  return { text = table.concat(kept, "\n") }
+  return { text = redact_of(table.concat(kept, "\n")) }
 end
 
 function M.kill(id)
@@ -305,7 +339,7 @@ function M.pending(opts)
       if meta and meta.notify and exit_code(id) ~= nil and not host.fs.exists(path_of(id, "notified")) then
         if opts.session == nil or opts.session == "" or meta.session == opts.session then
           out[#out + 1] = {
-            id = id, exit = exit_code(id), command = meta.command,
+            id = id, exit = exit_code(id), command = redact_of(meta.command),
             session = meta.session, log = path_of(id, "log"), label = meta.label,
           }
         end
@@ -346,7 +380,7 @@ function M.take(opts)
     if type(job.label) == "string" and job.label ~= "" then
       g.lines[#g.lines + 1] = ("[%s完成，退出码 %s，job=%s]"):format(job.label, tostring(job.exit), job.id)
     else
-      g.lines[#g.lines + 1] = ("[后台作业 %s 完成，退出码 %s] %s"):format(job.id, tostring(job.exit), tostring(job.command or ""))
+      g.lines[#g.lines + 1] = ("[后台作业 %s 完成，退出码 %s] %s"):format(job.id, tostring(job.exit), redact_of(tostring(job.command or "")))
     end
     if body ~= "" then g.lines[#g.lines + 1] = "输出（末尾）：\n" .. body end
   end
@@ -356,7 +390,9 @@ function M.take(opts)
     for _, id in ipairs(g.ids) do
       pcall(host.fs.write, path_of(id, "notified"), tostring(os.time()))
     end
-    wakes[#wakes + 1] = { session = key, text = table.concat(g.lines, "\n") }
+    -- 出口再抹一遍（幂等）：`g.lines` 里除了 jobread 给的 body，还有 command / label
+    -- 这些来自 `.meta` 的字段 —— 这是最后一道，谁来都得过。
+    wakes[#wakes + 1] = { session = key, text = redact_of(table.concat(g.lines, "\n")) }
   end
   return wakes
 end

@@ -22,11 +22,16 @@ export type ChatMessageProps = {
 function Think({ text }: { text: string }) {
   const [open, setOpen] = useState(false);
   if (text === '') return null;
+  // 展开态要有**视觉**差别，不能只有箭头转了一下：折叠时它是灰底一条（像注释条），
+  // 展开后变成一块真正的"画出来的东西"——描边收到强调色的淡边、底色换回正文色，
+  // 头上的字也从 muted 抬到 fg。这样"我现在看到的是思考的正文"一眼就成立。
+  const box = open ? { ...S.think, ...S.thinkOpen } : S.think;
+  const head = open ? { ...S.thinkHead, ...S.thinkHeadOpen } : S.thinkHead;
   return (
-    <div style={S.think}>
+    <div style={box} data-open={open || undefined}>
       <button
         type="button"
-        style={S.thinkHead}
+        style={head}
         aria-expanded={open}
         aria-label={`思考内容，${text.length} 字，${open ? '收起' : '展开'}`}
         onClick={() => setOpen((v) => !v)}
@@ -79,7 +84,14 @@ const S: Record<string, CSSProperties> = {
   bubble: { maxWidth: 'min(78%, 620px)', boxSizing: 'border-box', padding: '10px 15px', borderRadius: 14, background: 'var(--active, rgba(47,111,235,.12))', border: '1px solid color-mix(in srgb, var(--accent, #2f6feb) 22%, transparent)', color: 'var(--fg, #18181b)', fontSize: 15, lineHeight: 1.7, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' },
   body: { fontSize: 15, lineHeight: 1.75, minWidth: 0, color: 'var(--fg, #18181b)' },
   think: { margin: '0 0 10px', border: '1px solid var(--border, #e4e4e7)', borderRadius: 10, background: 'var(--panel, #f7f8fa)' },
+  // 展开态（见 Think）：描边走强调色淡边、底色回正文底、标题字抬到 fg —— 三个变化都在
+  // 已有的主题变量里，不新造颜色。折叠态保持"一条灰底"，展开态要明显是"被打开的块"。
+  thinkOpen: {
+    borderColor: 'color-mix(in srgb, var(--accent, #2f6feb) 34%, var(--border, #e4e4e7))',
+    background: 'var(--bg, #fff)',
+  },
   thinkHead: { display: 'flex', alignItems: 'center', gap: 6, width: '100%', boxSizing: 'border-box', padding: '5px 10px', border: 0, background: 'transparent', color: 'var(--muted, #71717a)', font: 'inherit', fontSize: 12.5, textAlign: 'left', cursor: 'pointer' },
+  thinkHeadOpen: { color: 'var(--fg, #18181b)' },
   thinkBody: { padding: '0 12px 10px', maxHeight: 340, overflowY: 'auto', color: 'var(--muted, #71717a)', fontSize: 13, lineHeight: 1.6, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' },
   chev: { flex: 'none', display: 'inline-block', fontSize: 10, transition: 'transform .12s ease' },
   hint: { marginLeft: 'auto', fontSize: 12 },

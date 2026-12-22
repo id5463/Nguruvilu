@@ -90,6 +90,13 @@ fn save(home: &Path, map: &HashMap<String, u16>) {
 
 /// 清掉登记簿里已经连不上的条目（工作进程空闲退出后会留下这种；以前只在"查某个
 /// 具体会话"时才顺带清一个，于是 workers.json 越积越长）。
+///
+/// # 什么时候被调
+///
+/// `record()`（起新工作进程时）顺带一次，手动清理端点一次，以及**每次查端口时**
+/// 走 [`prune_if_due`] 的节流版本 —— 少了最后这一条，一个没有新对话的实例里
+/// 空闲退出的工作进程留下的条目就一直留在 `workers.json` 里（`load` 每次都要解析
+/// 整份 JSON，条目越多越慢，而且管理端那张表会列出早就不在的进程）。
 pub fn prune(home: &Path) {
     let snapshot = load(home);
     let dead: Vec<String> = snapshot
@@ -100,6 +107,36 @@ pub fn prune(home: &Path) {
     for session in dead {
         forget(home, &session);
     }
+}
+
+/// 距上次全量清理过了多少秒。0 = 还没清理过。
+static LAST_PRUNE: OnceLock<Mutex<u64>> = OnceLock::new();
+
+/// 多少秒才允许一次全量清理。
+///
+/// # 为什么节流
+///
+/// `prune` 要对每个条目做一次 TCP 连接（40 毫秒超时）。查端口是**每个属于某个
+/// 对话的请求**都走的路（`forward::loopback_port`），不节流就等于每次请求都去连
+/// 一遍所有 worker —— 那会把本来是个 map 查找的事情变成网络探测。
+/// 一分钟一次足够：条目只会因为"工作进程空闲退出"而变脏，那不是秒级的事。
+const PRUNE_EVERY_SECS: u64 = 60;
+
+/// 该清理了才清理。走查端口这条路时顺带调一次（见 [`prune`] 的说明）。
+fn prune_if_due(home: &Path) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_secs())
+        .unwrap_or(0);
+    let slot = LAST_PRUNE.get_or_init(|| Mutex::new(0));
+    let mut last = slot.lock().unwrap_or_else(|p| p.into_inner());
+    // `now < *last`（时钟被拨回去）也当成"该清理了"：一直等着会把清理饿死。
+    if now >= *last && now - *last < PRUNE_EVERY_SECS {
+        return;
+    }
+    *last = now;
+    drop(last);
+    prune(home);
 }
 
 /// 起了一份工作进程：记下它在哪个端口。
@@ -151,6 +188,11 @@ pub fn port(home: &Path, session: &str) -> Option<u16> {
     if !safe(session) {
         return None;
     }
+    // 顺带（节流地）清一次死条目：查端口是每个属于某个对话的请求都会走的路，
+    // 这里补上了 `prune` 以前只在 `record()`（起新工作进程）时才跑的缺口 ——
+    // 一个不再有新对话的实例里，空闲退出的工作进程留下的条目会一直留在
+    // workers.json 里，而管理端那张表会列出早就不在的进程。
+    prune_if_due(home);
     let map = load(home);
     let port = map.get(session).copied()?;
     if alive(port) {

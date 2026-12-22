@@ -40,9 +40,32 @@ $startMenu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
 $shortcutName = 'Nguruvilu v2.lnk'
 
 function Remove-Shortcuts {
+  # 只删**指向这次要卸的那个目录**的快捷方式。
+  #
+  # 早先这里不看指向：`-Uninstall -Dir D:\my-ngu` 也会把装在
+  # %LOCALAPPDATA%\nguruvilu 的那份的桌面/开始菜单快捷方式一起删掉。实测踩到过：
+  # 为一个沙箱目录跑 -Uninstall，本机真实安装的两条快捷方式就没了（链接名是固定串，
+  # 而 -Dir 是用户输入 —— 和"删掉别人一整目录"是同一类事，见文件头那段）。
+  # 读不出指向（.lnk 损坏 / 建不出 WScript.Shell）时**不删**：宁可不卸快捷方式，
+  # 也不要删掉指向别处的那个。
+  $shell = $null
   foreach ($folder in @($desktop, $startMenu)) {
     $one = Join-Path $folder $shortcutName
-    if (Test-Path $one) { Remove-Item $one -Force; Write-Host "  删掉快捷方式 $one" }
+    if (-not (Test-Path $one)) { continue }
+    $here = $false
+    try {
+      if (-not $shell) { $shell = New-Object -ComObject WScript.Shell }
+      $link = $shell.CreateShortcut($one)
+      $to = $link.TargetPath
+      if ($to) {
+        $here = [IO.Path]::GetFullPath($to).StartsWith($targetFull.TrimEnd('\') + '\', 'OrdinalIgnoreCase')
+      }
+    } catch { $here = $false }
+    if ($here) {
+      Remove-Item $one -Force; Write-Host "  删掉快捷方式 $one（指向 $targetFull）"
+    } else {
+      Write-Host "  留着快捷方式 $one：它不指向 $targetFull"
+    }
   }
 }
 

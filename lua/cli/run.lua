@@ -150,7 +150,9 @@ local function execute(opts)
   -- running 状态由**触发**写：这个对话的进程自己在 session.start / session.end 时
   -- 写、删 <home>/sessions/<id>.running（带 pid）。读的人（session/list.lua）只
   -- 看这个标记，不再去探测进程/问 /api/status。
-  -- 流式正文的落盘走另一条：agent.loop 在 delta 上追加 partial 记录（见 loop.lua）。
+  -- 流式正文的落盘走另一条：agent.loop 每攒够 ~400 字把**当前的整份草稿覆盖写**进
+  -- `sessions/<id>.partial`（不是追加一条记录：追加会让长答案撑成 O(n²)，见
+  -- session/append.lua::partial）。收尾时这里把它删掉。
   local marker_path = host.home .. "/sessions/" .. session.id .. ".running"
   -- 状态变了才通知入口（触发式，不是轮询）：入口收到后重推会话清单并 emit
   -- sessions.changed，壳的列表与绿点立刻更新。入口地址由 --serve/窗口启动时写进环境。
@@ -158,11 +160,16 @@ local function execute(opts)
     local base = type(host.env) == "function" and host.env("NGU_ENTRY_URL") or nil
     if type(base) ~= "string" or base == "" then return end
     if type(host.net) ~= "table" or type(host.net.request) ~= "function" then return end
+    -- 会话 id 来自 `--session <id>`（命令行原文）或磁盘上的文件名，可以是非法
+    -- UTF-8 —— 而 encode 是 pcall 的**实参**，在 pcall 调之前就求值了：那一抛会
+    -- 绕过 pcall 把这一轮带崩。编不出来就不发这条通知（它只是"提醒入口重推"）。
+    local ok_enc, body = pcall(host.json_encode, { session = session.id, reason = reason })
+    if not ok_enc or type(body) ~= "string" then return end
     pcall(host.net.request, {
       url = base .. "/api/internal/changed",
       method = "POST",
       headers = { { "content-type", "application/json" } },
-      body = host.json_encode({ session = session.id, reason = reason }),
+      body = body,
       timeout = 2,
     })
   end

@@ -58,6 +58,14 @@ function M.read_image(args)
   if not host.fs.exists(path) then
     return { ok = false, text = ("read_image: %s 不存在"):format(path) }
   end
+  -- 目录在宿主那边只回一句 `拒绝访问。 (os error 5)`，模型会以为是权限问题；
+  -- 和 read/write 一样：`host.fs.list` 能列出条目就是目录（宿主没有 is_dir）。
+  if type(host.fs.list) == "function" then
+    local listed, entries = pcall(host.fs.list, path)
+    if listed and type(entries) == "table" then
+      return { ok = false, text = ("read_image: %s 是一个目录，不是图片文件。要读图请给它具体那个图片文件的路径。"):format(path) }
+    end
+  end
 
   local good, b64, read_err = pcall(host.fs.read_base64, path)
   if not good then

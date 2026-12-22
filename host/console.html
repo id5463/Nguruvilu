@@ -123,18 +123,63 @@ async function act(path, session, btn) {
 function row(p) {
   const { cls, text } = status(p);
   const tr = document.createElement('tr');
+  // 这里以前是 `tr.innerHTML = '…' + p.title.replace(/[<>&]/g,'') + …`（安全审计 F8）：
+  // ① `/[<>&]/` 只是把这三个字符**删掉**（"a<b" 变 "ab"，标题被改字），而且它盖不住
+  //    属性里的引号 —— `title="' + (p.session||'') + '"` 那个位置，会话名/进程自报的
+  //    名字里带一个 `"` 就能捅出属性、接着拼任意标签；
+  // ② `packs` 走的是 `p.packs.join(', ')`，一个字符都不过滤。
+  // 现在整行用 DOM 拼：会变动的字符串一律 `textContent`（浏览器负责转义），属性一律
+  // `setAttribute`（不经 HTML 解析）。结构没变，一个格子都没增删。
   const packs = Array.isArray(p.packs) ? p.packs.join(', ') : '';
-  tr.innerHTML =
-    '<td><span class="dot ' + cls + '"></span>' + text + '</td>' +
-    '<td class="title" title="' + (p.session || '') + '">' +
-      '<a href="/#s=' + encodeURIComponent(p.session) + '">' +
-      (p.title ? p.title.replace(/[<>&]/g, '') : p.session) + '</a>' +
-      ' <span class="muted">· ' + ago(p.mtime ? p.mtime * 1000 : 0) + '</span>' +
-    '</td>' +
-    '<td class="num">' + (p.port ? p.port : '—') + (p.pid ? ' <span class="muted">#' + p.pid + '</span>' : '') + '</td>' +
-    '<td class="packs">' + (packs || '<span class="muted">全部</span>') + '</td>' +
-    '<td></td>';
-  const cell = tr.lastElementChild;
+
+  const c1 = document.createElement('td');
+  const dot = document.createElement('span');
+  dot.className = 'dot ' + cls;
+  c1.appendChild(dot);
+  c1.appendChild(document.createTextNode(text));
+  tr.appendChild(c1);
+
+  const c2 = document.createElement('td');
+  c2.className = 'title';
+  // 悬停要看全的那个提示：走 setAttribute，引号不再是语法。
+  c2.setAttribute('title', p.session || '');
+  const link = document.createElement('a');
+  link.setAttribute('href', '/#s=' + encodeURIComponent(p.session || ''));
+  link.textContent = p.title || p.session || '';
+  c2.appendChild(link);
+  c2.appendChild(document.createTextNode(' '));
+  const when = document.createElement('span');
+  when.className = 'muted';
+  when.textContent = '· ' + ago(p.mtime ? p.mtime * 1000 : 0);
+  c2.appendChild(when);
+  tr.appendChild(c2);
+
+  const c3 = document.createElement('td');
+  c3.className = 'num';
+  c3.appendChild(document.createTextNode(p.port ? String(p.port) : '—'));
+  if (p.pid) {
+    c3.appendChild(document.createTextNode(' '));
+    const pid = document.createElement('span');
+    pid.className = 'muted';
+    pid.textContent = '#' + p.pid;
+    c3.appendChild(pid);
+  }
+  tr.appendChild(c3);
+
+  const c4 = document.createElement('td');
+  c4.className = 'packs';
+  if (packs) {
+    c4.textContent = packs;
+  } else {
+    const none = document.createElement('span');
+    none.className = 'muted';
+    none.textContent = '全部';
+    c4.appendChild(none);
+  }
+  tr.appendChild(c4);
+
+  const cell = document.createElement('td');
+  tr.appendChild(cell);
   const open = document.createElement('a');
   open.href = '/#s=' + encodeURIComponent(p.session);
   open.textContent = '打开';

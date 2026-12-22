@@ -6,25 +6,69 @@ import {
   type Block, type Group, type Item, type ParseState,
 } from './markdown-core'
 
-// 组件目录约定不配 .module.css，所以样式走内联；颜色全取 app/theme.ts 写在 :root 上的变量，
-// 兜底值是一套中性色板（只在变量缺席时生效）。
+// 代码块右上角的「复制」：内联样式的点按区只有 1px 上下内边距（真机 390 上实测 26×46，触控建议值 44），
+// 触控时容易点空 —— 点空之后 1.5 秒内没有任何反馈，看起来像「按钮坏了」。
+// `:hover` / `@media (pointer:coarse)` 写不进行内样式，所以配一张样式表：
+// 桌面给一个够宽的悬停底，触屏把点按区抬到 44px 的建议值。类名挂在按钮上。
+const MD_CSS = `
+.ngu-copy{border:1px solid var(--border,#e3e6ea);border-radius:6px;background:transparent;
+  color:var(--muted,#5f6672);font:inherit;font-size:12px;line-height:1.3;cursor:pointer;
+  min-height:26px;padding:3px 10px;transition:background-color .12s ease,color .12s ease}
+.ngu-copy:hover{background:var(--hover,rgba(0,0,0,.045));color:var(--fg,#1a1c1f)}
+.ngu-copy:focus-visible{outline:2px solid var(--accent,#2f6feb);outline-offset:2px}
+/* 字号也写在表里：写进行内样式的话它会盖住下面这条媒体查询（行内优先级更高）。 */
+@media (pointer:coarse){.ngu-copy{min-height:44px;padding:10px 16px;font-size:13px}}
+@media (prefers-reduced-motion:reduce){.ngu-copy{transition:none}}
+
+/* 横滚的"边缘阴影"（只给代码块）：真机 390 上代码块会横向溢出（实测 pre scrollW=683 /
+   clientW=276），但手机上（无 hover、看不到滚动条）看起来像"内容就到此为止"，被切掉的半截
+   没有任何提示。background-attachment: local 是个经典技巧：local 那两层跟着内容一起滚
+   （用自己的底色把阴影盖住），scroll 那两层钉在容器上（就是那两片阴影）。不溢出时
+   local 层正好盖满，阴影自动消失 —— "有没有溢出"仍然是浏览器量出来的，不是猜的。
+
+   为什么只给代码块、不给表格：这个技巧要求"盖住阴影的底色 == 容器真实底色"。
+   pre 自己就铺着 --code-bg，自洽；表格外层是透明的，可能在用户气泡里（气泡底是
+   --active 而不是 --bg），照抄 --bg 会在气泡边上画出一道白条。宁可少一个提示，不要错色。
+   （这段注释里不能出现反引号：它在模板字符串里，会把字符串截断。） */
+.ngu-code-scroll{
+  background-repeat:no-repeat;
+  background-size:26px 100%,26px 100%,12px 100%,12px 100%;
+  background-position:left center,right center,left center,right center;
+  background-attachment:local,local,scroll,scroll;
+  background-image:
+    linear-gradient(to right,var(--code-bg,#f4f4f5) 30%,rgba(0,0,0,0)),
+    linear-gradient(to left,var(--code-bg,#f4f4f5) 30%,rgba(0,0,0,0)),
+    linear-gradient(to right,rgba(0,0,0,.20),rgba(0,0,0,0)),
+    linear-gradient(to left,rgba(0,0,0,.20),rgba(0,0,0,0));
+}
+`;
+
+if (typeof document !== 'undefined' && !document.getElementById('ngu-md-css')) {
+  const sheet = document.createElement('style');
+  sheet.id = 'ngu-md-css';
+  sheet.textContent = MD_CSS;
+  document.head.appendChild(sheet);
+}
+
+// 内联样式只管位置/尺寸，颜色、悬停、触控点按区、横滚阴影交给上面那张表（同一份色板变量，兜底值一致）。
 const S: Record<string, CSSProperties> = {
   root: { lineHeight: 1.65, wordBreak: 'break-word' },
   p: { margin: '0.5em 0' }, h: { margin: '0.9em 0 0.4em', lineHeight: 1.3, fontWeight: 600 },
   hr: { border: 0, borderTop: '1px solid var(--border, #e4e4e7)', margin: '1em 0' },
   a: { color: 'var(--accent, #2563eb)', textDecoration: 'underline', textUnderlineOffset: 2 },
   code: { background: 'var(--code-bg, #f4f4f5)', border: '1px solid var(--border, #e4e4e7)', borderRadius: 4, padding: '0.1em 0.35em', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', fontSize: '0.9em' },
-  pre: { margin: '0.6em 0', background: 'var(--code-bg, #f4f4f5)', border: '1px solid var(--border, #e4e4e7)', borderRadius: 8, overflow: 'hidden' },
-  head: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, padding: '3px 8px', borderBottom: '1px solid var(--border, #e4e4e7)', color: 'var(--muted, #71717a)', fontSize: 12 },
-  body: { margin: 0, padding: '10px 12px', overflowX: 'auto', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', fontSize: '0.85em', lineHeight: 1.55, tabSize: 4 },
-  copy: { font: 'inherit', color: 'inherit', background: 'transparent', border: '1px solid var(--border, #e4e4e7)', borderRadius: 6, padding: '1px 8px', cursor: 'pointer' },
+  pre: { margin: '0.6em 0', background: 'var(--code-bg, #f4f4f5)', border: '1px solid var(--border, #e4e4e7)', borderRadius: 8, overflow: 'hidden', maxWidth: '100%' },
+  head: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, padding: '4px 8px', borderBottom: '1px solid var(--border, #e4e4e7)', color: 'var(--muted, #71717a)', fontSize: 12, minHeight: 26 },
+  body: { margin: 0, padding: '10px 12px', overflowX: 'auto', maxWidth: '100%', overscrollBehaviorX: 'contain', WebkitOverflowScrolling: 'touch', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', fontSize: '0.85em', lineHeight: 1.55, tabSize: 4 },
   list: { margin: '0.4em 0', paddingLeft: '1.5em' },
   // 窄屏（390px）上表格没有最小宽度就会被压成"一个字一行"的竖排中文：浏览器宁可挤字也不触发横滚。
-  // 所以给表格一个 minWidth + 单元格不换行，让它去顶外层滚动容器；宽屏上 minWidth 小于可用宽度，无感。
-  // 表格本身的 minWidth 按列数算（见 BlockView）：列越多要求越宽，够了就顶出横滚，不够就自然收缩。
-  tableWrap: { overflowX: 'auto', maxWidth: '100%', margin: '0.6em 0', WebkitOverflowScrolling: 'touch' },
+  // 两道下限叠加（见 BlockView）：每列表头至少 6rem（约四个中文字 + 内边距），整表至少
+  // 列数 × 6rem —— 表头那一条保证"没有任何一列被压到比 6rem 还窄"，整表那一条保证外层一定
+  // 横滚而不是继续挤。宽屏上这两个下限都小于自然宽度，无感。
+  tableWrap: { overflowX: 'auto', maxWidth: '100%', margin: '0.6em 0', overscrollBehaviorX: 'contain', WebkitOverflowScrolling: 'touch' },
   table: { borderCollapse: 'collapse', fontSize: '0.95em', margin: 0 },
   cell: { border: '1px solid var(--border, #e4e4e7)', padding: '4px 10px' },
+  headCell: { minWidth: '6rem' },
   // 引用块：左边一条竖线 + 弱色文字，够区分层级，又不引入新色板。
   quote: { margin: '0.5em 0', padding: '0.1em 0 0.1em 0.8em', borderLeft: '3px solid var(--border, #e4e4e7)', color: 'var(--muted, #71717a)' },
   // KaTeX 的行内公式自带 display:inline-block，不需要额外外边距；块级公式横向可滚（宽矩阵/长推导）。
@@ -165,10 +209,13 @@ const CodeBlock = memo(function CodeBlock({ lang, code }: { lang: string; code: 
       <div style={S.head}>
         {/* 语言标签原样显示（`py`/`lua` 是有用信息），class 里只放净化后的字符 */}
         <span>{lang || 'text'}</span>
-        <button type="button" onClick={copy} style={S.copy} aria-label="复制代码" aria-live="polite" title="复制代码">{state || '复制'}</button>
+        {/* ngu-copy：把颜色/悬停/触控点按区交给样式表（点按区是按 pointer:coarse 分的，
+            行内样式写不出媒体查询）。aria-live 让「已复制」被读屏念出来。 */}
+        <button type="button" onClick={copy} className="ngu-copy" aria-label="复制代码" aria-live="polite" title="复制代码">{state || '复制'}</button>
       </div>
-      {/* class="language-x" 让富文本/复制/高亮器都能认出语言；没有内置高亮器，所以只带标签不假装高亮 */}
-      <pre style={S.body}><code className={cls}>{code}</code></pre>
+      {/* class="language-x" 让富文本/复制/高亮器都能认出语言；没有内置高亮器，所以只带标签不假装高亮。
+          ngu-code-scroll：横向溢出时给左右两片"还有内容"的阴影（见样式表那段注释）。 */}
+      <pre className="ngu-code-scroll" style={S.body}><code className={cls}>{code}</code></pre>
     </div>
   )
 })
@@ -184,9 +231,11 @@ const BlockView = memo(function BlockView({ b }: { b: Block }) {
   if (b.t === 'quote') return <blockquote style={S.quote}>{b.blocks.map((c, i) => <BlockView key={i} b={c} />)}</blockquote>
   if (b.t === 'table') {
     const row = (cs: string[], r: string, T: 'th' | 'td') => cs.map((c, k) =>
-      <T key={k} style={{ ...S.cell, textAlign: b.align[k] }}>{inline(c, r + k)}</T>)
+      <T key={k} style={{ ...S.cell, ...(T === 'th' ? S.headCell : null), textAlign: b.align[k] }}>{inline(c, r + k)}</T>)
     // 390px 上 4 列被压到一个字一行：给每列留一个最小宽度（6rem ≈ 三四个中文字加内边距），
     // 整表最小宽度 = 列数 × 6rem；屏幕窄于它就由外层容器横滚，宽屏上这个下限小于自然宽度、无感。
+    // 两道下限都要：只有整表 min-width 时，浏览器仍然能把某一列单独压窄去满足它（列宽是
+    // 按"内容 max-content 除以可用宽度"再分配的），表头那一条才是"没有哪列比 6rem 窄"的保证。
     const minWidth = b.head.length * 6 + 'rem'
     return (
       <div style={S.tableWrap}>

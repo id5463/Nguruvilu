@@ -222,12 +222,44 @@ local function rmdir(path)
   return type(r) == "table" and r.code == 0
 end
 
+-- 一个路径是文件还是目录：问**父目录**的 `list`（每一条都带 `is_dir`）。
+--
+-- # 为什么不能"列不动就当文件删"
+--
+-- `host.fs.list(path)` 失败有两种完全不同的原因：这是个文件（read_dir 对着文件当然
+-- 报错），或者这是个列不动的目录（句柄被占、权限不够）。两种的删法相反：前者正路
+-- 就是 `host.fs.remove`；后者 `host.fs.remove` 会 bail（"it is a directory"），于是
+-- 递归删到一半停在那一层 —— 剩下的子目录没人再试。父目录列得出来就分得清这两件事。
+--
+-- 父目录也列不出来时返回 nil，由调用方开一枪 `host.fs.remove` 并把它的报错当成
+-- "没删掉"：猜类型不如如实说我分不清。
+local function kind_of(path)
+  local parent, name = path:match("^(.*)/(.-)$")
+  if not parent or name == "" or name:find("/") then return nil end
+  if parent == "" then parent = "/" end
+  local entries = host.fs.list(parent)
+  if type(entries) ~= "table" then return nil end
+  for _, entry in ipairs(entries) do
+    if entry.name == name then return entry.is_dir and "dir" or "file" end
+  end
+  return "gone"
+end
+
 local function remove_tree(path)
   if not host.fs.exists(path) then return true end
   local entries = host.fs.list(path)
   if type(entries) ~= "table" then
-    -- 不是目录（或者列不动）：当普通文件删。
-    return host.fs.remove(path) ~= nil
+    local kind = kind_of(path)
+    if kind == "gone" then return true end
+    if kind == "dir" then
+      -- 列不动的目录：不递归（没有清单就没有"哪一个子树"可言），请平台试一次空目录
+      -- 删除。空目录能删掉，非空的一律失败 —— 失败就是失败，别报成删掉了。
+      rmdir(path)
+      return not host.fs.exists(path)
+    end
+    -- 文件，或者连父目录都列不出来：走宿主那条（它对着目录 bail，报错是真的）。
+    local removed = host.fs.remove(path)
+    return removed ~= nil
   end
   for _, entry in ipairs(entries) do
     local child = path .. "/" .. entry.name
@@ -246,19 +278,39 @@ end
 -- 归档有两种常见形状：清单在根上，或者整个包套在一个顶层目录里（`zip -r name.zip
 -- name/`）。两种都得认，否则同一份包从不同人手里打出来一半能装一半不能。
 --
--- # 为什么解之前后各查一遍
+-- # 为什么还要有上限，宿主那边不是已经拦了路径吗
 --
--- 归档是外部输入（网上下的、别人给的），宿主那一侧已经在 `host/fs/unzip.rs` 里
--- 拒绝了任何逃出目标目录的条目（`..`、绝对路径、盘符），这条不重复做——但"不逃出
--- 去"不等于"不会把盘写满"：一个 50 KB 的 zip 能解出几 GB（zip bomb），而解包本身
--- 在宿主里做，Lua 这一侧插不进逐条目的大小检查。所以这里设的是**事后**的账：
--- 解完先数条目、再数总字节，超了就整份丢弃。数字写大而不是写死小，是因为真包
--- （带 node_modules/二进制）确实可以很大，而这里要拦的是数量级的异常。
+-- 宿主那一侧在 `host/fs/unzip.rs` 里拒绝了任何逃出目标目录的条目（`..`、绝对路径、
+-- 盘符），也校验每个条目的 CRC32（用的是 `zip` crate 的 `Crc32Reader`，实测改坏一个
+-- 字节的 zip 解包就报 `Invalid checksum`）。但"不逃出去、字节没坏"不等于"不会把盘
+-- 写满"：一个 50 KB 的 zip 能解出几 GB（zip bomb），而解包在宿主里做，Lua 这一侧
+-- 插不进逐条目的检查。所以这里设的是**事后**的账，外加**解包之前**就能算的两条：
+--
+--   * 归档本体多大（一只 600 MB 的 zip 不必先去解开它）；
+--   * 解完数条目数、数总字节，超了就整份丢弃。
+--
+-- 数字写大而不是写死小，是因为真包（带 node_modules/二进制）确实可以很大，而这里
+-- 要拦的是数量级的异常。四个数字都是设置，出问题时能调，而不是改代码重发。
+-- 判"条目数"用的是 `host.fs.unzip` 返回的清单（不是解完再 list 一遍）：那份清单
+-- 只含**真的写出去的文件**，目录条目不算，而 bomb 的形状正是"很多小文件"。
 local MAX_ARCHIVE_ENTRIES = 20000
 local MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
+local MAX_ARCHIVE_FILE_BYTES = 128 * 1024 * 1024
+local MAX_ARCHIVE_SIZE = 256 * 1024 * 1024
 
-local function dir_size(path)
-  local total = 0
+-- 设置值可能被手改坏（"512MB" 这种），`tonumber` 出来是 nil。回落到默认，而不是
+-- 让上限变成 nil（`bytes > nil` 会抛错，一次装包就崩）。
+local function limit(key, fallback)
+  local value = tonumber(setting(key, fallback))
+  if value == nil or value <= 0 then return fallback end
+  return value
+end
+
+-- 数一棵树的字节数，顺便找出最大的那一个文件。上限里"单个文件多大"那条要它：
+-- 总字节数是"整份包"的量级，而一只 400 MB 的单文件在压缩里能缩成几百 KB —— 总量
+-- 上限拦得住它，但如果包本来大（node_modules），总量就拦不住了。
+local function tree_stats(path)
+  local total, biggest, count = 0, 0, 0
   local stack = { path }
   while #stack > 0 do
     local dir = table.remove(stack)
@@ -268,12 +320,15 @@ local function dir_size(path)
         if entry.is_dir then
           stack[#stack + 1] = dir .. "/" .. entry.name
         else
-          total = total + (tonumber(entry.size) or 0)
+          local size = tonumber(entry.size) or 0
+          total = total + size
+          count = count + 1
+          if size > biggest then biggest = size end
         end
       end
     end
   end
-  return total
+  return total, biggest, count
 end
 
 -- 解出来的条目名再查一遍：宿主已经拦了，这里查的是**同一件事在 Lua 侧的兜底**，
@@ -293,24 +348,58 @@ local function bad_entry(rel)
 end
 
 local function unpack_to(archive, where)
+  -- 解包之前先问归档本身多大：一只几 GB 的 zip 不该先解完再判它太大。这是
+  -- `host.fs.list(父目录)` 里那一行 `size`，不需要读内容。
+  local max_archive = limit("pack_max_archive_bytes", MAX_ARCHIVE_SIZE)
+  local stash = archive:match("^(.*)/[^/]+$")
+  do
+    local entries = host.fs.list(stash or ".")
+    if type(entries) == "table" then
+      local name = archive:match("([^/]+)$")
+      for _, entry in ipairs(entries) do
+        if entry.name == name and not entry.is_dir then
+          local size = tonumber(entry.size) or 0
+          if size > max_archive then
+            return nil, ("%s 有 %d 字节，超过归档本体上限 %d；拒绝解它")
+              :format(archive, size, max_archive)
+          end
+        end
+      end
+    end
+  end
+
   local made = host.fs.mkdirp(where)
   if not made then return nil, ("建不了临时目录 %s"):format(where) end
   local list, err = host.fs.unzip(archive, where, nil)
   if not list then return nil, ("解不开 %s：%s"):format(archive, tostring(err)) end
 
   -- 先看条目数和文件名的形状，再看体积（体积那一步要 stat 整棵树，比数条目贵）。
-  if #list > MAX_ARCHIVE_ENTRIES then
+  local max_entries = limit("pack_max_archive_entries", MAX_ARCHIVE_ENTRIES)
+  if #list > max_entries then
     return nil, ("%s 里有 %d 个条目，超过上限 %d；这份归档不像一个包")
-      :format(archive, #list, MAX_ARCHIVE_ENTRIES)
+      :format(archive, #list, max_entries)
   end
   for _, rel in ipairs(list) do
     local why = bad_entry(rel)
     if why then return nil, ("%s 拒绝解包：%s"):format(archive, why) end
   end
-  local bytes = dir_size(where)
-  if bytes > MAX_ARCHIVE_BYTES then
+  local bytes, biggest, count = tree_stats(where)
+  local max_bytes = limit("pack_max_archive_bytes", MAX_ARCHIVE_BYTES)
+  if bytes > max_bytes then
     return nil, ("%s 解开后 %d 字节，超过上限 %d；拒绝留下这份包")
-      :format(archive, bytes, MAX_ARCHIVE_BYTES)
+      :format(archive, bytes, max_bytes)
+  end
+  local max_file = limit("pack_max_archive_file_bytes", MAX_ARCHIVE_FILE_BYTES)
+  if biggest > max_file then
+    return nil, ("%s 里有一个 %d 字节的文件，超过单文件上限 %d；拒绝留下这份包")
+      :format(archive, biggest, max_file)
+  end
+  -- 清单说"写出去多少文件"和盘上数出来多少不一致：最常见的原因是归档里两个名字
+  -- 只差大小写（`A.txt` / `a.txt`），在 Windows 上落到同一个文件上。那种包里写的
+  -- 一半文件其实没落地，按清单记进账本会得到一个缺文件的记录。
+  if count < #list then
+    return nil, ("%s 解出 %d 个文件，清单说 %d 个（重名/大小写冲突会互相覆盖）；"
+      .. "解包不完整，拒绝留下它"):format(archive, count, #list)
   end
 
   local function has_manifest(dir)
@@ -363,6 +452,16 @@ local function fetch_remote(source)
   local wait = tonumber(setting("download_timeout_secs", 900)) or 900
   local got, err = host.net.download { url = url, path = path, timeout = wait }
   if not got then return nil, ("下载 %s 失败：%s"):format(url, tostring(err)) end
+  -- 下载完立刻量一次大小再判：解包那一步也会量（见 unpack_to），但这里量的是
+  -- "还没解开的字节"，超了就不必走到解包，临时文件也当场删掉 —— 否则一次巨大的
+  -- 下载会在 <home>/tmp 留一份谁也不再管的 zip。
+  local max_archive = limit("pack_max_archive_bytes", MAX_ARCHIVE_SIZE)
+  local size = tonumber(got.bytes) or 0
+  if size > max_archive then
+    pcall(host.fs.remove, path)
+    return nil, ("%s 下回来 %d 字节，超过归档本体上限 %d；拒绝装它")
+      :format(url, size, max_archive)
+  end
   return path, nil, { url = url, sha256 = got.sha256, bytes = got.bytes }
 end
 

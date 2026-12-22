@@ -193,12 +193,12 @@ function M.all()
   if job_list then out[#out + 1] = job_list end
 
   local job_output = from("job_tools", "job_output",
-    "读一个后台作业的输出（可等待）：wait_ms 给了就最多等这么久再读；tail 是最后多少行。",
+    "读一个后台作业的输出（可等待）：不给 wait_ms 时等最多 settings.job_wait_secs 秒（默认 30；设 0 就是不等），等它结算后一次拿到完整输出；显式给 wait_ms 就是只等这么久（0 = 只看一眼，不等）；tail 是最后多少行。",
     {
       type = "object",
       properties = {
         id = { type = "string", description = "job 号，如 job-3" },
-        wait_ms = { type = "integer", description = "最多等多少毫秒（默认 0=不等）" },
+        wait_ms = { type = "integer", description = "最多等多少毫秒；不给 = settings.job_wait_secs（默认 30000）；给 0 = 不等，只看一眼" },
         tail = { type = "integer", description = "最后多少行，默认 60" },
       },
       required = { "id" },

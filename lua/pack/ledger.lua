@@ -176,12 +176,45 @@ end
 -- 那不是锁，那是一个看起来像锁的竞态 —— 写一套假的互斥比不写更坏，因为读代码
 -- 的人会以为这里安全。
 --
--- # 为什么是"写前重读一次 + 重试"
+-- 真正的修法在宿主一侧：给一个 `host.fs.claim(path)`（`OpenOptions::create_new`，
+-- 返回"这次是不是我拿到的"）或者 `host.fs.cas(path, 旧字节, 新字节)`（先比再换，
+-- 比的是字节而不是 inode 时间）。有了任何一个，这里就是十几行：claim 拿锁 → 读 →
+-- 改 → 写 → 放锁。今天没有，所以下面这套东西的定位是**窗口缩小**，不是互斥。
+--
+-- # 为什么是"写前重读一次 + 重试"（外加一次 stat 门槛）
 --
 -- 真正需要保证的只有一件事：我这份新表是基于别人最新那份算出来的。所以每轮重
 -- 试都重新读原始字节、重算新表、再比一次原始字节有没有变；变了就整轮重来。单写
 -- 者时它退化成一次普通写；两写者撞上时后一个重算，两个包都在。
+--
+-- stat 那一道是快路径上的门槛（`host.fs.list(父目录)` 那行里已经有 size 和 mtime）：
+-- 账本会长到几百 KB，而绝大多数轮次里它根本没变。stat 说"没变"才走去比字节；
+-- 变了或 stat 拿不到就照旧读出来比 —— 判"没变"的依据始终是字节相等，stat 只是
+-- 省一次整文件读，不是第二个真相。
 local MUTATE_TRIES = 8
+
+-- 文件在不在、多大、mtime 多少。列不出父目录（权限/路径怪）就返回 nil，调用方
+-- 退回"读出来比"那条路：拿不到 stat 不是失败，只是少了一道快路径。
+local function stat_of(path)
+  local parent, name = path:match("^(.*)/([^/]+)$")
+  if not parent or not name then return nil end
+  if parent == "" then parent = "/" end
+  local entries = host.fs.list(parent)
+  if type(entries) ~= "table" then return nil end
+  for _, entry in ipairs(entries) do
+    if entry.name == name then
+      if entry.is_dir then return nil end
+      return { size = entry.size, mtime = entry.mtime }
+    end
+  end
+  return { absent = true }
+end
+
+local function same_stat(a, b)
+  if a == nil or b == nil then return false end
+  if a.absent or b.absent then return (a.absent or false) == (b.absent or false) end
+  return a.size == b.size and a.mtime == b.mtime
+end
 
 -- 原子性是 host.fs.write 的责任（临时文件 + rename），这里不造第二套。目录要自己建：
 -- 会话层的 `sessions/<id>/` 在第一次记账时才存在。
@@ -205,19 +238,26 @@ local function mutate_file(path, mutate)
   local last_why
   for _ = 1, MUTATE_TRIES do
     local before = host.fs.exists(path) and host.fs.read(path) or nil
+    local before_stat = stat_of(path)
     local doc, read_err = read_file(path)
     if not doc then return nil, read_err end
 
     local replaced, why = mutate(doc)
     if not replaced then return nil, why end
 
-    -- 重新读字节再比：这一步和 write 之间还是有一个毫秒级的窗口，但它把"整个读—
-    -- 改—写都在竞态里"缩成了"最后一次比较之后"；缩不到零是因为宿主没有原子 CAS。
-    local now = host.fs.exists(path) and host.fs.read(path) or nil
-    if now == before then
-      local wrote, write_err = write_file(path, doc)
-      if not wrote then return nil, write_err end
-      return doc
+    -- 先 stat 过一道门槛（快路径），再重新读字节比一次。
+    --
+    -- 两道任一不过就整轮重来：stat 说"变了"（哪怕字节没变，比如只是 mtime 被碰
+    -- 了一下）宁可多读一次；stat 说"没变"而字节其实变了（同一秒里的两次写、stat
+    -- 拿不到）字节比对仍然抓得住它。这两道之后到 write 之间还是有一个毫秒级的
+    -- 窗口，缩不到零是因为宿主没有原子 CAS（见上面那段"真正的修法在宿主一侧"）。
+    if same_stat(before_stat, stat_of(path)) then
+      local now = host.fs.exists(path) and host.fs.read(path) or nil
+      if now == before then
+        local wrote, write_err = write_file(path, doc)
+        if not wrote then return nil, write_err end
+        return doc
+      end
     end
     last_why = "账本在读和写之间变了"
   end

@@ -6,9 +6,13 @@
 //! 入口里，第二个就只能等第一个跑完 —— 用户说的"没法同时运行两个对话"就是这个。
 //!
 //! 所以：某个对话第一次有请求时，入口给它起一份**独立进程**
-//! （`ngu --serve 127.0.0.1:<port> --session <id>`），把地址写进
-//! `sessions/<id>/endpoint`，之后的请求由 `forward` 转过去。两份进程各跑各的，
-//! 才是"平行"。
+//! （`ngu --serve 127.0.0.1:<port> --session <id>`），把端口记进
+//! **入口的登记簿**（内存 + `<home>/workers.json`，见 `registry.rs`），之后的请求由
+//! `forward` 转过去。两份进程各跑各的，才是"平行"。
+//!
+//! 注意不是 `sessions/<id>/endpoint`：那个文件**不再由我们写、端口也不再从它读**（老的
+//! 安装/包可能还在写它，`procs::prune` 只把它当遗留垃圾清掉，不看内容）。一个写者（入口）
+//! 一句答案，才没有两处对不上。
 //!
 //! # 进程的归属
 //!
@@ -22,7 +26,7 @@ use std::sync::Mutex;
 /// 实测同一会话出现过两个 worker（pid 16032 / 16076），两份进程同时写一个 jsonl 会出事。
 static ENSURE_LOCK: Mutex<()> = Mutex::new(());
 
-/// 这个会话的工作进程端口；没有 `endpoint` 就是 None。
+/// 这个会话的工作进程端口；登记簿里没有（或那条连不上）就是 None。
 pub fn port_of(home: &std::path::Path, session: &str) -> Option<u16> {
     crate::forward::loopback_port(home, session)
 }

@@ -137,27 +137,31 @@ local NEEDLE_MAX = 512
 -- 切过的日志里复制来的）会让 sqlite 那层报 "invalid utf-8 sequence" —— 一个错字
 -- 就变成一次抛错（实测：search 抛 "error converting Lua string to &str"）。
 -- 裁在字符边界上，宁可少搜几个字，也不让整次检索失败。
+-- 把 `flat` 裁到 <= max 字节、且落在字符边界上的前缀。
+--
+-- **不能用 `utf8.len(s, 1, stop)` 当"stop 是边界吗"的判据**：Lua 5.5 里它在
+-- "stop 落在多字节字符中间"时返回的是**已数到的完整字符数**（不是 nil）——
+-- 实测 `utf8.len("汉", 1, 2)` == 1。于是原来那段 `while ... not utf8.len(...)`
+-- 第一圈就退出、`sub(1, 512)` 直接切出 511 字节的**残缺 UTF-8**，把它拿去
+-- `host.sq` 转 `&str` 整个 search 抛 "invalid utf-8"（171 个汉字的搜索词就中招）。
+-- 判据只能是"`s:sub(1, stop)` 自己是不是合法 UTF-8"（`utf8.len` 无范围参数时
+-- 遇坏字节返回 nil）。
+local function trim_utf8(flat, max)
+  if #flat <= max then
+    if utf8.len(flat) then return flat end
+    max = #flat
+  end
+  local stop = max
+  while stop > 0 and utf8.len(flat:sub(1, stop)) == nil do
+    stop = stop - 1
+  end
+  return flat:sub(1, stop)
+end
+
 local function clean_needle(text)
   local flat = tostring(text or ""):gsub("%s+", " "):gsub("^%s*(.-)%s*$", "%1")
   if flat == "" then return "" end
-  -- utf8.len(flat, 1, at) 为真 = 前 at 个字节是完整的字符序列。从尾部往回找到第一个
-  -- 成立的前缀长度（半个字最多让它退 3 个字节），坏字节之后的内容不要。
-  if not utf8.len(flat) then
-    local cut = #flat
-    while cut > 0 and not utf8.len(flat, 1, cut) do
-      cut = cut - 1
-    end
-    flat = flat:sub(1, cut)
-    if flat == "" then return "" end
-  end
-  if #flat > NEEDLE_MAX then
-    local stop = NEEDLE_MAX
-    while stop > 0 and not utf8.len(flat, 1, stop) do
-      stop = stop - 1
-    end
-    flat = flat:sub(1, stop)
-  end
-  return flat
+  return trim_utf8(flat, NEEDLE_MAX)
 end
 
 -- 按字符截而不是按字节：一段中文按字节算只剩六十多个字，片段就没用了。

@@ -258,6 +258,27 @@ local function jobread_module()
   return ok and type(loaded) == "table" and loaded or nil
 end
 
+--- 凭据掩码（唯一一份实现在 `tools.jobread.redact`，本文件只做转发 + 兜底）。
+---
+--- 用在哪：`delegate_list` 的"任务："、`delegate_check` 的正文/失败串，以及
+--- **写索引时的 `task` 摘要**（那是 `delegate/index.json` 里唯一一段来自人话的字段，
+--- 而 `/api/agents` 就是读它给的左栏；审计实测一份 `index.json` 里 `sk-` 出现 50 次
+--- —— 索引会被读口反复吐出来，落盘时就抹掉比每个读口各抹一次更根本）。
+---
+--- 为什么 `.task` 文件（子代理真正的 prompt）**不掩**：那是子代理要喂给模型的输入，
+--- 里面写 `API_KEY=sk-…` 就是让它拿这把 key 干活；掩成 `sk-FAK…7890` 等于换了一把
+--- 无效凭据 —— 这不是不泄露，是把活弄坏。那份文件只留在 home 里（权限边界见 README
+--- 的 home 一节），出去的路（delegate_check / delegate_list / /api/agents*）全过掩码。
+local function redact_text(text)
+  if type(text) ~= "string" or text == "" then return text end
+  local jr = jobread_module()
+  if jr and type(jr.redact) == "function" then
+    local ok, masked = pcall(jr.redact, text)
+    if ok and type(masked) == "string" then return masked end
+  end
+  return text
+end
+
 -- 老 delegate/ 目录里的日志/task/指针只留最近 keep 个（新日志都在 jobs/ 下）。
 local function prune_legacy_logs(keep)
   keep = tonumber(keep) or LOG_KEEP
@@ -398,7 +419,10 @@ function M.delegate(args)
   local record = {
     n = n, id = child_id, name = rec and rec.name or child_id, job = job_id,
     provider = sub_provider or "", model = sub_model or "",
-    task = clip(task, 300), owner = session_now() or "", started_at = os.time(),
+    -- 索引里的 `task` 是摘要（clip 到 300 字），只给人看/给左栏看，不拿去执行 ——
+    -- 所以**写之前就抹**：`/api/agents` 就是读这份索引，落盘前抹比每个读口各抹一次
+    -- 更根本（新写的记录从此干净；盘上已有的老记录靠读口那层兜住）。
+    task = redact_text(clip(task, 300)), owner = session_now() or "", started_at = os.time(),
   }
   -- 索引写失败不该让这次派发看起来失败（作业已经起来了）：记一句提醒，仍把
   -- job / 会话 id 交给模型，它照样能 delegate_check / 续传。
@@ -508,7 +532,9 @@ function M.delegate_check(args)
   elseif not finished then
     lines[#lines + 1] = "还没有正文；等自动回传，或稍后再 delegate_check。"
   end
-  return table.concat(lines, "\n")
+  -- 出口再抹一遍（幂等）：`sum` 里的 answer/failure 已抹过，但 `head`/`session`
+  -- 这些来自索引与参数，同样可能带凭据串 —— 这是最后一道。
+  return redact_text(table.concat(lines, "\n"))
 end
 
 --- 这个对话派过多少个子代理、分别是什么、还在跑还是结束。
@@ -558,9 +584,10 @@ function M.delegate_list(args)
     lines[#lines + 1] = ("    模型：%s  开始：%s"):format(
       #who > 0 and table.concat(who, "/") or "（跟全局设置）",
       tostring(os.date("%m-%d %H:%M", tonumber(r.started_at) or os.time())))
-    lines[#lines + 1] = "    任务：" .. clip(r.task or "", 100)
+    -- 盘上的老索引可能有没掩过的 `task`（这一版之前写的）→ 读口再抹一遍（幂等）。
+    lines[#lines + 1] = "    任务：" .. clip(redact_text(r.task or ""), 100)
   end
-  return ("这个对话派过 %d 个子代理（%d 个还在跑）：\n%s\n（看某一只的进度/最后回答：delegate_check { id = \"<name>\" }）"):format(#rows, running, table.concat(lines, "\n"))
+  return ("这个对话派过 %d 个子代理（%d 个还在跑）：\n%s\n（看某一只的进度/最后回答：delegate_check { id = \"<name>\" }）"):format(#rows, running, redact_text(table.concat(lines, "\n")))
 end
 
 M.prune_logs = prune_legacy_logs

@@ -1,8 +1,34 @@
 -- MCP stdio 客户端：JSON-RPC，一行一条。
 --
--- 为什么中间垫一层 bash：host.proc.spawn 的 Lua 绑定把 on_stdout / on_stderr 写死
--- 成 None（host/proc/mod.rs），Lua 既拿不到子进程管道的字节，也没有往 stdin 写的
--- 口子。于是用三个文件当中继：一个喂 stdin，两个接 stdout / stderr。
+-- 传输就是宿主给的两根管道：`host.proc.spawn` 起进程、`host.proc.write_stdin` 写
+-- 一行、`host.proc.take_output` 把子进程写出来的行取回来。没有中间文件，没有
+-- bash 中继，没有 tail -f。
+--
+-- # 为什么不再垫一层 bash + 文件 + tail -f
+--
+-- 上一版是三个文件当中继（一个喂 stdin，两个接 stdout / stderr，靠 bash 的进程
+-- 替换 + `tail -f -s 0.02` 把 in 文件的变化喂给服务器的 stdin）。那层东西三笔账：
+--
+--   1. **延迟**：一条请求的"写进去"变成了"往文件 append 一行，等 tail 发现"。
+--      本机实测 60 条请求：`tail -f` 那条腿 25~622 ms（一次 1161 ms），中位 29 ms；
+--      同一台机器上走管道 1~6 ms，40 条请求中位 2 ms。总延迟的 95% 以上都在
+--      `tail` 那条腿上，而且它在 HDD 上随磁盘一忙就抖。
+--   2. **进程**：一台服务器多一个 bash + 一个 tail。`tail --pid=$$` 才勉强跟着退；
+--      漏杀就是攥着控制台句柄的僵尸（`ngu -p` 打完了不退出，旧账里就是这么来的）。
+--   3. **复杂度**：文件既没有行号也没有"读到哪了"，于是得自己在 Lua 里补：128 KB
+--      / 1 MB 两级尾巴、内容锚点对齐、UTF-8 严格读失败后退回 lossy…… 这些宿主
+--      `proc/pump` 已经做了：`read_until(b'\n')` 拼半行（写一半的 JSON 天然拼回），
+--      `proc/decode.rs` 按"UTF-8 → 系统 ANSI 代码页 → lossy"解码（cp936 的中文
+--      日志不再是代替符）。
+--
+-- # 为什么还留一个 bash 启动器（只在直接 spawn 失败时用）
+--
+-- `host.proc.spawn` 的 exe 走 Rust 的 `Command::new`，Windows 上不认 PATHEXT：
+-- `npx` 这种只有 `npx.cmd` 垫片的命令直接 spawn 是 "program not found"（实测）。
+-- 所以直接 spawn 起不来时退回 `bash -c 'exec "$@"' _ <命令> <参数…>`：bash 负责
+-- 按 PATH 找 .cmd，`exec` 之后 stdin / stdout 仍然是宿主那两根管道（不经文件、
+-- 没有 tail）。实测这条退路起 `npx --version` 出 11.6.1，起 python 和直接 spawn
+-- 一样快（spawn 11~16 ms）。Unix 上退回 `sh -c 'exec "$@"' _`，同理。
 
 local M = {}
 
@@ -22,9 +48,6 @@ local DEFAULT_TIMEOUT = 60
 -- "客户端先说哪一版"的默认值。
 local PROTOCOL_VERSION = "2024-11-05"
 
--- tail -f 的轮询间隔：一条请求多出来的延迟就是这个量级，再小只是白烧 CPU。
-local TAIL = "-s 0.02"
-
 local SERVERS = {}
 
 local GIT_BASH = {
@@ -32,14 +55,16 @@ local GIT_BASH = {
   "C:/Program Files/Git/usr/bin/bash.exe",
 }
 
--- 中继壳要的是 POSIX 的进程替换，cmd 没有。不退回 PATH 上的 bash：Windows 那个是
--- WSL，文件系统和 cwd 都不通。
+-- 直接 spawn 起不来时用的启动壳（见文件头）。找不到 Git Bash 也还能直接 spawn，
+-- 所以这里不抛错，回 nil 让调用方决定怎么报。
+--
+-- 不退回 PATH 上的 bash：Windows 那个是 WSL，文件系统和 cwd 都不通。
 local function shell()
   if host.os ~= "windows" then return "sh" end
   for _, path in ipairs(GIT_BASH) do
     if host.fs.exists(path) then return path end
   end
-  error("mcp: Windows 上找不到 Git Bash，起不了 stdio 服务器的中继壳", 3)
+  return nil
 end
 
 local function base()
@@ -47,7 +72,7 @@ local function base()
 end
 
 -- 契约里 host.proc.spawn 的 env 是 {key, value} 有序对，MCP 的配置习惯是字典；
--- 两种都收，转成宿主认的那一种。
+-- 两种都收，转成宿主认的那一种（空值 = 删掉这个变量，见 host/proc/spawn.rs）。
 local function env_pairs(env)
   if type(env) ~= "table" then return nil end
   local out = {}
@@ -69,30 +94,86 @@ local function args_of(spec)
   return args
 end
 
--- 宿主的 host.now 还没装。退回 os.time 只有秒精度，但等超时这件事由
--- host.proc.wait 在操作系统里计时，这个数只用来算"还能再等多久"。
 local function now_ms()
   if type(host.now) == "function" then return host.now() end
   return os.time() * 1000
 end
 
--- 写中继脚本。对所有服务器都一样，但放在各自的目录里，
--- 免得两个服务器同时启动时抢同一个文件。
+-- 轮询的一跳。管道版一次 `take_output` 只要 ~0.01 ms（200 次实测 2 ms），而
+-- `host.sleep` 的粒度大约是"要的 + 1.5 ms"（sleep(1) 实测 2.5 ms）：所以 2 ms
+-- 一跳的往返是 4 ms 量级，每秒 500 次轮询只花 CPU 的百分之几。以前文件版给
+-- 25 ms 是因为每次轮询要 read_tail 一百 KB（几十微秒到几毫秒），现在那个成本
+-- 没有了，延迟也就不必再付。
+local POLL_MS = 2
+
+-- stderr 只留最后几行在内存里（报错文案用），整份留到服务器死了再落一次盘。
 --
--- 以前这里还写一个 wait.sh（起一个 bash+tail 去"等下一行"）。删掉它的原因很具体：
--- Windows 上起一个子进程要 1~2 秒，而超时是按秒算的 —— 2 秒的超时实测拖到 4.6 秒，
--- 报出来的"超时"比真实超时还慢，而且每次等待都留一个可能被漏杀的 tail。等一行这件
--- 事改成在 Lua 里轮询 out 文件（见 receive），既不花进程，也能按毫秒收口。
-local function write_scripts(dir)
-  local relay = dir .. "/relay.sh"
-  local wrote, err = host.fs.write(relay, table.concat({
-    "in=$1; out=$2; err=$3; shift 3",
-    -- exec：pid 不变，所以 host.proc.kill(pid) 杀的就是服务器本身，而不是壳。
-    -- --pid=$$ 让 tail 在服务器死后自己走，不会剩一个进程攥着 in 文件。
-    'exec "$@" >"$out" 2>"$err" < <(tail -n +1 -f ' .. TAIL .. ' --pid=$$ "$in")',
-  }, "\n") .. "\n")
-  if not wrote then return nil, ("mcp: 写不了中继脚本 %s：%s"):format(relay, tostring(err)) end
-  return true
+-- 以前 stderr 每次轮询都从文件读一遍（read_tail 64 KB）。接管管道之后有个新
+-- 风险：`take_output` 一取就把宿主那里的缓冲清空 —— 不自己留一份，服务器死了
+-- 它说过什么就真没了（"为什么起不来"的原始报错就在 stderr 里）。
+-- 但也不能每行写盘：append 一行 2.9 ms（200 次实测 571 ms），那是热路径。
+-- 所以攒在内存里（上限 ERR_KEEP：一个刷日志刷屏的服务器不会把内存吃光），
+-- 死亡/停止时写一次文件。
+--
+-- 文件里是**留下来的那 2000 行**，不是完整日志 —— 文案里不许把它说成完整日志。
+local ERR_KEEP = 2000
+
+local function note_stderr(server, line)
+  local log = server.err_log
+  log[#log + 1] = line
+  if #log > ERR_KEEP then table.remove(log, 1) end
+end
+
+local function flush_stderr(server)
+  if #server.err_log == 0 or server.err_flushed then return end
+  server.err_flushed = true
+  host.fs.write(server.err_path, table.concat(server.err_log, "\n") .. "\n")
+end
+
+-- stderr 的最后几行，接在一句人话后面。
+local function stderr_tail(server)
+  local log = server.err_log
+  if #log == 0 then return "" end
+  local out = {}
+  for index = math.max(1, #log - 4), #log do
+    out[#out + 1] = log[index]
+  end
+  local text = table.concat(out, "\n"):gsub("%s+$", "")
+  if text == "" then return "" end
+  return ("；stderr：%s"):format(text)
+end
+
+-- 收到但不属于当前请求的回应按 id 存起来：并发发出两个请求时，先回来的那条
+-- （是别人的）以前会被直接丢掉，那个请求只能等满一个超时。
+--
+-- 这里**不**用 `host.fs.list` 的 size 当"有没有变"的哨兵：Windows 上目录索引那个
+-- size 是缓存值，对着一个正被别的进程写的文件实测一直落后一整轮（4 秒内报 0，
+-- 而文件里早就有字节了）。现在管道版根本不需要哨兵 —— `take_output` 取走即给答案。
+local function pump(server)
+  local got = host.proc.take_output(server.pid)
+  local moved = 0
+  if type(got) == "table" then
+    for _, line in ipairs(type(got.stdout) == "table" and got.stdout or {}) do
+      moved = moved + 1
+      if type(line) == "string" and line ~= "" then
+        local ok, message = pcall(host.json_decode, line)
+        if ok and type(message) == "table" then
+          if message.id ~= nil then server.inbox[message.id] = message end
+          -- 没有 id 的是服务器的通知（日志、进度、list_changed），本来就不该等。
+        else
+          -- 一行不是 JSON：服务器往 stdout 打了日志。一条日志不该废掉一个工具
+          -- 调用，所以只记数（报错文案里说"另有 N 行不是 JSON"），不挡道。
+          server.skipped = (server.skipped or 0) + 1
+          server.noise = tostring(line)
+        end
+      end
+    end
+    for _, line in ipairs(type(got.stderr) == "table" and got.stderr or {}) do
+      if type(line) == "string" then note_stderr(server, line) end
+    end
+  end
+  if moved > 0 then server.last_move = now_ms() end
+  return moved
 end
 
 local function send(server, message)
@@ -100,141 +181,28 @@ local function send(server, message)
   if not line then
     return nil, ("mcp: 编码 %s 失败：%s"):format(tostring(message.method), tostring(err))
   end
-  local wrote, write_err = host.fs.append(server.in_path, line .. "\n")
+  -- `host.proc.write_stdin` 一定会补一个换行（见 host/proc/spawn.rs 的 write_line），
+  -- 所以一条消息必须一次写完、里面不能有裸换行：JSON 编码把字符串里的换行转义成
+  -- \n 两个字，正好满足。
+  --
+  -- 写之前先把已经回来的输出取走：Windows 的管道容量是 64 KB（实测 63 KB 不堵、
+  -- 64 KB 堵住），我们的 stdout 管满了子进程就堵在写 stdout 上，这时我们再往
+  -- stdin 写，两边互相等着。先排空一次把这条死锁拆掉。
+  --
+  -- 剩下一处没法在 Lua 里绕开：**载荷本身大于管容量、而服务器正忙（没在读 stdin）**
+  -- 时，这一句 write_stdin 会阻塞到服务器来读为止 —— 实测把 100 KB 写给一个正在
+  -- 干活 6 秒的 python 堵了 6.3 秒，也就是"超时 60 秒"在这条路上会变成 60+60 秒。
+  -- 不能像文件版那样整条消息慢慢来（write_stdin 每调一次就多一个换行，切段会变成
+  -- 几条非法 JSON-RPC 行）。真遇到的话：调小那次调用的参数，或者把大载荷改走包
+  -- 自己的工具（`read` 读文件）。普通的调用参数是几百字节到几 KB，离 64 KB 很远。
+  pump(server)
+  local wrote, write_err = host.proc.write_stdin(server.pid, line)
   if not wrote then
-    return nil, ("mcp: 写不了 %s 的 stdin：%s"):format(server.id, tostring(write_err))
+    local alive = host.proc.alive(server.pid)
+    return nil, ("mcp: 写不进 %s 的 stdin：%s%s"):format(server.id, tostring(write_err),
+      alive and "" or ("（进程已经不在了：" .. tostring(server.command) .. "）"))
   end
   return true
-end
-
--- 读一个文件的所有完整行，认不出 UTF-8 的字节不报错（lossy）。
---
--- 为什么必须有这条路：严格读（read_lines）在**任意一行**不是合法 UTF-8 时直接失败，
--- 而这件事一定会发生 —— 中文 Windows 上 python 打的 stderr 是 cp936，不少服务器
--- 还会把带中文的日志/通知写到 stdout。严格读一失败，游标就永远不前进，于是那条
--- 之后的**每个**请求都超时（实测：一行 cp936 通知让之后 4 个请求全挂）。
---
--- 只取尾部：被读的多半是日志，而 read_lines 每次都从第 1 行数起 —— 11 MB / 4 万行
--- 实测 242 毫秒一次，25 毫秒一轮轮询就是每秒 40 次全量扫盘。read_tail 是 seek 到
--- 末尾的 36 毫秒读 4 MB，且 lossy：它从中间切进来最多劈坏一行，那一行本来也不是
--- 我们要的（见 pump）。
-local LOSSY_CAP = 1 * 1024 * 1024
-
-local function lossy_lines(path, cap)
-  local text = host.fs.read_tail(path, cap or LOSSY_CAP)
-  if type(text) ~= "string" then return nil end
-  local out, at, length = {}, 1, #text
-  while at <= length do
-    local stop = text:find("\n", at, true)
-    if not stop then break end -- 结尾没有换行的那截是"还没写完"，不是行
-    out[#out + 1] = (text:sub(at, stop - 1):gsub("\r$", ""))
-    at = stop + 1
-  end
-  return out
-end
-
--- 尾巴里从哪一条开始是"上次读完之后才来的"。
---
--- read_tail 没有行号，所以靠一条**内容锚点**对齐：上次记住最后读进来的那一行，
--- 这次在尾巴里从后往前找它，找到就从它后面接着数。锚点找不到（尾巴被切更短了、
--- 或者服务器把文件截了）就当整段尾巴都是新的 —— 宁可重收一遍，也不能漏掉一条回应，
--- 漏的代价是那个请求白等满一个超时。
---
--- 先试小窗口（128 KB，几十微秒）再放大：绝大多数时候一条新回应就落在这个窗口里，
--- 每 25 毫秒读 1 MB 是白烧的 I/O。窗口里找不到锚点才说明"新来的比这一整个窗口还长"
--- 或"文件被截短了"，那才值得读大窗口。
-local SMALL_TAIL = 128 * 1024
-
-local function fresh_tail(server)
-  local anchor = server.anchor
-  local loose, from
-  for _, cap in ipairs { SMALL_TAIL, LOSSY_CAP } do
-    loose = lossy_lines(server.out_path, cap)
-    if loose then
-      from = 0
-      if anchor ~= nil and #anchor > 0 then
-        for index = #loose, 1, -1 do
-          if loose[index] == anchor then from = index break end
-        end
-      end
-      -- 找到了（或还没有锚点，说明此前一条都没读过）：这个窗口就够。
-      if from > 0 or anchor == nil then break end
-    end
-  end
-  if not loose then return {} end
-  local fresh = {}
-  for index = from + 1, #loose do fresh[#fresh + 1] = loose[index] end
-  if #loose > 0 then server.anchor = loose[#loose] end
-  return fresh
-end
-
--- 严格读完再兜底 lossy。严格这一路先走，是为了正常情况（所有行都是 UTF-8）仍然
--- 拿到"按行号精确的游标"，不动大文件的一部分都不读。
---
--- 一旦严格读失败过，这台服务器就**记着**走尾巴（`server.lossy`）：坏行会一直在
--- 文件里（文件只增不减），每次 25 毫秒再从头扫一遍整份文件只为再失败一次，是
--- 每秒几十次的纯浪费 —— 11 MB / 4 万行实测 242 毫秒一次。
-local function drain(server)
-  if not server.lossy then
-    local lines = host.fs.read_lines(server.out_path, server.cursor + 1, 0)
-    if lines then
-      server.cursor = server.cursor + #lines
-      if #lines > 0 then server.anchor = lines[#lines] end
-      return lines
-    end
-    server.lossy = true
-  end
-  return fresh_tail(server)
-end
-
--- stderr 只留最后几行，而且必须走 lossy：stderr 恰恰是最容易不是 UTF-8 的那一路。
--- 以前这里 read_lines 整份读：既会在第一行 cp936 上失败（于是"服务器死因"变成空白），
--- 又要求每次超时都把整份读完。
-local function stderr_tail(server)
-  local loose = lossy_lines(server.err_path, 64 * 1024) or {}
-  local out = {}
-  for index = math.max(1, #loose - 4), #loose do
-    out[#out + 1] = loose[index]
-  end
-  local text = table.concat(out, "\n"):gsub("%s+$", "")
-  if text == "" then return "" end
-  return "；stderr：" .. text
-end
-
--- 一边等一边收。以前这里每轮都起一个 bash+tail 子进程"等下一行"：
--- Windows 上一个这样的子进程要 1~2 秒才起来，于是 2 秒的超时实测拖到 4.6 秒，
--- 而且每次超时都会留下一个 tail。改成在 Lua 里按小步轮询 out 文件 —— 不花进程，
--- 超时能按毫秒收口，也顺带把"等一行"和"收一行"变成同一件事。
-local POLL_MS = 25
-
--- 收到但不属于当前请求的回应按 id 存起来：并发发出两个请求时，先回来的那条
--- （是别人的）以前会被直接丢掉，那个请求只能等满一个超时。这也是 `take` 要用
--- `inbox` 而不是"扫一眼没我的就扔"的唯一原因。
---
--- 这里**不**用 `host.fs.list` 的 size 做"有没有变"的哨兵：Windows 上目录里那个
--- size 是目录索引的缓存值，对一个正被别的进程写着的文件，实测 4 秒内一直报 0
--- （字节其实早就在里面了）。拿它当哨兵等于永远不再读 → 每个请求都超时。直接数
--- 尾巴里的新行，成本见 fresh_tail（128 KB 窗口）。
-local function pump(server)
-  local fresh = drain(server)
-  if #fresh > 0 then server.last_move = now_ms() end
-  for _, line in ipairs(fresh) do
-    local ok, message = pcall(host.json_decode, line)
-    if ok and type(message) == "table" then
-      local id = message.id
-      if id ~= nil then
-        server.inbox[id] = message
-      end
-      -- 没有 id 的是服务器的通知（日志、进度、list_changed），本来就不该等。
-    else
-      -- 一行不是 JSON：服务器往 stdout 打了日志，或者是被 lossy 读坏的一行。
-      -- 以前这里当场把请求判成"不是 JSON"失败；不这样做的理由和证据是同一个：
-      -- 用户的服务器会打日志，而一条日志不该废掉一个工具调用。留在计数里给
-      -- 报错文案用（见 skipped 的说明），但不挡道。
-      server.skipped = (server.skipped or 0) + 1
-    end
-  end
-  return #fresh
 end
 
 local function error_text(error)
@@ -246,10 +214,14 @@ local function error_text(error)
 end
 
 -- 服务器退出时说什么。握手还没做完就退出，和"跑起来之后挂了"是两件事：
--- 前者多半是命令没找到 / cwd 不存在 / 参数写错（bash 的 relay 打一句
--- `exec: X: not found` 就走了），用户看到"已退出"不知道去改哪；后者是运行时崩了。
+-- 前者多半是命令没找到 / cwd 不存在 / 参数写错，用户看到"已退出"不知道去改哪。
 local function failed(server)
+  flush_stderr(server)
   local text = ("mcp: 服务器 %s 已退出（pid %d）%s"):format(server.id, server.pid, stderr_tail(server))
+  if #server.err_log > 0 then
+    -- 不说"整份"：文件里是保留下来的最后 2000 行（见 ERR_KEEP），超出的老行丢了。
+    text = text .. ("（stderr 留了一份在 %s）"):format(server.err_path)
+  end
   if not server.ready then
     text = text .. ("\n——它在握手（initialize）阶段就退：这段阶段能出的事只有三样："
       .. "命令 %q 起不来（不在 PATH 上 / 要给绝对路径）、cwd 不存在、参数写错。"
@@ -268,6 +240,20 @@ local function take(server, id)
   return true, message.result
 end
 
+-- 进程刚走的时候，管道里往往还剩最后一行（pump 线程读到 EOF 才收工，比进程
+-- 退出晚一瞬间）。所以死亡之后不是立刻判失败，而是再收一小会儿，直到连续两
+-- 次取空。实测 200 次"进程一死就取"的窗口里丢掉的行是 0 行，这一圈是保险。
+local AFTER_DEATH_MS = 150
+
+local function settle(server)
+  local deadline = now_ms() + AFTER_DEATH_MS
+  local quiet = 0
+  while now_ms() < deadline and quiet < 2 do
+    if pump(server) == 0 then quiet = quiet + 1 else quiet = 0 end
+    if quiet < 2 then host.sleep(1) end
+  end
+end
+
 local function receive(server, id, method, timeout)
   local deadline = now_ms() + timeout * 1000
   -- 一次请求从哪个时刻开始算"这段时间有没有动静"。和 last_move 比大小就知道
@@ -277,7 +263,8 @@ local function receive(server, id, method, timeout)
     local found, result, err = take(server, id)
     if found then return result, err end
     if not host.proc.alive(server.pid) then
-      -- 进程已经走了：最后再收一次 out，避免"回应和退出同一瞬间"被当成超时。
+      -- 进程已经走了：把管道里最后几行收干净，避免"回应和退出同一瞬间"被当成失败。
+      settle(server)
       found, result, err = take(server, id)
       if found then return result, err end
       return nil, failed(server)
@@ -298,7 +285,8 @@ local function receive(server, id, method, timeout)
       if quiet then
         verdict = ("进程还活着（pid %d）但这段时间它一行没写：可能卡在别的活上，"
           .. "或者这一件事就是比 %s 秒更久。别反复重试同一个调用，先看看服务器在干什么"
-          .. "（stderr 在 %s）"):format(server.pid, tostring(timeout), server.err_path)
+          .. "（它的 stderr 等它退出/被 stop 时才落到 %s）"):format(
+          server.pid, tostring(timeout), server.err_path)
       else
         verdict = ("进程还活着并且在往外写（这段时间它写了别的输出），所以这是**慢**"
           .. "而不是挂了：这件事本来就要超过 %s 秒"):format(tostring(timeout))
@@ -306,7 +294,6 @@ local function receive(server, id, method, timeout)
       return nil, ("mcp: %s 超时：%s 秒内没回 %s%s%s；%s"):format(
         server.id, tostring(timeout), method, extra, tail, verdict)
     end
-    -- 小步睡：25 毫秒是"一条回应多出来的延迟"的上限，再小只是白烧 CPU。
     host.sleep(math.min(POLL_MS, math.max(1, math.floor(left))))
   end
 end
@@ -339,6 +326,27 @@ function M.request(opts)
   return receive(server, id, opts.method, timeout)
 end
 
+-- spawn 一台服务器：先直接起，起不来才退回 bash 启动器（理由见文件头）。
+local function spawn_server(spec, args)
+  local base_spec = { cwd = spec.cwd, env = env_pairs(spec.env) }
+  local first, first_err = host.proc.spawn {
+    exe = spec.command, args = args, cwd = base_spec.cwd, env = base_spec.env,
+  }
+  if first then return first, nil, "直接" end
+  local sh = shell()
+  if not sh then return nil, first_err, nil end
+  local wrapped = { "-c", 'exec "$@"', "_", spec.command }
+  for _, value in ipairs(args) do wrapped[#wrapped + 1] = value end
+  local second, second_err = host.proc.spawn {
+    exe = sh, args = wrapped, cwd = base_spec.cwd, env = base_spec.env,
+  }
+  if second then return second, nil, ("经 " .. sh) end
+  -- 两个错都带上：第一个说"这个命令宿主的 spawn 找不到"，第二个说"连 bash 也
+  -- 找不到"——后者才真是用户要去改 PATH 的那句话。
+  return nil, ("%s；退回 %s 启动器也失败：%s"):format(tostring(first_err), sh,
+    tostring(second_err)), nil
+end
+
 function M.start(spec)
   if type(spec) ~= "table" then
     error("mcp.start: 参数必须是一张表 {id, command, args, env, cwd}", 2)
@@ -350,7 +358,7 @@ function M.start(spec)
   if type(spec.command) ~= "string" or spec.command == "" then
     error("mcp.start: 需要 command（要起的那个可执行文件）", 2)
   end
-  -- 同一个 id 起两次会悄悄把第一个的管道文件清空，坏在别处比坏在这里更难查。
+  -- 同一个 id 起两次会悄悄把第一个的登记盖掉，坏在别处比坏在这里更难查。
   if SERVERS[id] then
     error(("mcp.start: %s 已经在跑（pid %d），先 mcp.stop"):format(id, SERVERS[id].pid), 2)
   end
@@ -358,42 +366,27 @@ function M.start(spec)
   local dir = base() .. "/" .. id
   local made, mk_err = host.fs.mkdirp(dir)
   if not made then return nil, ("mcp: 建不了 %s：%s"):format(dir, tostring(mk_err)) end
-  local ok, script_err = write_scripts(dir)
-  if not ok then return nil, script_err end
 
   local server = {
     id = id,
     dir = dir,
-    shell = shell(),
-    in_path = dir .. "/in",
-    out_path = dir .. "/out",
+    -- stderr 整份存在这里（见 note_stderr / flush_stderr）。stdout 不落盘：那是
+    -- JSON-RPC 的应答，动辄几十 KB，每条都写盘比它本身还慢。
     err_path = dir .. "/err",
-    cursor = 0,
     seq = 0,
     -- 收到的回应按请求 id 存，见 pump。
     inbox = {},
-    -- 最后读进来的那一行（读尾巴时对齐用），见 fresh_tail。
-    anchor = nil,
+    -- stderr 的行（内存里攒着，死了再写盘）。
+    err_log = {},
+    skipped = 0,
     timeout = spec.timeout,
   }
-  -- in 必须是空文件：tail -n +1 -f 从一个不存在的文件开始跟，后面的写入看不见。
-  for _, path in ipairs { server.in_path, server.out_path, server.err_path } do
-    local cleared, clear_err = host.fs.write(path, "")
-    if not cleared then return nil, ("mcp: 清不了 %s：%s"):format(path, tostring(clear_err)) end
-  end
 
-  local args = { dir .. "/relay.sh", server.in_path, server.out_path, server.err_path, spec.command }
-  for _, value in ipairs(args_of(spec)) do args[#args + 1] = value end
-  -- 起不来要说人话：命令不存在、cwd 不存在、没有权限，这三种的修法完全不同，
-  -- 而 spawn 只在错里给一句 "starting X: program not found"。把命令和 cwd 都带上，
-  -- 再补一句该查什么 —— 用户看到的第一句话就是能动手的那句话。
-  local pid, spawn_err = host.proc.spawn {
-    exe = server.shell,
-    args = args,
-    cwd = spec.cwd,
-    env = env_pairs(spec.env),
-  }
+  local pid, spawn_err, how = spawn_server(spec, args_of(spec))
   if not pid then
+    -- 起不来要说人话：命令不存在、cwd 不存在、没有权限，这三种的修法完全不同，
+    -- 而 spawn 只在错里给一句 "starting X: program not found"。把命令和 cwd 都带上，
+    -- 再补一句该查什么 —— 用户看到的第一句话就是能动手的那句话。
     local where = type(spec.cwd) == "string" and spec.cwd ~= ""
       and ("（cwd=%s）"):format(spec.cwd) or ""
     return nil, ("mcp: 起不了 %s：命令 %q%s 没能启动：%s。"
@@ -403,6 +396,7 @@ function M.start(spec)
   server.pid = pid
   server.command = spec.command
   server.cwd = spec.cwd
+  server.how = how
   SERVERS[id] = server
 
   -- 协议版本：三家都认的 2024-11-05 是默认；调用方要指定就给 spec.protocol_version。
@@ -411,7 +405,6 @@ function M.start(spec)
   local asked = type(spec.protocol_version) == "string" and spec.protocol_version ~= ""
     and spec.protocol_version or PROTOCOL_VERSION
 
-  -- 版本取三家都认的那个；调用方要指定就给 spec.protocol_version。
   local result, init_err = M.request {
     id = id,
     method = "initialize",
@@ -435,7 +428,8 @@ function M.start(spec)
   -- 服务器回的版本记下来，供 tools/list 之类的语义判断用。不回版本的服务器按请求
   -- 时的版本算 —— 不算失败：把一台能用的服务器挡在门外，比版本号少一个字段更糟。
   local answered = result.protocolVersion
-  server.protocol = (type(answered) == "string" and answered ~= "") and answered or asked
+  server.protocol = (type(answered) == "string" and answered ~= "")
+    and answered or asked
 
   -- 握手在客户端说"我准备好了"之后才算完：不少服务器在收到这条之前不认 tools/list。
   local notified, notify_err = send(server, { jsonrpc = "2.0", method = "notifications/initialized" })
@@ -456,18 +450,21 @@ function M.running(id)
   return SERVERS[id] ~= nil
 end
 
--- 留下目录里的 out / err：服务器退出后要看它最后说了什么，就靠这两个文件。
+-- 停掉一台服务器，把它说过的 stderr 留一份在盘上。
 --
 -- 顺序要紧：先杀再摘登记。以前反过来 —— 杀失败时登记已经没了，于是一次"杀不掉"
--- 之后再也停不掉那台服务器（`stop` 回"没有这个服务器"），进程和它的 tail 一直留着。
--- 杀成功的判断还必须看返回值：`host.proc.kill` 的契约是 `true | nil, err`，而
--- 已经死掉的进程也算成功（调用方要的就是"它不在跑"）。
+-- 之后再也停不掉那台服务器（`stop` 回"没有这个服务器"），进程和它的 tail 一直
+-- 留着。杀成功的判断还必须看返回值：`host.proc.kill` 的契约是 `true | nil, err`，
+-- 而已经死掉的进程也算成功（调用方要的就是"它不在跑"）。
 function M.stop(id)
   local server = SERVERS[id]
   if not server then
     return nil, ("mcp.stop: 没有 %s 这个服务器"):format(tostring(id))
   end
-  -- tree：中继的 tail 是子进程，只杀服务器会留下它攥着 out / in 文件。
+  -- 死之前把管道里剩的行收干净（顺带落一份 stderr），否则它会散在宿主的内存里。
+  pump(server)
+  flush_stderr(server)
+  -- tree：经 bash 启动器起的服务器，子进程是它的孩子，只杀父进程会留下子进程攥着管道。
   local killed, kill_err = host.proc.kill(server.pid, true)
   if not killed then
     return nil, ("mcp: 杀不掉 %s（pid %d）：%s"):format(id, server.pid, tostring(kill_err))
@@ -478,8 +475,8 @@ end
 
 --- 停掉所有服务器。给一次性 CLI 退出前用。
 ---
---- 不起这一步的后果很具体：中继的 tail / bash 会继续跑，并且继承着控制台句柄，
---- 于是 `ngu -p` 打完了答案却"不退出"——调用方看到的是命令挂住。
+--- 不起这一步的后果很具体：还活着的服务器继承着控制台句柄，于是 `ngu -p` 打完了
+--- 答案却"不退出"——调用方看到的是命令挂住。
 ---
 --- 返回**真的停掉了**的那些 id（不是"调过 stop"的那个）：以前这里只看 pcall 成没成，
 --- 而 `stop` 失败是 `nil, 原因` 而不是抛错 —— 于是杀失败的服务器也进了"已停掉"名单，

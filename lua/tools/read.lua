@@ -96,8 +96,25 @@ local function bad(message)
 end
 
 local function whole(path)
+  -- 目录在这里以前报的是宿主那句 `拒绝访问。 (os error 5)`：模型会去查权限、猜
+  -- 拼写，而真相是"你给的是一个目录"。宿主没有 `is_dir`，`list` 能列出行就是目录。
+  if type(host.fs.list) == "function" then
+    local listed, entries = pcall(host.fs.list, path)
+    if listed and type(entries) == "table" then
+      local count = #entries
+      return nil, ("read: %s 是一个目录，不是文件（里面有 %d 项）。要看目录内容用 bash 的 ls；要读文件请把文件名一起给它。")
+        :format(path, count)
+    end
+  end
   local text, err = host.fs.read(path)
   if not text then
+    -- 不存在时先把"路径不存在"说在前面：宿主的 `os error 2` 是英文 Windows 原话
+    -- （还是本地化的），模型从里面读不出"我拼错了"。原话仍然留在后面 ——
+    -- 别的失败（太大、不是合法 UTF-8）里它才是唯一线索。
+    if type(host.fs.exists) == "function" and not host.fs.exists(path) then
+      return nil, ("read: %s 不存在。相对路径是相对进程当前目录的，绝对路径请给全。宿主原话：%s")
+        :format(path, tostring(err))
+    end
     return nil, ("read: 读不了 %s：%s"):format(path, tostring(err))
   end
   return split(text)
@@ -130,12 +147,18 @@ function M.read(args)
 
   local from = args.from == nil and 1 or tonumber(args.from)
   local count = args.count == nil and 0 or tonumber(args.count)
-  if not from or from < 1 or from ~= math.floor(from) then
+  -- 判的是"能不能当整数用"，不是"是不是整数"：`1/0`、`1e300` 都满足
+  -- `x == math.floor(x)`，于是它们过了这道门，然后在下面 `%d` 上抛
+  -- "number has no integer representation" —— 那是模型的一次参数写错，
+  -- 不该变成一条看不懂的 tool_result 崩。math.tointeger 对 inf/nan/非整数
+  -- 一律回 nil，正是这里要的。
+  if not from or from < 1 or math.tointeger(from) == nil then
     return bad(("read: from 是 1-based 行号，%s 不是"):format(tostring(args.from)))
   end
-  if not count or count < 0 or count ~= math.floor(count) then
+  if not count or count < 0 or math.tointeger(count) == nil then
     return bad(("read: count 是非负整数（0 = 读到尾），%s 不是"):format(tostring(args.count)))
   end
+  from, count = math.tointeger(from), math.tointeger(count)
 
   local all, err = whole(path)
   if not all then
@@ -145,7 +168,11 @@ function M.read(args)
     return { text = ("%s：空文件。"):format(path), ok = true }
   end
   if from > #all then
-    return { text = ("%s：一共 %d 行，第 %d 行起没有内容。"):format(path, #all, from), ok = true }
+    -- 越界不是失败（文件读到了，只是那儿没有内容）：ok 仍为 true，但要把可用范围
+    -- 写出来 —— 只报"第 99 行起没有内容"时，模型还得回去猜文件到底有多少行，
+    -- 而这种调用十次有九次是它把 from 写大了。`count` 的窗口也一并说清。
+    return { text = ("%s：一共 %d 行，第 %d 行起没有内容（from 只能取 1~%d）。")
+      :format(path, #all, from, #all), ok = true }
   end
 
   -- 窗口是不是被 `count` 切断了，只有这里知道；`render` 只看得见已经切好的那几行。

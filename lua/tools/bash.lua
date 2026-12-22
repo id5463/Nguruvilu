@@ -59,6 +59,15 @@ local function resolve()
 end
 
 -- 两种单位都认：`timeout` 是秒，旧调用方写的 `timeout_ms` 是毫秒。
+--
+-- 为什么要 `math.tointeger` 而不是 `math.floor`：`1/0`、`1e300`、`0/0` 都能过
+-- `raw <= 0` 这道门（nan 比较恒假、inf 大于 0），再 `math.floor` 出来还是浮点，
+-- 交给宿主 `u64` 参数时直接抛 "error converting Lua number to u64 (out of range)"
+-- —— 一个超时参数写错该回一句"timeout 不是有效秒数"，不该把整条 tool_result 崩掉。
+-- 上限一天：模型写 `timeout = 10^9` 时，语意是"永远等"，而一次工具调用把回合
+-- 卡一整天是比超时更糟的失败。
+local MAX_TIMEOUT = 86400
+
 local function seconds_of(args)
   local raw = args.timeout
   if type(raw) ~= "number" and type(args.timeout_ms) == "number" then
@@ -67,7 +76,12 @@ local function seconds_of(args)
   if type(raw) ~= "number" or raw <= 0 then
     return DEFAULT_TIMEOUT
   end
-  return math.max(1, math.floor(raw + 0.5))
+  -- nan（`0/0`）在这里落回默认：比较恒假，`raw <= 0` 抓不住它。
+  if raw ~= raw then return DEFAULT_TIMEOUT end
+  if raw >= MAX_TIMEOUT then return MAX_TIMEOUT end
+  local seconds = math.tointeger(math.floor(raw + 0.5))
+  if not seconds or seconds < 1 then return 1 end
+  return seconds
 end
 
 local function argv_for(spec, command)
@@ -124,13 +138,34 @@ function M.run(args, ctx)
     return { ok = false, text = "bash: 需要 { command = \"...\" }" }
   end
 
+  -- cwd 的三种写错，以前都是宿主的一句原话（`os error 123` / `267`）：
+  --   · 空串 —— 语义上就是"没给"，走当前目录；直接交下去会拼出一个空目录名。
+  --   · 不存在 —— `目录名称无效` 读不出"你拼错了哪一段"。
+  --   · 是个文件 —— 同上一句，而真相是"你给的是文件，不是目录"。
+  -- 这三条都在启动进程之前，一句话就能说清，也省掉一次起进程失败。
+  local cwd = args.cwd
+  if type(cwd) ~= "string" or cwd == "" then
+    cwd = nil
+  else
+    local exists = type(host.fs.exists) == "function" and host.fs.exists(cwd)
+    if not exists then
+      return { ok = false, text = ("bash: cwd %s 不存在（相对路径是相对进程当前目录的）。"):format(cwd) }
+    end
+    if type(host.fs.list) == "function" then
+      local listed, entries = pcall(host.fs.list, cwd)
+      if not (listed and type(entries) == "table") then
+        return { ok = false, text = ("bash: cwd %s 是一个文件，不是目录。"):format(cwd) }
+      end
+    end
+  end
+
   local spec = resolve()
   local limit = seconds_of(args)
 
   local result, err = host.proc.run {
     exe = spec.exe,
     args = argv_for(spec, args.command),
-    cwd = args.cwd,
+    cwd = cwd,
     timeout = limit,
   }
   if not result then

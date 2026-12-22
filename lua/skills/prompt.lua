@@ -42,25 +42,34 @@ local function utf8_trim(text)
 end
 
 -- 超长时保留首尾、省略中间。切点尽量落在空白上，别把一个词切一半。
+--
+-- `limit` 是这一段的**总**预算，省略号算在里面：以前是"取 limit 字节，再拼上
+-- ` … `"，于是真正的上限是 limit + 5（实测 DESC_MAX=1000 渲染出 1004 字节）。
+-- 一个叫"上限"的常量得是上限，否则读代码的人只能靠渲染一遍来确认它到底管多长。
+local MARK = " … "
 local function clip(text, limit)
   if #text <= limit then return text end
-  local head = math.floor(limit * 0.55)
-  local tail = limit - head
+  local room = limit - #MARK
+  if room < 2 then return utf8_trim(text:sub(1, limit)) end
+  local head = math.floor(room * 0.55)
+  local tail = room - head
   local left = utf8_trim(text:sub(1, head))
   local space = left:match("^.*()%s")
   if space and space > head // 2 then left = left:sub(1, space - 1) end
   local right = utf8_trim(text:sub(-tail))
   local after = right:find("%s")
   if after and after < tail // 2 then right = right:sub(after + 1) end
-  return left .. " … " .. right
+  return left .. MARK .. right
 end
 
--- 路径留尾、名字留头。
+-- 路径留尾、名字留头。同样把省略号算进预算里。
 local function clip_tail(text, limit)
   if #text <= limit then return text end
-  local right = utf8_trim(text:sub(-(limit - 1)))
+  local room = limit - 3
+  if room < 1 then return "…" end
+  local right = utf8_trim(text:sub(-room))
   local after = right:find("[/\\]")
-  if after and after < (limit - 1) // 2 then right = right:sub(after + 1) end
+  if after and after < room // 2 then right = right:sub(after + 1) end
   return "…" .. right
 end
 

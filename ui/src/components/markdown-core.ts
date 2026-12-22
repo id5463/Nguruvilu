@@ -170,15 +170,65 @@ export function matchInlineMath(text: string, i: number): MathHit | null {
 }
 
 /**
- * href 是这里唯一能把外部字符串变成"点了去别处"的地方，所以只放行
- * http/https/mailto/相对路径；javascript:/data:/vbscript: 一律降级成纯文字，不进 DOM。
- * 先剥掉控制字符再看协议：`java\tscript:` 会被浏览器当 `javascript:` 执行。
+ * href 是这里唯一能把外部字符串变成"点了去别处"的地方，所以判定用**白名单**（不是黑名单）：
+ * 只放行 http / https / mailto / tel + 相对路径 + `#fragment`，其余（`javascript:`、`data:`、
+ * `vbscript:`、`file:`、`blob:`、`about:`…）一律降级成纯文字，不进 DOM。
+ *
+ * 为什么不能继续用黑名单：黑名单只认协议名的字面拼写，而浏览器拿到的 href 是"解完实体、
+ * 扔掉控制字符"之后的样子 —— `&#106;avascript:`、`jav&#x61;script:`、`javascript&#58;`、
+ * `&#106&#97;vascript:`、`java\tscript:` 都不在字面黑名单里，但到浏览器手上仍然是 `javascript:`。
+ * 所以判定按固定顺序分三步（顺序不能换）：
+ *   1. `decodeEntities`：数字实体（`&#106;` / `&#x6a;`，分号可缺）与几个常见命名实体解成字面字符，
+ *      最多三轮，挡住 `&amp;#106;` 这种二次编码；
+ *   2. 扔掉空白与控制字符（`java\tscript:` 会被浏览器当 `javascript:` 执行）；
+ *   3. 取 `:` 之前那段小写后比白名单（`: `之前若已出现 `/`/`?`/`#`，这个 `:` 属于路径/查询串，
+ *      仍是相对路径）。只有 scheme 小写做比较，写进 href 的保持原样大小写 —— 路径区分大小写。
  */
-export const cleanHref = (url: string) => url.trim().replace(/[\u0000-\u0020\u007f]/g, '')
+const NAMED_ENTITIES: Record<string, string> = {
+  colon: ':', tab: '\t', newline: '\n', sol: '/', bsol: '\\', num: '#', semi: ';',
+  amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: '\u00a0', lpar: '(', rpar: ')',
+}
+// 数字实体后面跟字母时浏览器也认（`&#106avascript:`），所以分号是可选的；
+// 命名实体要求分号（否则 `&colon` 这类普通文本会被误吃）。
+const ENTITY = /&(?:#(\d{1,7});?|#[xX]([0-9a-fA-F]{1,6});?|([A-Za-z][A-Za-z0-9]{1,31});)/g
+
+/** 解 HTML 实体。只覆盖"能把非字母/控制字符塞进 scheme 位置"的那批，不是通用 HTML 解码器。 */
+export function decodeEntities(s: string): string {
+  let cur = s
+  // 三轮足够：`&amp;#106;` → `&#106;` → `j`。再多轮对安全面没有新增收益，却要防死循环。
+  for (let pass = 0; pass < 3; pass++) {
+    let changed = false
+    const next = cur.replace(ENTITY, (m, dec: string | undefined, hex: string | undefined, name: string | undefined) => {
+      if (dec !== undefined || hex !== undefined) {
+        const cp = dec !== undefined ? Number(dec) : parseInt(hex as string, 16)
+        // U+0000 与越界码点解成空串：它们只会被浏览器扔掉，留着反而把 scheme 拼回原样。
+        changed = true
+        if (!Number.isFinite(cp) || cp <= 0 || cp > 0x10ffff) return ''
+        return String.fromCodePoint(cp)
+      }
+      const rep = NAMED_ENTITIES[(name as string).toLowerCase()]
+      if (rep === undefined) return m
+      changed = true
+      return rep
+    })
+    cur = next
+    if (!changed) break
+  }
+  return cur
+}
+
+export const cleanHref = (url: string) => decodeEntities(url).trim().replace(/[\u0000-\u0020\u007f]/g, '')
+
+const OK_SCHEMES = new Set(['http', 'https', 'mailto', 'tel'])
 export function hrefOk(url: string): boolean {
   const u = cleanHref(url)
   if (u === '') return false
-  return !/^(javascript|vbscript|data|file|blob):/i.test(u)
+  if (u.startsWith('#')) return true      // 页内锚点，没有协议成分
+  const colon = u.indexOf(':')
+  if (colon < 0) return true               // 没有 `:` → 只能是相对路径/查询串
+  // `:` 之前已经有 `/`、`?`、`#`：这个冒号是路径或查询串里的一部分（`docs/a:b`、`?x=a:b`）。
+  if (/[/?#]/.test(u.slice(0, colon))) return true
+  return OK_SCHEMES.has(u.slice(0, colon).toLowerCase())
 }
 
 /** 语言标签只留安全字符：info string 里的怪字符不该变成额外的 class 名（顺带挡引号/空格注入）。 */

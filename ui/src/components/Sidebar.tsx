@@ -44,6 +44,12 @@ const CSS = `
 .ngu-sidebar-item[data-active]{background:var(--active,rgba(76,141,255,.16));
   border-color:var(--accent,#4c8dff)}
 .ngu-sidebar-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* 空对话（只有 header、一句都没说过）：内核清单一直带 empty 字段，这里以前不读它 ——
+   于是"刚点新对话还没发话"的行和聊了几十轮的行同字号、同颜色、同权重。只做视觉分层：
+   标题降一档灰 + 斜体 + 一枚「空」小标；排序语义一个字都不动（仍是按 mtime 分组）。 */
+.ngu-sidebar-item[data-empty] .ngu-sidebar-title{color:var(--muted,#8a8a8a);font-style:italic}
+.ngu-sidebar-tag{flex:none;padding:0 5px;border:1px solid var(--border,#3a3a3a);border-radius:999px;
+  font-size:10.5px;line-height:1.5;color:var(--muted,#8a8a8a)}
 .ngu-sidebar-meta{flex:none;display:flex;align-items:center;gap:6px;font-size:12px;
   color:var(--muted,#8a8a8a);font-variant-numeric:tabular-nums}
 .ngu-sidebar-dot{width:7px;height:7px;border-radius:50%;background:var(--ok,#3fb950);
@@ -72,6 +78,15 @@ const CSS = `
   .ngu-sidebar-dot{animation:none}
 }
 `;
+
+// 空对话 = 只有 header、一句都没说过（内核 `lua/session/list.lua` 的 `empty`）。
+//
+// 为什么在这里自己取字段而不是等 `types.ts` 的 `Session` 加 `empty`：那是另一处的
+// 类型声明，我这一轮不改它；而这个判定只在本文件用，`as` 一次比改一个共享类型安全
+// （拿不到字段时按"不空"处理 —— 老内核/别处来的清单不带它，那时保持原样最不奇怪）。
+function isEmpty(s: Session): boolean {
+  return (s as { empty?: unknown }).empty === true;
+}
 
 // 列表记的是「条数」，会话读出来的是数组：两种形状都认，这里只管显示
 function count(s: Session): number {
@@ -167,14 +182,22 @@ export function Sidebar({ sessions, active, onOpen, onNew }: SidebarProps) {
                 key={s.id}
                 className="ngu-sidebar-item"
                 data-active={(s.id === active) || undefined}
+                data-empty={isEmpty(s) || undefined}
                 aria-current={s.id === active ? 'true' : undefined}
-                title={s.running ? `${s.title} · 运行中` : s.title}
+                title={
+                  isEmpty(s)
+                    ? `${s.title} · 空对话（还没发过消息）`
+                    : s.running
+                      ? `${s.title} · 运行中`
+                      : s.title
+                }
                 onClick={() => {
                   onOpen(s.id);
                   close();
                 }}
               >
                 <span className="ngu-sidebar-title">{s.title || '未命名会话'}</span>
+                {isEmpty(s) && <span className="ngu-sidebar-tag">空</span>}
                 <span className="ngu-sidebar-meta">
                   {s.running && <span className="ngu-sidebar-dot" role="img" aria-label="运行中" />}
                   <span title={`${count(s)} 条消息`}>{when(stamp(s)) || `${count(s)} 条`}</span>

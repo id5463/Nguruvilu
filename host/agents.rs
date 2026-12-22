@@ -37,6 +37,111 @@ fn pid_alive(pid: u32) -> bool {
     crate::proc::alive(pid)
 }
 
+/// 长凭据 token 的掩码：**读口**（`/api/log`、`/api/agents`、`/api/agents/log`）统一走它。
+///
+/// 为什么必须有：后台作业的日志和 `delegate/` 下的 `.task`/`index.json` 是子代理自己的
+/// 运行痕迹 —— 命令行里的 `API_KEY=sk-…`、`Authorization: Bearer …` 会原样落进去
+/// （审计实测：`/api/log?name=job-1.log` 一条 90 字节的响应里 `FAKEfake` 出现 4 次，
+/// `/api/agents/log` 的 `readable` 4 次、`/api/agents` 的 `task` 2 次）。日志要给人看、
+/// 给模型看，但真值一进浏览器就等于这把 key 作废，所以出口处一律抹成首尾各留 4 字。
+///
+/// 为什么**只按前缀白名单**匹配（`sk-` / `tvly-` / `user_` / `Bearer `）：通用
+/// "长随机串"规则会把 base64 图片、sha256、长 hash、压缩数据全都误伤 —— 那些是
+/// 正常内容，抹了就是把人看得懂的东西变成看不懂的东西。
+///
+/// 为什么还要看前一字节：`task-list-of-things-long-name` 这种普通长词里就藏着
+/// `sk-`，按子串一匹配就会把一句正常的人话抹掉。真 key 在日志里总是跟在
+/// `=` `:` `"` 空白 `,` 之后（不是字母数字），所以要求前缀前一字节不是
+/// `[A-Za-z0-9_-.]`。
+///
+/// 掩码本身不能被二次匹配（`sk-ABCD…WXYZ` 里 `…` 不在字符集内，前缀后的连续串
+/// 只剩 4 字 < 阈值）→ 这个函数**幂等**：读口里外各套一层不会越抹越长。
+pub fn redact(text: &str) -> String {
+    /// 掩码首尾各留几个字（看 `lua/cli/main.lua` 的 `has[path]`：`sub(1,3).."…"..sub(-4)`）。
+    const LEAD: usize = 4;
+    const TAIL: usize = 4;
+    /// (前缀, 前缀后允许的字符集, 最少几个字符才算一把 key)
+    const RULES: [(&str, u8, usize); 4] = [
+        // OpenAI / DeepSeek / 各类 `sk-` 兼容 key
+        ("sk-", 1, 20),
+        // Tavily 的 search.apiKey
+        ("tvly-", 1, 20),
+        // `user_` 开头的长 id / token（40 位 base62）
+        ("user_", 2, 40),
+        // HTTP 头里的 bearer
+        ("Bearer ", 3, 20),
+    ];
+
+    fn in_set(byte: u8, set: u8) -> bool {
+        match set {
+            1 => byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-',
+            2 => byte.is_ascii_alphanumeric() || byte == b'_',
+            _ => byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-' || byte == b'.',
+        }
+    }
+
+    // 前缀前一字节不能是"词的一部分"，否则普通长词里的 `sk-` 会被当成 key。
+    fn boundary(bytes: &[u8], at: usize) -> bool {
+        if at == 0 {
+            return true;
+        }
+        let prev = bytes[at - 1];
+        !(prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'-' || prev == b'.')
+    }
+
+    fn mask(run: &str) -> String {
+        let head: String = run.chars().take(LEAD).collect();
+        let tail: String = run
+            .chars()
+            .rev()
+            .take(TAIL)
+            .collect::<Vec<char>>()
+            .into_iter()
+            .rev()
+            .collect();
+        format!("{head}…{tail}")
+    }
+
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut copy_from = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let mut hit: Option<(usize, usize)> = None;
+        if bytes[i].is_ascii() && boundary(bytes, i) {
+            let rest = &text[i..];
+            for (prefix, set, min) in RULES {
+                if !rest.starts_with(prefix) {
+                    continue;
+                }
+                let start = i + prefix.len();
+                let mut end = start;
+                while end < bytes.len() && in_set(bytes[end], set) {
+                    end += 1;
+                }
+                if end - start >= min {
+                    hit = Some((start, end));
+                }
+                break;
+            }
+        }
+        match hit {
+            Some((start, end)) => {
+                out.push_str(&text[copy_from..start]);
+                out.push_str(&mask(&text[start..end]));
+                i = end;
+                copy_from = end;
+            }
+            // 逐字符前进：按字节走会停在多字节字符中间，`text[i..]` 直接 panic。
+            None => {
+                i += text[i..].chars().next().map_or(1, |c| c.len_utf8());
+            }
+        }
+    }
+    out.push_str(&text[copy_from..]);
+    out
+}
+
 /// 读日志时取多少字节的尾段。1MB 足够放下一轮的事件流（正文/工具/结束标记），
 /// 而 thinking 占 ~98%，多读也只是多啃 thinking —— 43MB 日志实测读 1MB 是毫秒级。
 /// 上限 4MB 在 `fs::read_tail` 里；这里是调用方的选择，不是硬限制。
@@ -153,7 +258,7 @@ pub fn list(home: &str, session: &str) -> Result<Vec<Value>> {
                 "job": job,
                 "provider": rec.get("provider").and_then(|v| v.as_str()).unwrap_or(""),
                 "model": rec.get("model").and_then(|v| v.as_str()).unwrap_or(""),
-                "task": rec.get("task").and_then(|v| v.as_str()).unwrap_or(""),
+                "task": redact(rec.get("task").and_then(|v| v.as_str()).unwrap_or("")),
                 "owner": owner,
                 "started_at": started,
                 "updated_at": if updated_at > 0 { updated_at as i64 } else { started },
@@ -369,7 +474,10 @@ pub fn transcript(home: &str, key: &str, chars: usize) -> Result<Value> {
     if body.trim().is_empty() && thinking > 0 {
         body = format!("（尾段只有思考 {thinking} 条，还没有正文）");
     }
-    let (readable, truncated) = tail_chars(&body, limit);
+    // 先抹再切（不是切完再抹）：`tail_chars` 从前面砍，砍在 token 中间会留下一个
+    // 不到阈值（<20 字）的残段 —— 那是真 key 的前半截，照样不能出这个进程。真的
+    // 先抹掉再切，切到的只是掩码（`sk-ABCD…WXYZ`）。redact 幂等，多套一层无害。
+    let (readable, truncated) = tail_chars(&redact(&body), limit);
     Ok(json!({
         "ok": true,
         "id": key,
@@ -382,4 +490,53 @@ pub fn transcript(home: &str, key: &str, chars: usize) -> Result<Value> {
         "thinking": thinking,
         "json_lines": json_lines,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redact;
+
+    /// 四种前缀都抹成"首尾各留 4 字 + …"，且响应里再也找不回完整真值。
+    #[test]
+    fn masks_every_whitelisted_prefix() {
+        let key = "sk-FAKEfakeFAKEfake1234567890";
+        let out = redact(&format!("API_KEY={key}\n"));
+        assert_eq!(out, "API_KEY=sk-FAKE…7890\n");
+        assert!(!out.contains("FAKEfake"), "真值不该留下：{out}");
+
+        let tvly = "tvly-FAKEfakeFAKEfake1234567890";
+        assert_eq!(redact(&format!("{{\"search\":\"{tvly}\"}}")), "{\"search\":\"tvly-FAKE…7890\"}");
+
+        // `user_` 是 40 位 base62：39 位不认（阈值没到）、40 位认。
+        let user = "user_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmn";
+        assert_eq!(user.len(), 45);
+        assert_eq!(redact(&format!("id={user}")), "id=user_ABCD…klmn");
+        let short = "user_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklm";
+        assert_eq!(redact(short), short, "39 位不该被抹");
+
+        let bear = "Bearer abcdefghijklmnopqrstuvwxyz0123456789";
+        assert_eq!(redact(&format!("Authorization: {bear}")), "Authorization: Bearer abcd…6789");
+    }
+
+    /// 白名单之外的普通长串一字不动：base64 图片、sha256、路径、中文正文。
+    #[test]
+    fn leaves_non_secrets_alone() {
+        let b64 = "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAABmJLR0QA/wD/AP+gvaeTAAAA";
+        let text = format!("{b64}\nsha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n");
+        assert_eq!(redact(&text), text, "base64 / hash 不该被当 key");
+        // 前缀前一字节是字母数字 → 那只是一个普通长词里的 `sk-`。
+        assert_eq!(redact("task-list-of-things-long-name"), "task-list-of-things-long-name");
+        // 中文正文里本来就有的 `sk-` 也要原样留着（阈值没到）。
+        assert_eq!(redact("把 sk-settings 这个键改一下"), "把 sk-settings 这个键改一下");
+        // 多字节字符不能把扫描切在中间（原本按字节走会 panic）。
+        let mixed = "中文一二三 sk-FAKEfakeFAKEfake1234567890 结尾";
+        assert_eq!(redact(mixed), "中文一二三 sk-FAKE…7890 结尾");
+    }
+
+    /// 幂等：读口可能里外各套一层（http.rs 的 /api/log 与 agents::transcript）。
+    #[test]
+    fn is_idempotent() {
+        let once = redact("key=sk-FAKEfakeFAKEfake1234567890&b=Bearer abcdefghijklmnopqrstuvwxyz0123456789");
+        assert_eq!(redact(&once), once);
+    }
 }

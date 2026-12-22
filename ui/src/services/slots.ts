@@ -106,6 +106,10 @@ const hosts = new Map<string, Set<HTMLElement>>()
 // 每个容器挂进来时用的 ctx（会话 / 点名了哪些包）。后到的注册要靠它判断该不该补挂 ——
 // 不记的话，register 里的"给已有容器补挂"会绕过 visible()，过滤等于没做。
 const hostCtx = new WeakMap<HTMLElement, SlotContext | undefined>()
+// 每个容器只认第几条（`only`）。后到的注册也必须认它 —— 不记的话，设置页那种
+// "一个包分区一个容器"（`<Slot only={n}>`）的容器一旦先建好、包后注册，就会把
+// **所有**分区的设置全挂进同一个容器里（实测：`only=1` 的容器里长出 A,B,C 三条）。
+const hostOnly = new WeakMap<HTMLElement, number | undefined>()
 // 每个容器里已经挂了哪些，卸载时按容器清。WeakMap 而不是 Map：容器被丢掉时
 // 这份记录也该一起走。
 //
@@ -183,6 +187,7 @@ export function mountInto(
   set.add(host)
   hosts.set(name, set)
   hostCtx.set(host, ctx)
+  hostOnly.set(host, only)
   // 只挂"对这个对话可见"的贡献；`only` 的序号也按过滤后的顺序算，
   // 这样设置页给每个包开的分区仍然一一对应。
   const all = visible(name, ctx?.session, ctx?.packs)
@@ -191,6 +196,7 @@ export function mountInto(
   return () => {
     set.delete(host)
     hostCtx.delete(host)
+    hostOnly.delete(host)
     for (const item of mounted.get(host) ?? []) teardown(item)
     mounted.delete(host)
     host.replaceChildren()
@@ -224,9 +230,19 @@ export function register(
   //
   // 这里以前无条件 attach，绕过了按会话/包的过滤：先挂容器、后注册包时，
   // "这个对话没启用这个包"就拦不住了（实测就是这样漏的）。
+  // `only` 同理必须认：设置页每个包分区一个容器（`<Slot only={n}>`），序号按
+  // 过滤后的**注册顺序**算 —— 索引 = 这条 entry 在 visible 列表里的位置。
   for (const host of hosts.get(name) ?? []) {
     const ctx = hostCtx.get(host)
-    if (scoped(entry, ctx?.session, ctx?.packs)) attach(name, host, entry, ctx)
+    if (!scoped(entry, ctx?.session, ctx?.packs)) continue
+    const only = hostOnly.get(host)
+    if (typeof only === 'number') {
+      // 只有"这条在**这个容器的上下文**里可见列表中的位置 == only"才挂。
+      // 上下文（会话/包）与容器绑定，所以重算一次这个容器的可见列表。
+      const forHost = visible(name, ctx?.session, ctx?.packs)
+      if (forHost[only] !== entry) continue
+    }
+    attach(name, host, entry, ctx)
   }
   return () => {
     const current = registry.get(name) ?? []

@@ -156,9 +156,41 @@ function M.plan(messages, opts)
   -- 一个安全切点都没有时（历史本身就不配平：结果回来了、调用没了），
   -- 宁可切在预算想要的位置并**把这件事报出去**，也不要永远不压。
   -- "永远不压"是个死循环：每一步都判定该压、每一步都压不动（DSH 的 CBR-001）。
+  --
+  -- 但兜底本身也要落在**能应用**的切点上：预算想要的位置如果正好是一条 tool
+  -- 结果（wanted=7 而 messages[7].role=="tool"），`compact.apply` 的 check_boundary
+  -- 会拒绝整条计划 —— 摘要请求的钱已经花了、历史一条没动。实测的输入是
+  -- [6 条 user][3 条孤立 tool 结果][最后一条 user]：unsafe 兜底给出 summarize=6，
+  -- 边界落在 tool 上，apply 抛"切点 6 落在 tool 结果上"。
+  --
+  -- 所以兜底先在 wanted 之后（多压一点，保留段更小）找第一个不以 tool 结果开头的
+  -- 位置；找到还不算安全切点的，只能留"最后一条"+pinned（summarize=total-1）。
+  -- 再找不到就真的没有可用的切点，明说原因返回 nil —— 让上层走 fit 兜底，
+  -- 而不是拿一个必然被拒的计划去换来一次白花的摘要调用。
   local unsafe = false
   if first <= 1 then
-    first, unsafe = wanted, true
+    unsafe = true
+    -- 先找"又安全又能应用"的（balanced 且边界不是 tool 结果）；找不到再退一步只要求
+    -- 能应用；都不行就真的压不动。
+    local repaired, clean = nil, nil
+    for index = wanted, total do
+      local msg = messages[index]
+      if not (type(msg) == "table" and msg.role == "tool") then
+        repaired = repaired or index
+        if balanced(index) then clean = index break end
+      end
+    end
+    repaired = clean or repaired
+    if not repaired then
+      return nil, "历史不配平，且没有一个不以 tool 结果开头的切点（压不动）"
+    end
+    -- 多压了：把 kept 重算成"repaired 之后那几条"的和，报出去的数字才和实际保留段
+    -- 对得上（保留段的 token 数被上层用来判断"压完是否变小"）。
+    if repaired ~= wanted then
+      kept = 0
+      for index = repaired, total do kept = kept + (count[index] or 0) end
+    end
+    first = repaired
   end
 
   local summarize = first - 1

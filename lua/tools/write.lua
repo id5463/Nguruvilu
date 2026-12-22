@@ -23,6 +23,17 @@ local function parent_of(path)
   return parent
 end
 
+-- 目标是目录时，宿主给的是 `write(<path>): moving the temp file into place:
+-- 拒绝访问。 (os error 5)` —— 模型读到的是一句"访问被拒绝"，于是它去怀疑权限、
+-- 去猜路径拼写，而真相是"你把一个目录当成了文件"。宿主没有 `host.fs.is_dir`：
+-- 能列出目录内容就是目录（`compat/claude.lua` 也是这么判的）。放在 mkdirp 之前：
+-- 已经注定失败的写不该先去动磁盘。
+local function is_dir(path)
+  if type(host.fs.list) ~= "function" then return false end
+  local ok, entries = pcall(host.fs.list, path)
+  return ok and type(entries) == "table"
+end
+
 local function write(args)
   if type(args) ~= "table" then
     error(("write: 参数必须是一张表 {path, text}，收到 %s"):format(type(args)), 2)
@@ -42,6 +53,12 @@ local function write(args)
   end
 
   local parent = parent_of(path)
+  if is_dir(path) then
+    -- 文件名是路径最后一段，用它把"你写的是目录"说得更像人话。
+    local name = path:gsub("[/\\]+$", ""):match("[^/\\]+$") or path
+    return fail("write: %s 是一个已经存在的目录（%s），不是文件。要写文件就给它一个文件名（例如 %s），要新建目录用 bash / 宿主 mkdir",
+      name, path, path:gsub("[/\\]+$", "") .. "/<文件名>")
+  end
   if parent then
     local ok, err = host.fs.mkdirp(parent)
     if not ok then

@@ -24,7 +24,9 @@ local function unquote(value)
   return value
 end
 
--- 逗号串和 YAML 列表作者两种都写；triggers / allowed-tools / tools 都靠它成清单。
+-- 逗号串和 YAML 列表作者两种都写；allowed-tools / tools 都靠它成清单。
+-- （以前这里还写着 triggers，但 `skills` 条目不再产出 triggers —— 见 `skill_at`。
+--   留着那句话会让人以为有人在按 triggers 匹配。）
 -- 引号里的逗号属于值本身（`"c, d"`），先换成 \1 再切，否则会被劈成两个词。
 --
 -- 行内写法 `allowed-tools: [Read, "Bash(git:*)"]` 的方括号也是 YAML 语法不是值：
@@ -112,8 +114,19 @@ local function skill_at(dir, name)
   local path = join(join(dir, name), "SKILL.md")
   local text = host.fs.read(path)
   if not text then return nil end
-  local fields, body = frontmatter(text)
+  -- 正文（第二个返回值）在这里丢掉：它不是第一级清单的一部分，见下面的理由。
+  local fields = frontmatter(text)
   local title = trim(fields.name or "")
+  -- 技能条目的形状是 `skills.scan` 的第一级（name / description / path），加一样就
+  -- 得多一份"谁按它匹配"的约定 —— 而两份技能清单（本文件和 `skills.scan`）形状不
+  -- 一致时，把它们并成一张清单的调用方就得各写一条分支。
+  --
+  -- 所以这里**不放**两样东西，两样各自的理由：
+  --   · `triggers`：没有任何下游读它。`skills.scan` 的注释里写着实测 18 个已装技能
+  --     一个都没写过 triggers，那份约定从来没人遵守；能匹配的只有 description。
+  --   · `body`：正文是渐进披露的第二级，留在磁盘上等模型用 `read_skill` 去读。
+  --     第一级把正文带上，等于在每个回合里预支掉它。commands / agents 是另一回事
+  --     —— 它们没有 `read_skill` 这一层，body 就是它们唯一的载荷，所以那两处留着。
   return {
     name = title ~= "" and title or name,
     description = trim(fields.description or ""),
@@ -122,9 +135,10 @@ local function skill_at(dir, name)
     -- 一个字段都不读，于是"技能自带工具白名单"这条约定到了内核就没了 —— 提示词
     -- 里只说"这个技能存在"，不说它被允许做什么。字段名统一叫 `tools`（和
     -- commands / agents 同一个形状），来源容两种写法。
+    --
+    -- 这一样**留着**：它是数据（一张工具名的表），不是需要谁去匹配的约定；
+    -- 提示词渲染只读 name/description/path，多这一个字段不会让渲染多一个字。
     tools = words_of(fields["allowed-tools"] or fields.tools),
-    triggers = words_of(fields.triggers),
-    body = body,
   }
 end
 

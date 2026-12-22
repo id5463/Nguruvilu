@@ -34,15 +34,23 @@ const ATTEMPTS: u32 = 3;
 
 /// Events go straight to `on_event` instead of being collected, because a turn
 /// can run for minutes and the caller has to be able to stop it mid-sentence.
+///
+/// `drain_after_stop_secs`：回调说"停"之后，宿主还继续读多久（`None`/`0` = 立刻
+/// 关 socket，旧行为）。见 `run()` 里那段注释 —— 这是"排空尾帧"和"按下停止立刻
+/// 收尾"之间那个只有调用方才知道答案的选择，所以它是一个参数，不是常量。
 pub fn stream(
     req: Request,
     idle_timeout: Option<u64>,
+    drain_after_stop_secs: Option<u64>,
     on_event: Box<dyn Fn(Event) -> bool + Send + Sync>,
 ) -> Result<u16> {
     // The argument wins over the request's own field, but both are honoured:
     // callers that build the request themselves set it there, and the ones that
     // pass it separately keep working.
     let idle = idle_timeout.or(req.idle_timeout).unwrap_or(IDLE_SECS);
+    // 参数 > 请求字段 > 关（0）。默认关：绝大多数流不需要排空，而"按了停止还等
+    // 两秒"是实打实的延迟。
+    let drain = drain_after_stop_secs.or(req.drain_after_stop_secs).unwrap_or(0);
 
     // 事件**不在 HTTP 线程上调回调**，而是先入队、由调用方（Lua 线程）自己取。
     //
@@ -59,20 +67,11 @@ pub fn stream(
         .spawn({
             let shared = Arc::clone(&shared);
             move || {
-                let push = {
-                    let shared = Arc::clone(&shared);
-                    move |event: Event| -> bool {
-                        let mut state = shared.lock();
-                        if state.stopped {
-                            return false;
-                        }
-                        state.queue.push_back(event);
-                        true
-                    }
-                };
                 // 这条线程是新的，没有"当前运行时"，可以安全地 block_on。
+                // `shared` 也交给 `run()`：那两个排空用的字段（`stopped` 硬停、
+                // `drain_until` 窗口）只有一处能读写，`push` 闭包里再各存一份就是分叉。
                 let result = match runtime() {
-                    Ok(rt) => rt.block_on(run(req, idle, Box::new(push))),
+                    Ok(rt) => rt.block_on(run(req, idle, Arc::clone(&shared))),
                     Err(error) => Err(error),
                 };
                 let mut state = shared.lock();
@@ -89,14 +88,30 @@ pub fn stream(
             let batch: Vec<Event> = state.queue.drain(..).collect();
             batch
         };
-        let mut stop = false;
+        let mut hard_stop = false;
         for event in batch {
             if !on_event(event) {
-                stop = true;
-                break;
+                // 调用方说了"不要了"（`false` 是它唯一认的停信号）。
+                //
+                // `drain == 0`：当场关 socket（旧行为 —— 丢掉 `response` 就是
+                // 关掉，那正是"按下停止"要的效果）。
+                //
+                // `drain > 0`：记一个截止时刻，让流线程再读这么久。排空期间
+                // 到的帧照样派发 —— 同一块 `chunk()` 里已经解出来的、以及紧跟
+                // 着到的尾帧（OpenAI 系网关的 usage 永远排在 `finish_reason` 之
+                // 后）都不会随 socket 一起丢。窗口内再说几个 `false` 不缩短它：
+                // 调用方在排空期间对每一帧通常都回 `false`。
+                if drain == 0 {
+                    hard_stop = true;
+                    break;
+                }
+                let mut state = shared.lock();
+                if state.drain_until.is_none() {
+                    state.drain_until = Some(std::time::Instant::now() + Duration::from_secs(drain));
+                }
             }
         }
-        if stop {
+        if hard_stop {
             shared.lock().stopped = true;
             break;
         }
@@ -105,7 +120,13 @@ pub fn stream(
         // 只看 done 会死循环：线程 panic 时没人置这个标志，调用线程就永远空转 ——
         // 那正是"卡在 thinking×9、什么错都不报"的第二种形态（实测 4 次里 1 次）。
         let finished = {
-            let state = shared.lock();
+            let mut state = shared.lock();
+            // 排空窗口用完了 —— 置 `stopped` 让流线程下一次 `push` 返回 false、
+            // 或者下一次看 `drain_until` 就收工。置在这里而不是等流线程自己数：
+            // 读线程可能正卡在没有数据的 `chunk()` 上，窗口到点了它才知道。
+            if state.drain_until.is_some_and(|until| std::time::Instant::now() >= until) {
+                state.stopped = true;
+            }
             (state.done || worker.is_finished()) && state.queue.is_empty()
         };
         if finished {
@@ -129,7 +150,10 @@ pub fn stream(
 struct SlotInner {
     queue: VecDeque<Event>,
     done: bool,
+    /// 硬停：再读到的事件一律丢掉（`push` 返回 false，流线程当场收工）。
     stopped: bool,
+    /// 排空窗口的截止时刻：调用方说了"停"之后还愿意读到什么时候（见 `run()`）。
+    drain_until: Option<std::time::Instant>,
     result: Option<Result<u16>>,
 }
 
@@ -158,7 +182,13 @@ fn runtime() -> Result<&'static Runtime> {
         .context("starting the Tokio runtime for host.net.stream")
 }
 
-async fn run(req: Request, idle_secs: u64, on_event: Box<dyn Fn(Event) -> bool + Send + Sync>) -> Result<u16> {
+/// `shared` 是唯一的真相：这里只往里塞事件、看它什么时候被硬停。
+///
+/// 为什么不再接一个 `on_event` 闭包：回调在 Lua 线程上跑（见 `stream()` 上方
+/// 那段注释），这里拿不到"要不要停"的答案，能看到的只有 `shared` 里的两个
+/// 字段。以前那个 `push` 闭包只把 `stopped` 读成一个 bool，于是"排空窗口"没有
+/// 地方存 —— 而 `false` 是调用方说"不要了"的唯一方式，必须有个窗口接它。
+async fn run(req: Request, idle_secs: u64, shared: Arc<Slot>) -> Result<u16> {
     let idle = Duration::from_secs(idle_secs);
     let deadline = req.timeout.map(|secs| Instant::now() + Duration::from_secs(secs));
     let client = client(&req)?;
@@ -204,37 +234,100 @@ async fn run(req: Request, idle_secs: u64, on_event: Box<dyn Fn(Event) -> bool +
     // 这里用 `select!` 而不是把等待切成小片：切片会在每次超时时丢掉没读完的
     // `chunk()`，那等于随机丢流里的字节。`select!` 让「读一块」和「被取消」
     // 同时被 poll，取消时丢掉读取正是我们要的效果。
+    //
+    // 事件不再交给回调：塞进 `shared.queue`，由 Lua 线程取出来回调（见
+    // `stream()` 上方那段）。这里永远不阻塞在回调上 —— 阻塞在回调上就等于
+    // 排空窗口一帧都读不到，读循环被 Lua 锁卡住。
     loop {
+        // 等待上限要看两件事：整段空闲/总预算，以及"排空窗口还剩多久"。
+        // 只按空闲超时等的话，调用方说了"不要了"之后会变成"再等 8 秒"。
+        let wait = {
+            let state = shared.lock();
+            if state.stopped {
+                // 硬停（`drain == 0`）或者外层已经把排空窗口判定用完了：收工。
+                break;
+            }
+            match state.drain_until {
+                Some(until) => limit(deadline, idle)
+                    .min(until.saturating_duration_since(std::time::Instant::now())),
+                None => limit(deadline, idle),
+            }
+        };
+        // 窗口到点（`wait` 已经归零）不是"流卡住"：那是我们要的收尾时机。
+        if wait.is_zero() && shared.lock().drain_until.is_some() {
+            break;
+        }
         let chunk = tokio::select! {
-            result = tokio::time::timeout(limit(deadline, idle), response.chunk()) => match result {
+            result = tokio::time::timeout(wait, response.chunk()) => match result {
                 Ok(Ok(Some(chunk))) => chunk,
                 Ok(Ok(None)) => break,
                 Ok(Err(error)) => {
+                    // 排空期间的读错不算失败：答案已经到手、调用方也已经在收尾
+                    // （它自己说了"不要了"），把尾帧处被掐断报成错等于把一轮
+                    // 完整回答判死。
+                    if shared.lock().drain_until.is_some() { break; }
                     return Err(anyhow::Error::from(error)).context("reading the stream body")
                 }
+                // 排空窗口到点了，不是"流卡住"：不该报 stalled。
+                Err(_) if shared.lock().drain_until.is_some() => break,
                 Err(_) if spent(deadline) => bail!("the stream used up its total time budget"),
                 Err(_) => bail!("stream stalled: no data for {idle_secs}s"),
             },
-            // 丢掉 response 就等于关 socket，这正是"停止"该做的事。
+            // 调用方说了"不要了"（硬停）或者排空窗口到点了：立刻收尾。
+            //
+            // 为什么需要一个**单独的**分支，而不是只在 `wait` 里算：`wait` 是
+            // 开读之前算的，而 `drain_until` 是 Lua 线程在这之后才置上的 ——
+            // 读取已经卡在 `chunk()` 上时，窗口到点没有任何东西叫它醒（实测：
+            // `drain=2` 也照样等到 idle 超时才收，10.2 秒；`drain=0` 的"立刻关"
+            // 也是同一副样子）。`select!` 让「读一块」和「该收了」同时被 poll。
+            _ = stopped_or_drained(&shared) => break,
+            // 丢掉 response 就等于关 socket，这正是"停止"该做的事。取消是用户
+            // 按的停止键：那时不等排空窗口，立刻收尾。
             _ = cancelled() => return Ok(status),
         };
         for event in sse::push(&mut buffer, &decode(&mut pending, &chunk)) {
-            // Dropping the response closes the socket now, which is the whole
-            // point of "the user pressed stop".
-            if !on_event(event) {
+            let mut state = shared.lock();
+            if state.stopped {
+                // 硬停：外层已经不要了。关 socket 收工。
                 return Ok(status);
             }
+            state.queue.push_back(event);
         }
     }
 
     // A well-behaved server ends with a blank line; one that just closes leaves
     // the last frame unterminated, and dropping it would lose the final answer.
     for event in sse::push(&mut buffer, "\n\n") {
-        if !on_event(event) {
+        let mut state = shared.lock();
+        if state.stopped {
             break;
         }
+        state.queue.push_back(event);
     }
     Ok(status)
+}
+
+/// 什么时候该收 socket：硬停（`stopped`），或者排空窗口到点了。
+///
+/// 每 25 毫秒看一次而不是用一个"到点才醒"的定时器：`drain_until` 是另一端
+/// （Lua 线程）在任意时刻置上的，而这个 future 从那一刻起才开始等 ——
+/// "到点才醒"的定时器得先知道到点是什么时候，可那时候还不知道。
+async fn stopped_or_drained(shared: &Arc<Slot>) {
+    loop {
+        {
+            let state = shared.lock();
+            if state.stopped {
+                return;
+            }
+            if state
+                .drain_until
+                .is_some_and(|until| std::time::Instant::now() >= until)
+            {
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
 
 /// 每 100 毫秒问一次"用户按了停止吗"。

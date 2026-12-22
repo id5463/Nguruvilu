@@ -10,7 +10,7 @@ pub use hash::hash;
 pub use list::{list, Entry};
 pub use read::{read, read_lines, read_tail};
 pub use unzip::unzip;
-pub use write::{append, mkdirp, remove, write};
+pub use write::{append, chmod, mkdirp, remove, write};
 
 use anyhow::Result;
 use mlua::{Lua, Table};
@@ -92,6 +92,12 @@ pub fn install(lua: &Lua, host: &Table) -> Result<()> {
         })?,
     )?;
     table.set("remove", lua.create_function(|_, path: String| outcome(remove(&path).map(|()| true)))?)?;
+    // `lua/settings.lua` `set_credential`: guard is type(host.fs.chmod)=="function",
+    // and the host never bound it. Second arg is an octal string ("600").
+    table.set(
+        "chmod",
+        lua.create_function(|_, (path, mode): (String, String)| outcome(chmod(&path, &mode)))?,
+    )?;
     table.set("mkdirp", lua.create_function(|_, path: String| outcome(mkdirp(&path).map(|()| true)))?)?;
     table.set("hash", lua.create_function(|_, path: String| outcome(hash(&path)))?)?;
     // 换当前目录。`--cwd` 需要它，而"在哪儿跑"是包的 bash 工具唯一会看的环境事实。

@@ -194,10 +194,29 @@ function M.roots_for(opts)
     end
   end
 
+  -- 账本模块不存在 = 读不了账本：和下面 `entries` 读不出来走**同一条**退化路径
+  -- （只给用户自己的技能 + 报一句），不退 `home/packs`。
+  --
+  -- 以前这里退回 `{ home/skills, home/packs }`，理由是"探针 / 脚本环境别把技能
+  -- 全变没"。但那个退路绕过的正是本函数存在的理由：`home/packs` 里是所有装过的包，
+  -- 包括停用的和这段对话白名单之外的；而 `home/packs` 能不能进提示词这件事只有
+  -- 账本知道（白名单、停用标记、分层都记在那里）。同一个函数里"账本读了但读不出"
+  -- 时拒绝给 `home/packs`，只是因为"账本这个模块没加载"就给 —— 那是两套规则，
+  -- 且破坏隔离的那一套恰好不看条件。
+  --
+  -- 和 `pack.load` 对齐：那里账本不可用时报告里写一条 `(账本)` 并一个包都不装，
+  -- 于是工具表里没有包的工具；提示词里也就该没有包的技能，否则模型看见一份
+  -- 读得到、却没有工具可用的技能清单。宁可少给（用户自己的技能照旧在），
+  -- 并且这里会说出来。
   local ledger = package.loaded["pack.ledger"]
   if type(ledger) ~= "table" or type(ledger.entries) ~= "function" then
-    -- 账本没加载（探针 / 脚本）：退回旧行为，别把技能全变没。
-    return { home .. "/skills", home .. "/packs" }
+    if type(host.log) == "function" then
+      host.log {
+        level = "warn",
+        text = "skills.scan: 没有 pack.ledger.entries，看不见哪些包允许，只给用户自己的技能",
+      }
+    end
+    return roots
   end
 
   local allowed = nil

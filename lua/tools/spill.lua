@@ -30,7 +30,14 @@ local MAX_FILE_BYTES = 8 * 1024 * 1024
 
 -- `tool_output` 缺字段时的兜底。和 `settings.lua` 的默认值同源，但这里不 require
 -- 它：本模块要能在没有 settings 的场合（比如别的宿主）单独用。
-local DEFAULTS = { enabled = true, head_chars = 4000, tail_chars = 1000 }
+--
+-- `keep_recent` 不是溢出用的（溢出一次只看这一条文本，没有"最近几条"可言）：
+-- 它是 `compact/prune.lua` 的约定 —— `prune.prune(messages, opts)` 的
+-- `opts.keep_recent`，最近这么多条 tool 结果不剪。放在这里是因为"读 tool_output
+-- 并补默认值"只该有一处：那个数现在由 `agent/loop` 自己再读一遍 settings 拿，
+-- 两处各自兜底，迟早一边改了默认值另一边还是 8。`policy()` 把它一起报出来，
+-- 调用方拿到的就是和 head/tail 同一份来源。
+local DEFAULTS = { enabled = true, head_chars = 4000, tail_chars = 1000, keep_recent = 8 }
 
 -- 同一个进程里的第几个文件。同一秒内连溢出几次，光靠时间戳会撞名。
 local sequence = 0
@@ -113,10 +120,16 @@ function M.policy(ctx)
   local head = tonumber(source.head_chars) or DEFAULTS.head_chars
   local tail = tonumber(source.tail_chars) or DEFAULTS.tail_chars
   head, tail = math.max(0, math.floor(head)), math.max(0, math.floor(tail))
+  -- `keep_recent` 用 math.tointeger：0 = 一条都不保，负数当 0（`compact/prune.lua`
+  -- 的 `keep_recent` 也是这么钳的）；拿不到整数就退回兜底值，不把一个 nan 传给
+  -- 剪枝那一步。
+  local keep = math.tointeger(tonumber(source.keep_recent)) or DEFAULTS.keep_recent
+  if keep < 0 then keep = 0 end
   return {
     enabled = source.enabled ~= false,
     head = head,
     tail = tail,
+    keep_recent = keep,
     -- 判断题和切法用的是同一对数字：判定按"切完是否真的更短"来，不是另立一个
     -- 阈值，两个数一旦分家就会出现"该溢出却没溢出"或"溢出了反而更长"。
     floor = head + tail + MIN_GAIN,

@@ -313,6 +313,61 @@ function M.explain(path, why)
   return explain(path or M.path(), why)
 end
 
+-- 这些键的**最小值**，低于它的值在读侧回落默认（不猜用户想说的是几）。
+--
+-- 为什么夹在读侧而不是只在写侧拦：文件可以是手改的、别的进程/旧版本写的 ——
+-- 写侧校验只挡得住界面那一条路。而消费方拿它们当除数和加数：`estimate_ascii_per_token`
+-- 写 0 时 `math.ceil(#text / 0)` 得 `inf`（实测 estimate.text("abcdefgh") = inf，
+-- total 成 inf 之后压缩门每轮都"超阈值"、摘要后又永远 after>=before 拒绝应用），
+-- 写 -4 得负数（-2）；`estimate_per_message` 是加数，负数等于替模型减 token。
+-- 这里回落之后任何读者都拿到默认值，但**盘上那份一个字不动**（`settings.write`
+-- 是覆盖式写盘，为了"修正"一个坏数字去静默改写用户的文件，比让它按默认值算更糟）。
+local MIN_VALUE = {
+  -- 除数：`<= 0` 会算出 inf（0）或负数（-4）。**只拒 0 及以下** —— 0.5 是"每个
+  -- ASCII 字符算 2 token"，估高一点是允许的用法（实测 0.5 → 16）。
+  estimate_ascii_per_token = { min = 0, strict = true },
+  estimate_per_message = { min = 0 },  -- 每条消息的固定开销，不能是负的
+}
+
+-- 这次合并里被回落掉的键（doctor 要能说出来 —— 否则"我在文件里写了 0、界面
+-- 上却按 4 算"完全看不见，用户只会以为设置没存进去）。
+local sanitized_notes = {}
+
+--- 这个值在范围外吗。返回 true（越界）| false。给读侧(merge)和写侧(write)共用
+--- 一份判据 —— 两处标准不一样的话，"界面存得进去、读出来却被回落"就没人能解释。
+local function out_of_range(rule, value)
+  local number = tonumber(value)
+  -- NaN / inf / -inf 都算越界：JSON 里没有 NaN，但 Lua 侧的覆盖层（包/命令行）
+  -- 能有；`math.huge` 会让 `#text / inf` 得 0（估算永远为 0，同样卡死压缩门）。
+  if not number or number ~= number or number == math.huge or number == -math.huge then
+    return true
+  end
+  if rule.strict then return number <= rule.min end
+  return number < rule.min
+end
+
+local function sanitize(out)
+  for key, rule in pairs(MIN_VALUE) do
+    local value = out[key]
+    if value == nil then
+      sanitized_notes[key] = nil
+    elseif out_of_range(rule, value) then
+      out[key] = DEFAULTS[key]
+      sanitized_notes[key] = { got = tostring(value), used = tostring(DEFAULTS[key]) }
+    else
+      out[key] = tonumber(value)
+      sanitized_notes[key] = nil
+    end
+  end
+end
+
+--- 这次合并里哪些键因为取值不合法被回落成了默认值。{} = 没有。
+function M.sanitized()
+  local out = {}
+  for key, note in pairs(sanitized_notes) do out[key] = note end
+  return out
+end
+
 -- 按 LOW → HIGH 的顺序叠出合并结果。优先级只写在这一行里：改了顺序就是改了
 -- "谁说了算"，而没有任何一处调用点需要跟着改。
 local function merge()
@@ -321,6 +376,7 @@ local function merge()
     for _, layer in ipairs({ DEFAULTS, file, from_packs, from_args }) do
       overlay(out, layer)
     end
+    sanitize(out)
     resolved = out
   end
   return resolved
@@ -370,7 +426,25 @@ function M.set_credential(provider, key)
   if type(provider) ~= "string" or provider == "" then return nil, "提供方名不对" end
   local all = M.credentials()
   all[provider] = key
-  local wrote, err = host.fs.write(M.credentials_path(), host.json_encode(all))
+  -- 第一次运行（home 目录还不存在）：`host.fs.write` 只建临时文件、不建父目录，
+  -- 直接写会得到 `creating the temp file: 系统找不到指定的路径（os error 3）`。
+  -- 界面上「存 key」是推荐做法，而全新 home 上点它必然失败 —— 这里和 write()
+  -- 一样先 mkdirp。没有这一步的实测表现是"已设置"永远不出现、而错误读起来像
+  -- 磁盘坏了。
+  local dir = M.credentials_path():match("^(.*)[/\\][^/\\]+$")
+  if dir then
+    local made, mkdir_err = host.fs.mkdirp(dir)
+    if not made then
+      return nil, ("set_credential: 建不了目录 %s：%s"):format(dir, tostring(mkdir_err))
+    end
+  end
+  -- 同理 pcall：里面是用户从界面敲进来的 key（可以是中文、也可以是别的怪字符）。
+  local ok_enc, text = pcall(host.json_encode, all)
+  if not ok_enc or type(text) ~= "string" then
+    return nil, ("set_credential: 编不了凭据表（%s）"):format(
+      tostring(text):match("^(.-)\n") or tostring(text))
+  end
+  local wrote, err = host.fs.write(M.credentials_path(), text)
   if not wrote then return nil, err end
   if type(host.fs.chmod) == "function" then pcall(host.fs.chmod, M.credentials_path(), "600") end
   return true
@@ -601,6 +675,14 @@ function M.write(key, value)
     end
   end
 
+  -- 范围校验：MIN_VALUE 里的键写进范围外就是写错了 —— 拒绝比"存进去了但算出来
+  -- 是 inf / 负数"好。放在写盘之前，所以一个字节都不会动。
+  local rule = MIN_VALUE[key]
+  if rule ~= nil and value ~= nil and out_of_range(rule, value) then
+    return nil, ("settings.write: %s 必须是%s %s 的数（收到 %s）；这次一个字都没写"):format(
+      key, rule.strict and "大于" or "不小于", tostring(rule.min), tostring(value))
+  end
+
   -- 先改副本：编码失败时内存里的设置必须还是上一份，否则"写失败"会变成
   -- "内存和磁盘不一致"，那种状态没人能推理。
   local draft = copy(file)
@@ -609,9 +691,15 @@ function M.write(key, value)
     return nil, tostring(put_err)
   end
 
-  local encoded, encode_err = host.json_encode(draft)
-  if not encoded then
-    return nil, ("settings.write: 编码失败（%s）"):format(tostring(encode_err))
+  -- **必须 pcall**：宿主 json_encode 遇到非法 UTF-8（文件里被外面写坏的字节）是
+  -- **抛错**而不是返回 nil —— 裸调时那句 `if not encoded` 永远走不到，用户拿到的
+  -- 是一串栈回溯，看不出是哪个文件、哪一次保存。
+  -- pcall 的两个返回值：成功时它把 json_encode 的结果原样带出来，失败时第二个值
+  -- 就是错误文本（没有第三个值 —— 别把错误当一个独立的第三个返回值接）。
+  local encoded_ok, encoded = pcall(host.json_encode, draft)
+  if not encoded_ok or type(encoded) ~= "string" then
+    local why = tostring(encoded):match("^(.-)\n") or tostring(encoded)
+    return nil, ("settings.write: 编码失败（%s）"):format(why)
   end
 
   local dir = path:match("^(.*)[/\\][^/\\]+$")

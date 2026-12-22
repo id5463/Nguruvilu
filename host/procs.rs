@@ -3,12 +3,17 @@
 //! # 为什么要有它
 //!
 //! 一个对话一个进程之后，"哪个进程在服务哪个对话"这件事散在三处：内核推的会话清单
-//! （sessions）、`sessions/<id>/endpoint`（那张便条）、以及真正在监听的端口。界面不该
-//! 去拼这三样，所以在这里合成一张表给 `/api/procs`。
+//! （sessions）、端口从哪张表来（入口的登记簿 `<home>/workers.json`，见 `registry.rs`；
+//! server-ops 包的 `peers.tsv` 是另一张、只用来把端口换算成 pid）、以及真正在监听的
+//! 端口。界面不该去拼这三样，所以在这里合成一张表给 `/api/procs`。
+//!
+//! 老的 `sessions/<id>/endpoint` 文件**不作为来源**：现在的 worker 不写它，登记簿才是
+//! 答案（它连得上就说明那个端口上真有进程）。`prune` 仍会顺手清掉遗留的 endpoint 文件 ——
+//! 那是别人的安装/包可能还在写的垃圾，不是这里的依据。
 //!
 //! # 只信现场
 //!
-//! 便条会过期（进程死了它还在，我们在这上面栽过）。所以 `alive` 是**真的连一下**，
+//! 登记簿会过期（进程空闲退出后条目还在，我们在这上面栽过）。所以 `alive` 是**真的连一下**，
 //! 不是"文件存在就算活着"。
 
 use std::io::{Read, Write};
@@ -42,8 +47,8 @@ fn connectable(port: u16) -> bool {
 /// Windows 的 `netstat -ano` 解析出来的「端口 → pid」表，一次 `/api/procs` 只跑一次。
 ///
 /// 为什么缓存：`list()` 是每个对话一行，netstat 一次几十到两百毫秒；开着几十个
-/// 对话时每行各跑一次，管理端页面会明显卡住。表是惰性的：只在 peers.tsv 没答案
-/// 时才第一次去问。
+/// 对话时每行各跑一次，管理端页面会明显卡住。表是惰性的：第一次问 `pid_of_port`
+/// 时才跑一次 netstat，之后整轮 list 都用同一份。
 struct PortPids {
     #[cfg(windows)]
     table: Option<std::collections::HashMap<u16, u32>>,
@@ -112,15 +117,27 @@ fn windows_listening_pids() -> std::collections::HashMap<u16, u32> {
 
 /// 监听这个端口的那份进程的 pid。
 ///
-/// 三种来源，先便宜后精确：
-///   1. `peers.tsv`（server-ops 包写的登记表）—— 有就用，不扫 /proc
-///   2. Linux 上扫 `/proc/*/cmdline` 找 `--serve 127.0.0.1:<port>`
-///   3. Windows 上问 `netstat -ano`（见 `windows_listening_pids`）
+/// 三个来源，先现场后登记：
+///   1. Windows 上问 `netstat -ano`（见 `windows_listening_pids`）—— 它是"此刻
+///      谁在监听这个端口"的直接答案
+///   2. `peers.tsv`（server-ops 包写的登记表）—— netstat 没答案（Windows 上没有
+///      netstat、端口还没被登记）、或非 Windows 上的便宜来源
+///   3. Linux 上扫 `/proc/*/cmdline` 找 `--serve 127.0.0.1:<port>`
 ///
 /// 拿不到就返回 None：管理端显示成 "—"，不影响别的列。
 fn pid_of_port(home: &Path, port: u16, pids: &mut PortPids) -> Option<u32> {
     let needle = format!("127.0.0.1:{port}");
-    // 1. 登记表
+    // 1. 现场（Windows）。
+    //
+    // 以前登记表排前面，理由是"便宜"；但它是**别人写的**，会过期。实测真实 home
+    // 的 peers.tsv 三条全指向已经不存在的 pid（2612 / 17676），其中第三条的
+    // 14120 眼下是 msedgewebview2.exe —— 管理端会把浏览器显示成"这个会话的进程"，
+    // 再点"停止"就打到浏览器头上了。这与本模块"只信现场"的规矩相违。
+    // netstat 表是按一次 /api/procs 缓存的（PortPids），不是每行都跑。
+    if let Some(pid) = pids.listening(port) {
+        return Some(pid);
+    }
+    // 2. 登记表
     if let Ok(text) = std::fs::read_to_string(home.join("peers.tsv")) {
         for line in text.lines() {
             let cols: Vec<&str> = line.split('\t').collect();
@@ -131,7 +148,7 @@ fn pid_of_port(home: &Path, port: u16, pids: &mut PortPids) -> Option<u32> {
             }
         }
     }
-    // 2. /proc 扫描（只在 unix 上有）
+    // 3. /proc 扫描（只在 unix 上有）
     #[cfg(target_os = "linux")]
     {
         let Ok(dir) = std::fs::read_dir("/proc") else { return None };
@@ -147,9 +164,8 @@ fn pid_of_port(home: &Path, port: u16, pids: &mut PortPids) -> Option<u32> {
             }
         }
     }
-    // 3. netstat（Windows）
     let _ = needle;
-    pids.listening(port)
+    None
 }
 
 /// 进程表：会话 / 标题 / 端口 / 存活 / 运行中 / 点名的包。

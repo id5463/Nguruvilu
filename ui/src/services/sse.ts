@@ -36,6 +36,15 @@ export type Link = { stop: () => void; setSession: (id: string) => void }
 // 这就是 v1 的做法，也够用。
 const BASE_MS = 1000
 const MAX_MS = 30_000
+/**
+ * 记住多少条已经送过的帧。
+ *
+ * 服务端的缓冲区是 `CAP = 2000`（`host/http.rs:144`）：断线重连最多能重放这么多条，
+ * 所以记 4096 条就够把那一段全盖住；再多只是白占内存（一条几百字节）。
+ * 超了整表清空重来 —— 和 Markdown 的公式缓存同一个取舍：条目数本身已经封住了内存，
+ * 按 LRU 记账换来的只是"更精确的边界"，不值那些代码。
+ */
+const SEEN_MAX = 4096
 
 const asError = (e: unknown): Error => (e instanceof Error ? e : new Error(String(e)))
 
@@ -78,6 +87,31 @@ export function connect(handlers: SseHandlers): Link {
       reopen = null
       open()
     }, ms)
+  }
+
+  // 这一条连接里已经送过哪些帧。跨连接也要记：断线重连后浏览器可能带上
+  // `Last-Event-ID` 把没确认的那段**重放**一遍，而我们松手重连时也可能从
+  // 服务端的缓冲区里再读一次同一批 —— 同一段正文叠两遍、同一个 tool id 插两回。
+  //
+  // 判据是「id + 载荷」都对上，而不是单调递增的 max id 水位线：
+  // 服务端每重启一次，`host/http.rs` 里 bus 的 head 从 0 重来，只看 id 大小会把
+  // 重启后的头几百条全当成"旧帧"丢掉 —— 那是比重复更坏的错。
+  //
+  // 同一个 id 出现**不同**载荷 = 服务端重启过（一次运行里 head 只增不减，同一 id
+  // 不可能装两条不同的东西）。这时整表作废重来，而不是只覆盖这一条：不然重启后
+  // 后面那些 id+载荷恰好和旧的一样的帧还是会被当成"重复"丢掉。
+  const seenAt = new Map<string, string>()
+
+  const seen = (event: MessageEvent): boolean => {
+    const id = event.lastEventId
+    if (typeof id !== 'string' || id === '') return false
+    const data = event.data
+    const before = seenAt.get(id)
+    if (before === data) return true
+    if (before !== undefined) seenAt.clear()
+    else if (seenAt.size >= SEEN_MAX) seenAt.clear()
+    seenAt.set(id, data)
+    return false
   }
 
   const open = () => {
@@ -128,6 +162,9 @@ export function connect(handlers: SseHandlers): Link {
 
     source.onmessage = (event) => {
       if (closed) return
+      // 同一帧送到了两遍就丢掉第二份（判据见 seen()）。放在 parse 之前：
+      // 连 JSON.parse 都不用跑第二遍。
+      if (seen(event)) return
       const parsed = parse(event.data)
       if (parsed) handlers.onEvent(parsed)
       // 注意：这一层**不做按会话的过滤**，也不要加。内核在 `lua/cli/main.lua:313/1159`

@@ -44,16 +44,34 @@ pub fn spawn(url: &str, title: &str, home: std::path::PathBuf) -> Result<()> {
     let url = url.to_string();
     let title = title.to_string();
     ALIVE.store(true, Ordering::Relaxed);
-    std::thread::Builder::new()
+    let started = std::thread::Builder::new()
         .name("ngu-window".to_string())
         .spawn(move || {
+            // 守卫先于窗口建立：线程一退出（正常收摊或 panic）就把 ALIVE 放回
+            // false。`run()` 之后再写一句 store(false) 只覆盖了正常路径 —— tao 在
+            // Windows 上有硬断言（会 panic），展开时跳过它，`host.window_alive()`
+            // 永不为假，主线程的 `while host.window_alive()` 永远出不来。
+            let _alive = AliveOnDrop;
             if let Err(error) = run(&url, &title, &home) {
                 eprintln!("[win] 窗口起不来：{error:#}");
             }
-            ALIVE.store(false, Ordering::Relaxed);
-        })
-        .context("spawning the window thread")?;
+        });
+    if started.is_err() {
+        // 线程都没起来：窗口不存在，别让内核对着一个永远为真的 window_alive 空转。
+        ALIVE.store(false, Ordering::Relaxed);
+    }
+    started.context("spawning the window thread")?;
     Ok(())
+}
+
+/// 线程退出时把窗口标成"没了"。用 Drop 而不是一句 `store(false)`：panic 展开时
+/// 也要执行。
+struct AliveOnDrop;
+
+impl Drop for AliveOnDrop {
+    fn drop(&mut self) {
+        ALIVE.store(false, Ordering::Relaxed);
+    }
 }
 
 /// Open a window pointing at `url` and run until it closes.

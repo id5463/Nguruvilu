@@ -42,19 +42,30 @@ export const visible = <M extends Node>(messages: readonly M[]): M[] => {
   if (!isBranchy(messages)) {
     return [...messages]
   }
+  const root = activeRootId(messages)
+  // 窗口里一个根都没有 = 这一窗是"按 tail 取回来的后一段"，真正的头在窗口外。
+  // 此时没法确定当前分支（根的选择是用数组顺序表达的，而根不在这一窗里），
+  // 以前会一路 follow 不动就直接返回**空数组** —— 界面上整段对话凭空消失。
+  // 老实退回数组顺序：看不到分支选择，但至少一条消息都不丢。
+  if (root === null) {
+    return [...messages]
+  }
   const byId = new Map(messages.map((message) => [message.id, message]))
   const path: M[] = []
-  let id = activeRootId(messages)
+  let id: string | null = root
   while (id !== null) {
     const message = byId.get(id)
     if (!message) {
+      // 指针指向这一窗里没有的节点（被 tail 切掉了，或列表本身不一致）：停下，
+      // 别把已经收集到的路径丢掉。
       break
     }
     path.push(message)
     byId.delete(id)
     id = message.selectedChildId ?? null
   }
-  return path
+  // 一条都没走到（根不在、指针断在第一跳）等同于"这一窗看不出分支"，退回全量。
+  return path.length > 0 ? path : [...messages]
 }
 
 /** 同父节点的兄弟版本，按创建顺序；根节点的兄弟是其它根。 */
@@ -90,7 +101,12 @@ export const select = <M extends Node>(messages: M[], id: string): M[] => {
     if (activeRootId(messages) === id) {
       return messages
     }
-    return [...messages.filter((message) => message.id !== id), target]
+    // 根之间没有指针，只能靠数组顺序表达"哪个根是当前的"（最后一个）。把选中的根
+    // 挪到末尾。以前这里 `filter(id !== id)` 后直接 append 的 target —— 但 target 是
+    // `messages.find` 拿到的**原对象引用**，所以"挪到末尾"这一步会把原列表里的
+    // 位置语义改掉，而如果是同一个对象在不同下标的重复（不该发生但可能）就会留下两份。
+    // 现在按 id 精确剔除后再 append 一份克隆：即使输入里有重复 id，结果里也只有一份。
+    return [...messages.filter((message) => message.id !== id), { ...target }]
   }
   return messages.map((message) =>
     message.id === parentId ? { ...message, selectedChildId: id } : message

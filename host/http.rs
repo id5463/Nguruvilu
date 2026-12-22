@@ -722,8 +722,11 @@ fn answer(
             // URL 是 `/packs/<目录名>/ui/<文件…>`，所以 `file` 里已经带着 `ui/`，
             // 这里不能再 join 一次（拼成 `ui/ui/x` 就是永远 404）。
             let full = std::path::Path::new(&home).join("packs").join(id).join(file);
-            if let Ok(bytes) = std::fs::read(&full) {
-                return write_response(stream, 200, content_type(file), bytes);
+            // 走和 `ui/dist` 同一个按 (len, mtime) 校验的缓存（见 `read_cached`）：
+            // 包的界面也是界面的一部分，每次开页面都全量读一遍磁盘没有理由 —— 裸
+            // `fs::read` 就是"每次全量读"那一点没被缓存覆盖的地方。
+            if let Some(bytes) = read_cached(&full.to_string_lossy(), &full) {
+                return write_response(stream, 200, content_type(file), bytes.as_slice());
             }
         }
         return write_response(
@@ -806,12 +809,15 @@ fn answer(
             .split('&')
             .find_map(|pair| pair.strip_prefix("tail="))
             .and_then(|value| value.parse::<usize>().ok());
-        return match crate::session_read::read(&home, &id, tail) {
-            Some(read) => write_response(
+        // 走 `reply`（带按版本号校验的字节缓存）而不是 `read` + `to_json`：同一条
+        // 会话连着看五次是最常见的动作（切换、刷新、两台设备），第 2–5 次只做一次
+        // 版本号比较。`write_response` 收 `impl AsRef<[u8]>`，`Arc<Vec<u8>>` 不拷一份。
+        return match crate::session_read::reply(&home, &id, tail) {
+            Some(bytes) => write_response(
                 stream,
                 200,
                 "application/json; charset=utf-8",
-                crate::session_read::to_json(&read),
+                bytes.as_ref().as_slice(),
             ),
             None => {
                 // 404 必须自己说清是"文件不在"还是"文件在但读不出来" —— 这两种
@@ -978,6 +984,11 @@ fn answer(
             Ok(rows) => serde_json::json!({ "ok": true, "agents": rows }).to_string(),
             Err(why) => serde_json::json!({ "ok": false, "agents": [], "error": format!("{why:#}") }).to_string(),
         };
+        // 出口再套一层 `agents::redact`（`list` 里 `task` 自己已经抹过一遍，这里幂等）：
+        // 一个响应里还有 `label` / `name` / `error` 这些来自盘上文件的字段，谁能保证
+        // 下一版不会有人把 key 塞进其中之一？白名单式 redact 只认 `sk-`/`tvly-`/
+        // `user_`/`Bearer ` 四种前缀，正常内容一字不动，套在整份响应上没有代价。
+        let reply = crate::agents::redact(&reply);
         return write_response(stream, 200, "application/json; charset=utf-8", reply.into_bytes());
     }
 
@@ -992,6 +1003,9 @@ fn answer(
             Ok(value) => value.to_string(),
             Err(why) => serde_json::json!({ "ok": false, "error": format!("{why:#}") }).to_string(),
         };
+        // `transcript` 的 `readable` 已经抹过（先抹再切，避免半截 key 留下来）；这里
+        // 是出口的最后一道：`id` / `job` / `error` 同样是可回显的字段，整份响应再抹一次。
+        let reply = crate::agents::redact(&reply);
         return write_response(stream, 200, "application/json; charset=utf-8", reply.into_bytes());
     }
 
@@ -1026,6 +1040,11 @@ fn answer(
             Ok(text) => text,
             Err(error) => format!("（读不了这份日志：{error:#}）"),
         };
+        // 日志是子代理命令行/输出原样落的盘 —— 里面本来就有 `API_KEY=sk-…`、
+        // `Authorization: Bearer …`（审计实测 4 次命中）。这条读口是真值进浏览器的
+        // 最后一站，所以出站前统一抹掉（和 `/api/agents*` 同一个 `agents::redact`：
+        // 只认四种凭据前缀，base64 / hash / 普通长词一字不动）。
+        let text = crate::agents::redact(&text);
         return write_response(stream, 200, "text/plain; charset=utf-8", text.into_bytes());
     }
 
@@ -1432,6 +1451,28 @@ fn content_type(path: &str) -> &'static str {
 /// 缓存按 (mtime, len) 校验：重建过前端就换了一份，键对不上自然重读，不需要谁去清缓存。
 /// 只缓存 4 MB 以下的文件：真放一个巨大的东西进去，一份就要常驻几十 MB。
 fn read_static(root: &str, path: &str) -> Option<std::sync::Arc<Vec<u8>>> {
+    let relative = path.split('?').next()?.trim_start_matches('/');
+    let relative = if relative.is_empty() { "index.html" } else { relative };
+    // No `..`: a request is not allowed to name a file outside the build.
+    if relative.contains("..") {
+        return None;
+    }
+    let full = std::path::Path::new(root).join(relative);
+    read_cached(&full.to_string_lossy(), &full)
+}
+
+/// 读一个"不常变"的文件，按 (长度, mtime 秒) 校验的进程内缓存。
+///
+/// # 为什么带缓存
+///
+/// `index.html` 每次请求都去 `fs::read` 一遍；前端包是 506 KB 的 js + 29 KB 的 css +
+/// 59 个字体，每刷新一次页面就是十几次全量读盘（在 HDD 上这就是可感的等待）。
+/// 包的界面（`/packs/<id>/ui/…`）走同一个函数 —— 那里以前是裸 `fs::read`，
+/// 就是"每次全量读"没被缓存覆盖到的最后一点。
+///
+/// 缓存按 (mtime, len) 校验：重建过前端 / 换过包就换了一份，键对不上自然重读，
+/// 不需要谁去清缓存。只缓存 4 MB 以下的文件：一份巨大的东西进去就要常驻几十 MB。
+fn read_cached(key_ref: &str, full: &std::path::Path) -> Option<std::sync::Arc<Vec<u8>>> {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex, OnceLock};
 
@@ -1440,14 +1481,7 @@ fn read_static(root: &str, path: &str) -> Option<std::sync::Arc<Vec<u8>>> {
 
     static CACHE: OnceLock<Mutex<HashMap<String, (u64, u64, Arc<Vec<u8>>)>>> = OnceLock::new();
 
-    let relative = path.split('?').next()?.trim_start_matches('/');
-    let relative = if relative.is_empty() { "index.html" } else { relative };
-    // No `..`: a request is not allowed to name a file outside the build.
-    if relative.contains("..") {
-        return None;
-    }
-    let full = std::path::Path::new(root).join(relative);
-    let stamp = std::fs::metadata(&full)
+    let stamp = std::fs::metadata(full)
         .ok()
         .and_then(|meta| meta.modified().ok().map(|time| (meta.len(), time)))
         .map(|(len, time)| {
@@ -1458,7 +1492,7 @@ fn read_static(root: &str, path: &str) -> Option<std::sync::Arc<Vec<u8>>> {
                 .unwrap_or(0);
             (len, secs)
         })?;
-    let key = full.to_string_lossy().to_string();
+    let key = key_ref.to_string();
     let cell = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some((len, secs, bytes)) = cell.lock().unwrap_or_else(|p| p.into_inner()).get(&key).cloned()
     {
@@ -1466,7 +1500,7 @@ fn read_static(root: &str, path: &str) -> Option<std::sync::Arc<Vec<u8>>> {
             return Some(bytes);
         }
     }
-    let bytes = std::fs::read(&full).ok()?;
+    let bytes = std::fs::read(full).ok()?;
     let bytes = Arc::new(bytes);
     if bytes.len() <= MAX_CACHED {
         let mut map = cell.lock().unwrap_or_else(|p| p.into_inner());

@@ -20,7 +20,7 @@
 # 或者双击 安装.cmd / 之后双击 启动.cmd 或桌面图标
 ```
 
-`install.ps1` **不杀正在运行的进程**：exe 被占用时把旧的改名成 `ngu.old-<yyyyMMdd-HHmmss>.exe`（带时间戳的唯一名：写死的 `ngu.old.exe` 可能正被上一轮的进程占着，挪不进去）——那份进程继续跑着，新 exe 放回原位，下次启动即生效；装完会顺手清掉没人占用的旧备份（`install.ps1:70`）。
+`install.ps1` **不杀正在运行的进程**：exe 被占用时把旧的改名成 `ngu.old-<yyyyMMdd-HHmmss>.exe`（带时间戳的唯一名：写死的 `ngu.old.exe` 可能正被上一轮的进程占着，挪不进去）——那份进程继续跑着，新 exe 放回原位，下次启动即生效；装完会顺手清掉没人占用的旧备份（`install.ps1:123` 改名、`:172` 清理）。
 
 ```powershell
 ngu.exe                                  # 窗口模式（自带 HTTP 服务 + 窗口；默认 127.0.0.1:8765）
@@ -30,12 +30,21 @@ ngu.exe --new-session -p "你好" --json   # 命令行跑一轮（事件一行�
 ngu.exe routes --refresh                 # 看当前路由 + 拉 /models 清单（写进 <home>/models.json）
 ngu.exe doctor                           # 体检：设置文件、key、base_url、连通性，一项一行
 ngu.exe --script probe.lua               # 拿内核跑一个 Lua 探针（跳过装配；语法检查/调试）
-ngu.exe --version                        # 打印 `ngu 0.1.0 / Lua 5.5 / windows-x86_64`（没有 `version` 子命令）
+ngu.exe --version                        # 打印 `ngu 0.1.0 / Lua 5.5 / windows-x86_64`（也有 `version` 子命令，`-v` 同）
+ngu.exe --help                           # 打用法表（-h 同）。以前只被 args 收下、没人读 → 掉进开窗口那条路挂住
+ngu.exe run "修一下这个 bug"             # 就是 `-p "修一下这个 bug"`（位置参数拼成提示词）
+ngu.exe sessions                         # 列会话（id / 条数 / 标记 / 标题；`ngu sessions <词>` 按 id 或标题筛）
+ngu.exe stats                            # 只报个数：会话 / 在跑 / 空对话 / 消息 / 包
+ngu.exe -p "问一句" --system "你是 X"    # `--system` 直接顶掉拼出来的系统提示词（-p 这条路上也生效）
 ```
 
-子命令就这几个（`lua/cli/args.lua` 的 `COMMANDS`）：`run` `sessions` `stats` `config` `pack` `routes` `doctor`。
-注意 `run` / `sessions` / `stats` 在 `cli/main.lua` 里**没有分支**，落到默认那条路 —— 不给 `-p` 会报
-`cli.main: 没有问题可答（用 -p 或从 stdin 给）` 并以 2 退出。`--serve` 不带值时也报错（`--serve 需要一个值`）。
+子命令就这几个（`lua/cli/args.lua` 的 `COMMANDS`，**8 个**）：`run` `sessions` `stats` `version` `config` `pack` `routes` `doctor`。
+`version` / `sessions` / `stats` / `run` 在 `cli/main.lua` 里**都有分支**了（以前没有：`sessions`/`stats` 会掉到
+读 stdin 那条路挂住，`run` 会报"没有问题可答"，`version` 只有 `--version` 旗子能用）。
+`ngu` 既没有子命令也没有 `-p` / `--serve` 时开窗口；`-p ""`（或 `-p` 只给 `-` 而 stdin 空）打
+`cli.main: 没有问题可答（用 -p 或从 stdin 给）` 并以 2 退出；`run` 不给词时打用法并以 2 退出。
+`--serve` 不带值时也报错（`cli.args: --serve 需要一个值`）。`--help` / `-h` 打用法表并以 0 退出
+（`--version` / `-v` 也是 0，`version` 子命令同样）。
 
 ### 服务器（Linux）
 
@@ -105,17 +114,30 @@ delegate/<name>.log      改版前留下的旧日志目录（delegate.lua 起子
 peers.tsv                server-ops 包写的登记表：session<TAB>port<TAB>pid（不是内核的 workers.json）
 workers.json             会话 → 工作进程端口（死项在查/起时清掉）
 models.json              /models 缓存：{base_url: {at, api, items:[{id,name,context,endpoints}]}}
+index.sqlite             跨会话检索的索引（`session/search.lua` 建；**派生物**，删掉重扫一遍就补回来，见下）
 conversation-<id>.log    工作进程的 stdout/stderr（每次起进程覆盖写）
 ```
+
+`index.sqlite` 里的每行是 `{session, idx, role, text}`：`text` 里除了 `content` 还拼进
+**`reasoning`（思考）** 和 tool_calls 的 `name + arguments` —— 只索正文就只能搜到模型说出口的话，
+而"我上次那段推理是怎么想的"正是要搜的地方（实测：只在 reasoning 里的词 0 命中，加进来 1 命中）；
+被 compaction/prune 折掉的原文仍然搜得到，因为索引是按 JSONL 原文建的，折叠只发生在 `session.load` 的读出视图里。
+两条边界：**`.partial`（正在流的那段草稿）不进索引**（它还不是历史，收尾后才落成消息）；
+**索引不是真相**（真相永远是 `sessions/<id>.jsonl`，见 AGENTS 规矩 8）。`files` 表的 freshness key 把
+`mtime` 和 `size` 编进同一个整数：只用整秒 mtime 分不出"同一秒里又 append 了一次"（实测第二次 search 报 0 命中）。
 
 设置里常用的键（`lua/settings.lua` 的 `DEFAULTS` 有 37 个；`context_window` / `max_output_tokens` 故意不设默认 —— 不写就不发给厂商）：`model` `base_url` `api_key`（legacy 平铺）· `route = {provider, model, api}` · `providers.<id> = {base_url, api, name}` · `api`（默认协议）· `reasoning_effort` / `extra_body` · `compact_percent` / `compact_keep_recent` / `compact_keep_tokens` · `stream_idle_secs` · `tool_timeout_secs` · `image_auto_compress` `image_compress_over_kb` `image_max_side` `image_jpeg_quality` · `packs` · `proxy` · `max_steps` · `subagent_max_depth` / `subagent_wall_secs` · `llm_retry_times` · `mcp_timeout_secs` / `plugin_timeout_secs` · `job_wait_secs`。另有两个**不在 `DEFAULTS` 里、但真的会被读**的键：`worker_idle_secs`（`cli/main.lua` 直接读 settings.json，默认 900，最小 10）、`delegate_cli`（`tools/delegate.lua` 兜底用）。
 
 路由优先级（都在 `lua/settings.lua::route`，那里是唯一一份）：`model` 是命令行 > 会话覆盖 > 全局 `route` > 遗留平铺键；`base_url`/`api` 是命令行 > `providers[provider]` 声明 > 内置厂商声明（`llm/providers.lua`）> 会话/全局的 `base_url`；key 是命令行 > `credentials[provider]` > 平铺 `api_key`（只有 legacy 才回退）> 环境变量（`NGU_<ID>_API_KEY` / 厂牌 env 兜底）。选了一家之后平铺 `api_key` 不再顶替。
 
+**"有没有 key"的判据要认两条路**（`cli/main.lua::publish_settings`）：`settings.json` 文件那一层的 `api_key`，**以及 `credentials.json`** —— 界面「存 key」写的就是后者（规矩 10 的推荐做法），只扫 settings.json 会让按推荐做法存完 key 的设置页永远显示"还没设置"。回给界面的仍然只有 `has_api_key=true/false` + 一句 `api_key_hint`（凭据那份只报"已配置"，不把值传出去）。
+
+`--system <文本>` 直接顶掉拼出来的系统提示词，**在 `-p` 那条路上也生效**：`cli/main.lua` 调 `cli.run` 时递的是 `system = function() return system_for(get, parsed.flags) end`。只传 `get` 的话 `--system` 会被解析、被接受、然后完全无效（一元模式下）—— 改表达式时别把 `flags` 丢掉。
+
 ## 架构要点（踩过的坑都在源码注释里）
 
 1. **入口 与 工作进程**：`--serve` 的那个进程是入口：服务壳页、`/api/sessions` 清单、设置、`/c/<id>` 代理；某个对话要跑回合时入口 `worker::ensure` 起一份 `ngu --serve 127.0.0.1:<port> --session <id>`（`NGU_WORKER=1`，`setsid` 脱离），端口进 `workers.json`。`ensure` 有互斥锁（同一会话只起一份）。
-2. **`/c/<id>/…` 代理**：有工作进程 → 字节转发（含 `/events` SSE）；没有 → 只在 `POST …/api/prompt` 时 `ensure`，其余**摘掉 `/c/<id>` 前缀落回入口自己的路由**（页面走 `dist/index.html`、读会话读盘、`/events` 走入口 bus）。因此「打开一个对话」不再派生进程。
+2. **`/c/<id>/…` 代理**：有工作进程 → 字节转发（含 `/events` SSE）；没有 → 只在 `POST …/api/prompt` 时 `ensure`，其余**摘掉 `/c/<id>` 前缀落回入口自己的路由**（页面走 `dist/index.html`、读会话读盘、`/events` 走入口 bus）。因此「打开一个对话」不再派生进程。**这个 id 不存在就 404**（判据是 `sessions/<id>.jsonl` 或 `sessions/<id>/` 目录存在 —— 与内核同一处；以前会回 `index.html` 200，壳里的 iframe 打开一张空界面、前端还对着一个不存在的会话发请求，用户看到的是"点进去是个空白对话"）。路径对上了、**method 不对则 405 + `Allow`**（以前 `DELETE /api/sessions`、`POST /api/version` 都拿到 200，客户端以为动作成功了而服务端什么都没做）。
 3. **工作进程空闲退出**：`host.idle_secs()` + `host.sse_clients()`；`main.lua::serve` 循环里（`handle_prompt` 是阻塞的，能走到那里说明没回合在跑）`idle ≥ worker_idle_secs` 且无 SSE 订阅 → `return 0`。入口不退出。测试可用 `NGU_WORKER_IDLE_SECS=10` 覆盖。
 4. **事件触发（不轮询）**：`run.lua` 在 `session.start/end` 写/删 `.running` 并 `POST {入口}/api/internal/changed`；入口 HTTP 只置原子脏位 `SESSIONS_DIRTY`；内核循环看到 `host.sessions_dirty()` → `M.publish()` + `host.emit({"ev":"sessions.changed"})`；壳 `EventSource('/events')` 收到才 `fetch('/api/sessions')`。兜底只有入口内核每 ~10 秒与壳 30 秒各一次。
 5. **流式草稿**：`agent/loop.lua` 每 ~400 字把 `{turn, text, thinking}` **覆盖写**入 `<id>.partial`（不是 append，避免 O(n²) 撑大 jsonl）；最终 assistant 消息带同一 `turn`；`session_read.rs` 只在 `.running` 在时把草稿合成一条 `streaming:true` 的消息（没有标记的残迹不认）。
@@ -173,13 +195,16 @@ node scripts\debug\cdp-mobile.js http://111.229.224.168:8088 tmp <会话id>   # 
 curl http://127.0.0.1:8792/api/sessions
 # 会话读（截断 + 草稿合并在后端）；无 .running 时不会出现幽灵 streaming。把 <id> 换成真会话 id（/api/sessions 里拿）
 curl http://127.0.0.1:8792/c/<id>/api/sessions/<id>
-# Lua 语法：80 个 .lua 全 load 一遍（输出 `checked 80 files, 0 bad`；脚本读 I:/guruvilu-v2/lua）
+# Lua 语法：80 个 .lua 全 load 一遍（输出 `kernel: <目录>` + `checked 80 files, 0 bad`）
 ngu --script scripts/debug/probe-syntax.lua
 # 包装载探针（用临时 home 试：打印 SUMMARY / packs= / mcp= / tools=）
 NGU_HOME=<临时 home> ngu --script scripts/debug/pack-load-probe.lua
 ```
 
-`scripts/debug/probe-syntax.lua` 的根目录是**写死的** `I:/guruvilu-v2/lua`：换了机器/路径要改第 2 行（它不读环境变量）。
+`scripts/debug/probe-syntax.lua` 的根目录**跟着内核走**，不再写死：`NGU_LUA` → `package.path` 第一段
+（宿主解析出来的那个内核目录）→ `./lua`；一个都不含 `init.lua` 就把候选打出来并以 1 退出（检查不到东西
+不算成功）。所以 `NGU_LUA=<另一个 lua 目录> ngu --script scripts/debug/probe-syntax.lua` 验的就是那一份；
+**有坏文件也退出 1**（`checked N files, M bad` 里 `M>0` → 非 0，别只看"跑完了"）。
 
 ## 文档入口
 

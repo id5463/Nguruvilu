@@ -64,6 +64,17 @@ fn loopback(url: &str) -> bool {
     if host == "localhost" || host.ends_with(".localhost") || host == "::1" {
         return true;
     }
+    // `::ffff:127.0.0.1` 是同一个地址的 IPv4 映射写法：浏览器/Node 在双栈 socket
+    // 上会这么写 authority，reqwest 的那套代理匹配认得出它是 IP，我们按字符串比
+    // 就会漏 —— 漏掉的表现正是"装代理的机器上本机调用又变慢/被 403"。
+    // 交给 `Ipv6Addr` 解，再折回 IPv4 看：`to_ipv4_mapped` 正是干这个的。
+    if let Ok(v6) = host.parse::<std::net::Ipv6Addr>() {
+        if let Some(v4) = v6.to_ipv4_mapped() {
+            return v4.is_loopback();
+        }
+        // 其它 IPv6 地址不是本机（`::` 是未指定地址，不是"我"）。
+        return false;
+    }
     // `127.` 前缀不够：`127.0.0.1.example.com` 也以它开头，那是别人家的域名。
     // 按 IPv4 的四段来认，`127.1` 这种两段写法也收（浏览器与多数解析器都当它
     // 是 127.0.0.0/8，而内核不会真的这么写）。
@@ -212,13 +223,26 @@ pub fn live(raw: &str) -> bool {
 }
 
 /// 把选中的地址变成 reqwest 的代理对象，连同 `NO_PROXY` 一起。
+///
+/// `NO_PROXY` 是**只在有代理的时候**才起作用的那一半：loopback 由 `resolve()`
+/// 直接判掉（不看这个变量 —— 本机地址永远直连，用户把它写进 `NO_PROXY` 只是
+/// "顺便"），而用户列在 `NO_PROXY` 里的**非**本机主机（公司内网域名之类）由
+/// reqwest 的匹配器在挑代理时排除。两边不重复实现同一个匹配器。
 pub fn build(raw: &str) -> Result<Proxy> {
     let proxy = Proxy::all(raw).with_context(|| format!("proxy={raw} 不是一个代理地址"))?;
     Ok(proxy.no_proxy(no_proxy()))
 }
 
 fn no_proxy() -> Option<reqwest::NoProxy> {
-    env(&["NO_PROXY", "no_proxy"]).and_then(|(_, raw)| reqwest::NoProxy::from_string(&raw))
+    // 必须读**原样**的值，不能过 `absolute()`：那个函数是给"代理地址"用的
+    // （`127.0.0.1:7897` → `http://127.0.0.1:7897`），套在 `NO_PROXY` 上会把
+    // `127.0.0.1,localhost,internal.corp` 变成 `http://127.0.0.1,localhost,…` ——
+    // 匹配器认不出这个"域名"，于是**整个 NO_PROXY 静默失效**（"我明明写了不走
+    // 代理"却还是走了，正是最难查的一类）。
+    let raw = ["NO_PROXY", "no_proxy"]
+        .iter()
+        .find_map(|name| std::env::var(name).ok().filter(|value| !value.trim().is_empty()))?;
+    reqwest::NoProxy::from_string(&raw)
 }
 
 /// 选一个能用的代理，或者明确说"这次直连"。
@@ -262,6 +286,10 @@ mod tests {
         assert!(loopback("http://LOCALHOST/x"));
         assert!(loopback("http://[::1]:8080/x"));
         assert!(loopback("http://127.1:80/x"));
+        // IPv4 映射的 IPv6 地址是同一个 loopback：双栈 socket 会这么写 authority。
+        assert!(loopback("http://[::ffff:127.0.0.1]:8894/api/sessions"));
+        assert!(!loopback("http://[::ffff:8.8.8.8]/x"));
+        assert!(!loopback("http://[::]/x"));
         assert!(!loopback("https://api.deepseek.com/v1/chat"));
         assert!(!loopback("http://127.0.0.1.example.com/x"));
         assert!(!loopback("http://example.com/127.0.0.1"));

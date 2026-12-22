@@ -15,12 +15,25 @@ fn main() -> anyhow::Result<()> {
     // `--home` 必须在这里处理：内核在加载时就把 home 定下了（`host.home`、账本、
     // 会话目录全从它派生）。等到 Lua 里再读，那时候目录已经指错了。
     for (index, arg) in args.iter().enumerate() {
+        // `--` 之后全是位置参数（`args.lua` 的 loose 语义）：`ngu run -- -H /tmp`
+        // 是给模型的一句提示词，不是"换个 home"。以前这里不看 `--`，照收 ——
+        // 于是提示词里的 `-H /tmp` 悄悄把整份 home 换掉了。
+        if arg == "--" {
+            break;
+        }
         let value = match arg.as_str() {
             "--home" | "-H" => args.get(index + 1).cloned(),
             other if other.starts_with("--home=") => Some(other[7..].to_string()),
+            // `-H=<dir>` 故意不收：`args.lua` 收它（`-<字母>=值`），两边就会得出两个
+            // home。`lua/cli/main.lua` 在起跑前专门警告这一种（"宿主不认，请写
+            // -H <dir> 或 --home=<dir>"）—— 要收这一种，就得同时把那条警告删掉，
+            // 而那是 lua/ 的地盘（本轮不能改）。
             _ => None,
         };
-        if let Some(dir) = value {
+        // 空值当成"没给"（`--home=` / `--home ""`）：以前会把 NGU_HOME 设成空串，
+        // 于是 `host.home == ""`，内核在端口绑好之后拿空路径去读写设置——崩溃。
+        // 也正因为这里 break 得早，后面的 `--home <真目录>` 会被空值挡住。
+        if let Some(dir) = value.filter(|dir| !dir.is_empty()) {
             std::env::set_var("NGU_HOME", dir);
             break;
         }

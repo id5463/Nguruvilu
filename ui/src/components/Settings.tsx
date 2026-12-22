@@ -4,6 +4,7 @@ import type { CSSProperties, ReactNode } from 'react';
 import { apply as applyTheme, current as currentTheme } from '../app/theme';
 import { Slot } from './Slot';
 import { labelsOf, subscribe as onSlot } from '../services/slots';
+import { loadPackUi } from '../services/packui';
 import type { Choice } from '../app/theme';
 
 // 设置：两栏模态（左边分区导航 + 右边内容列）。
@@ -514,7 +515,16 @@ export function Settings({ open, onClose, session = '' }: { open: boolean; onClo
       });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       setPackNote(enabled ? `已启用 ${name}` : `已停用 ${name}`);
-      window.setTimeout(() => { void loadPacks(); }, 700);
+      // 启停只是**排队**：内核下一拍 drain_packs（≤0.5 秒）才落盘并重推 /api/packs。
+      // 等一拍再读两样东西：
+      //   1. 界面上那个勾（/api/installed）是内核认下来的状态，不是我们点的那个；
+      //   2. `loadPackUi()` 会把已经下线的包卸下来（theme.css / slot.js / panel.html）。
+      //      以前只有 App 首次挂载那一次 loadPackUi()，所以点了「停用」界面上一个像素
+      //      都不变（包的样式和插槽还挂着），要刷新才生效 —— 用户报的正是这个。
+      window.setTimeout(() => {
+        void loadPacks();
+        void loadPackUi();
+      }, 700);
     } catch (e) {
       setPackNote(`切换失败：${e instanceof Error ? e.message : String(e)}`);
       void loadPacks();

@@ -120,18 +120,54 @@ local function absorb(id, result, map, taken, out)
 end
 
 --- 一台服务器现在有哪些工具。失败返回 `nil, 原因`。
+---
+--- 第三种返回是一张 `notes`（也挂在 `out.notes` 上）：翻页没走完的时候它一定非
+--- 空，因为那时候"列出来的工具是**不全的**"这件事必须被说出来。
+---
+--- 三种翻页异常以前全是**静默**的：
+---   * 服务器把同一个 nextCursor 又给一遍（回环）→ 停下，但既不报错也不提示，调用
+---     方以为这就是全部工具
+---   * 游标永远走不完 → MAX_PAGES=20 用完就退，也是静默的，模型少了几十个工具而
+---     没人知道
+---   * 翻到第 7 页时那一条请求超时 → 前 6 页留下、第 7 页的错直接被丢掉，用户看到
+---     一张看起来正常的短清单
+--- 静默截断在"装了包但模型看不到工具"这类账上是最贵的一种：模型不会说"我少了个
+--- 工具"，它只会绕开这个能力。所以这三种都出一条 warn（host.log 打到 stderr，模型
+--- 和用户都看得见）并留在 notes 里。
 function M.tools(id)
   if type(id) ~= "string" or id == "" then
     error(("mcp.tools: 服务器 id 必须是非空字符串，收到 %s"):format(type(id)), 2)
   end
 
   local map, taken, out = { originals = {}, schemas = {} }, {}, {}
+  local notes = {}
+  local function note(text)
+    notes[#notes + 1] = text
+    -- 走 host.log（= stderr，见 host/lua.rs），和 loader/pack 的告警同一个出口；
+    -- 没有这个宿主函数就退回 stderr 直写，不因为"想留句话"炸掉一次列工具。
+    if type(host.log) == "function" then
+      pcall(host.log, { level = "warn", text = text })
+    else
+      io.stderr:write(text .. "\n")
+    end
+  end
+
   local cursor, seen, pages = nil, {}, 0
+  -- `pending` 的意思是"这个 while 是被页数上限撞停的"（服务器还在给新游标）。每一次
+  -- 主动 break 都要把它关掉 —— 否则环回 / 中途失败也会再挨一条 MAX_PAGES 的告警，
+  -- 真正的死因反倒被一条不成立的指控遮住。
+  local pending = false
   while pages < MAX_PAGES do
     -- 在发请求之前查重：服务器把同一个游标再给一遍时，再要一次只会把同一批工具
     -- 当新工具注入第二份。
     if cursor ~= nil then
-      if seen[cursor] then break end
+      if seen[cursor] then
+        note(("mcp.tools(%s): 服务器把 nextCursor %q 又给了一遍（第 %d 页回到老游标），"
+          .. "到此为止，已收下 %d 个工具；它说还有更多，但照它的游标永远走不完"):format(
+          id, cursor, pages + 1, #out))
+        pending = false
+        break
+      end
       seen[cursor] = true
     end
     pages = pages + 1
@@ -139,16 +175,29 @@ function M.tools(id)
     if not result then
       -- 第一页失败说明整台不可用；翻到一半失败时不能拿空表盖掉已经拿到的。
       if pages == 1 then return nil, ("mcp.tools(%s): %s"):format(id, err) end
+      note(("mcp.tools(%s): 翻到第 %d 页时失败：%s；前面 %d 个工具留着用，第 %d 页以后的"
+        .. "没有收（这张清单不全）"):format(id, pages, tostring(err), #out, pages))
+      pending = false
       break
     end
 
     absorb(id, result, map, taken, out)
     cursor = result.nextCursor
-    if type(cursor) ~= "string" or cursor == "" then break end
+    if type(cursor) ~= "string" or cursor == "" then
+      pending = false
+      break
+    end
+    pending = true
+  end
+
+  if pending then
+    note(("mcp.tools(%s): %d 页（MAX_PAGES）翻完了服务器还在给新的 nextCursor，"
+      .. "只收下前 %d 个工具（这张清单不全）"):format(id, MAX_PAGES, #out))
   end
 
   alias[id] = map
-  return out
+  out.notes = notes
+  return out, nil, notes
 end
 
 -- 工具表里的名字和服务端自己的名字都认。映射还没建立（没调过 `tools`）时按前缀

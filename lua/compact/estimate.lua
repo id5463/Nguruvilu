@@ -54,14 +54,38 @@ local function text_of(content)
 end
 
 --- 一段文本大概几个 token。
+---
+--- # 为什么不再逐字节数 ASCII
+---
+--- 以前这里是 `for byte in text:gmatch("[%z\1-\127]") do ascii = ascii + 1 end`：
+--- 在 Lua 层每字节一次迭代 + 每次分配一个单字符串，实测 8 MB 要 2.8~6.8 s（≈1 MB/s）。
+--- 而 `estimate.total` 每轮对话都被问好多次（发请求前、判定该不该压、摘要前后对账），
+--- 一条 8 MB 的 bash 回显就把一次估算拖到秒级，"什么时候压"这件事本身成了每轮必付的税。
+--- 现在分两条路，都在 C 层跑：
+--- ① 纯 ASCII（`utf8.len(text) == #text`，C 层扫一遍即可判定，8 MB 约 0.1 s）：直接
+---    `math.ceil(#text / per_token)`，根本不用数——所有字节都是 ASCII，`#text` 就是个数；
+--- ② 含非 ASCII／非法 UTF-8（`utf8.len` 回 nil）：用 `gmatch("[^\0-\127]+")` 按"连续宽
+---    字节段"数出宽字节字节数，再从 `#text` 里减。比起数 ASCII 字节，扫的是**段**而不是
+---    每个字节，段落越密越省（混合中文 8 MB 从 3.4 s 降到 1.6 s）；比 `gsub("[^\0-\127]","")`
+---    省掉那份几 MB 的临时结果串（内存峰值）。
+---
+--- 两条路都必须与旧实现**逐位等价**（`wide = #text - ascii` 数的是字节不是字符，中文
+--- 一个汉字算 3，这是既有语义，不要顺手"修正"——那会改变"什么时候压"）。
 function M.text(text)
   if type(text) ~= "string" or text == "" then return 0 end
-  local ascii = 0
-  for byte in text:gmatch("[%z\1-\127]") do
-    ascii = ascii + 1
+  local per_token = tonumber(setting("estimate_ascii_per_token", ASCII_PER_TOKEN)) or ASCII_PER_TOKEN
+  -- 纯 ASCII 快路：utf8.len 在 C 层把整串扫一遍；字符数 == 字节数 就说明"没有多字节"
+  -- （非法 UTF-8 时 utf8.len 回 nil，nil == #text 为假，自然落到下面的慢路，不必额外判一次）。
+  if utf8.len(text) == #text then
+    return math.ceil(#text / per_token)
   end
-  local wide = #text - ascii
-  return math.ceil(ascii / (tonumber(setting("estimate_ascii_per_token", ASCII_PER_TOKEN)) or ASCII_PER_TOKEN)) + wide
+  -- 慢路：只数宽字节（\128-\255）的**字节数**，ASCII 数量由差值得到。
+  local wide = 0
+  for run in text:gmatch("[^\0-\127]+") do
+    wide = wide + #run
+  end
+  local ascii = #text - wide
+  return math.ceil(ascii / per_token) + wide
 end
 
 --- 一条消息大概几个 token。

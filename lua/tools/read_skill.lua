@@ -15,6 +15,13 @@ local function trim(text) return (text:gsub("^%s+", ""):gsub("%s+$", "")) end
 
 -- 兄弟模块从 package.loaded / state 取而不是 require：契约 §2。两处都取不到就报出来，
 -- 不自己再扫一遍目录 —— 那份遍历写第二遍，清单里列的名字和这里能读的名字迟早分岔。
+--
+-- 但只查 package.loaded 是不成立的：`--script` / 探针 / `--bare` 这类按需装载的入口
+-- 还没把 `skills.scan` 装进 package.loaded，于是 `read_skill` 在那种场合**必然**报
+-- "内核里没有 skills.scan" —— 一句谎话（模块就在磁盘上），而且它把一次探针假失败
+-- 伪装成内核缺件。`read.lua` 的 `tools.image`、`pack.lua` 的 `pack.load` 早就都是
+-- "先 loaded，再 pcall(require)"；这里跟同一条路：require 只在 loaded 取不到时才走，
+-- 所以正常回合里装配好的那一份仍然是同一个对象（不会装出两个扫描器）。
 local function scanner()
   local module = package.loaded["skills.scan"]
   if type(module) == "table" and type(module.scan) == "function" then return module end
@@ -23,6 +30,8 @@ local function scanner()
     local ok, live = pcall(state.fetch, "skills.scan")
     if ok and type(live) == "table" and type(live.scan) == "function" then return live end
   end
+  local ok, loaded = pcall(require, "skills.scan")
+  if ok and type(loaded) == "table" and type(loaded.scan) == "function" then return loaded end
 end
 
 -- frontmatter 不返回：name 和 description 已经在提示词的清单里，再给一遍只是让

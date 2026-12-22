@@ -109,6 +109,72 @@ local function arguments_of(call)
   return args
 end
 
+-- 重试次数：`llm_retry_times` 是内核从 v2 起就有的键（settings.lua DEFAULTS 里写着
+-- "0 = 不重试"，默认 2）。`network.retryAttempts` 是 v1 与设置页留下的另一个名字 ——
+-- 设置页「连接」分区还挂着它的输入框（ui/src/components/Settings.tsx，标着"无读取方"），
+-- 于是用户改了界面上那一个永远不生效。同一个旋钮两个名字不是 bug，**只写不读才是**。
+--
+-- 两个都读，但顺序不能简单地"新的优先"：`llm_retry_times` 在 DEFAULTS 里有值（2），
+-- 真实装配下 get() 永远不会给它 nil —— 只有"和内置默认不一样"才证明用户真的写过它。
+-- 而 `network.retryAttempts` 没有默认值，出现即用户写的。所以：
+--   改过的 llm_retry_times  >  network.retryAttempts  >  默认 2
+-- 只写了一个键的两种常见情况都对；两个都写且 llm_retry_times 恰好等于默认的 2 时，
+-- 按 legacy 那个算（这里没法区分"写了 2"和"没写"，选更可能的那一种）。
+-- 上限 6 与重试语义（只在"一个字都没收到"时重来）不跟着变。
+--
+-- "内置默认"不在这里写死 2：settings.DEFAULTS 才是那个数的唯一出处（改了那边这里
+-- 要跟着改就又是一份会漂的拷贝）。拿不到 settings 时（探针里的裸 get）退回 2。
+-- 读到一次就记住：DEFAULTS 是静态表，而 defaults() 每次都要深拷贝一整份设置。
+local retry_default_cache
+local function retry_default()
+  if retry_default_cache ~= nil then return retry_default_cache end
+  local store = package.loaded["settings"]
+  if type(store) == "table" and type(store.defaults) == "function" then
+    local ok, defaults = pcall(store.defaults)
+    local n = ok and type(defaults) == "table" and defaults.llm_retry_times
+    if type(n) == "number" then
+      retry_default_cache = n
+      return n
+    end
+  end
+  return 2
+end
+
+local function retries_of(get)
+  local clamp = function(n) return math.max(0, math.min(6, math.floor(n))) end
+  local modern = tonumber(get("llm_retry_times"))
+  local legacy = tonumber(get("network.retryAttempts"))
+  local fallback = retry_default()
+  if modern ~= nil and modern ~= fallback then return clamp(modern) end
+  if legacy ~= nil then return clamp(legacy) end
+  if modern ~= nil then return clamp(modern) end
+  return clamp(fallback)
+end
+
+-- 重试之间睡多久。旧版写死 `1000 * attempt`（1s、2s、3s…），`network.retryBackoffMs`
+-- 是设置页上给这个旋钮的名字 —— 填了就用它（仍按 attempt 倍乘，和旧行为同形），
+-- 填 0 是合法值 = 不要睡（本机网关、限流时等一秒都嫌多）。
+-- 只在填了数字时才覆盖：没填或不是数字时保持旧版 1s×attempt —— 一个笔误不该把
+-- 退避静默变成 0（那会让 429/5xx 被连打）。
+-- 只管网络重试这一条路：下面"只思考没正文"降 effort 的那条重试不是网络问题，
+-- 它的 500ms 基线不跟着这个键走。
+local function backoff_ms(get, attempt)
+  local base = tonumber(get("network.retryBackoffMs"))
+  if base and base >= 0 then return math.floor(base * attempt) end
+  return 1000 * attempt
+end
+
+-- 请求总超时：`llm_timeout_secs` 是内核读的那个（DEFAULTS 里没有默认值 = 交给
+-- 宿主），`network.requestTimeoutSecs` 是设置页上的另一个名字。同样两个都认，
+-- `llm_timeout_secs` 优先；写 0 / 负数对它没意义（宿主那边 `Duration::from_secs(0)`
+-- 会让每个请求立刻超时），所以非正数一律当没写。
+local function timeout_of(get)
+  local secs = tonumber(get("llm_timeout_secs"))
+  if not (secs and secs > 0) then secs = tonumber(get("network.requestTimeoutSecs")) end
+  if secs and secs > 0 then return secs end
+  return nil
+end
+
 local function request_step(opts, schemas, idle_override, effort_override)
   local turn = { parts = {}, calls = {}, usage = {} }
   -- 这一轮有没有"给出过东西"（正文或工具调用）：请求重试只在还没有可见产出时做，
@@ -225,7 +291,7 @@ local function request_step(opts, schemas, idle_override, effort_override)
     reasoning_effort = effort_override or get("reasoning_effort"),
     extra_body = get("extra_body"),
     max_tokens = max_tokens,
-    timeout = get("llm_timeout_secs"), idle_timeout = idle_override or get("stream_idle_secs"),
+    timeout = timeout_of(get), idle_timeout = idle_override or get("stream_idle_secs"),
     proxy = get("proxy"),
     on_event = on_event,
   }
@@ -350,7 +416,7 @@ local function retry_idle_seconds(base, attempt)
 end
 
 -- 一步：请求一次，把助手消息和工具结果写进历史。返回"还问吗"和停因。
--- 可重试的请求失败在这里重试（默认 2 次，llm_retry_times 可改）：只在"一个字都
+-- 可重试的请求失败在这里重试（默认 2 次，llm_retry_times / network.retryAttempts 可改）：只在"一个字都
 -- 没收到"时重试，已有流式正文就不重来（避免界面重复）。
 -- 只思考没正文时降一档 reasoning_effort：max → high → medium → low。设置本来就没写
 -- （nil/空）或已是 low 的，返回 nil 表示不覆盖请求里的值。
@@ -364,7 +430,7 @@ local function lower_effort(effort, tries)
 end
 
 local function step(opts, schemas)
-  local retries = math.max(0, math.min(6, math.floor(tonumber(opts.get("llm_retry_times")) or 2)))
+  local retries = retries_of(opts.get)
   local base_idle = tonumber(opts.get("stream_idle_secs"))
   local base_effort = opts.get("reasoning_effort")
   local turn, err, got_output, stop
@@ -378,7 +444,7 @@ local function step(opts, schemas)
     if turn == nil then
       if attempt >= retries or got_output or not transient_llm_error(err) then break end
       attempt = attempt + 1
-      local wait_ms = 1000 * attempt
+      local wait_ms = backoff_ms(opts.get, attempt)
       emit(opts, { ev = "llm.retry", attempt = attempt, reason = tostring(err),
         wait_ms = wait_ms, idle_secs = retry_idle_seconds(base_idle, attempt) })
       if type(host.sleep) == "function" then host.sleep(wait_ms) end
@@ -830,7 +896,7 @@ local function compact_if_needed(opts)
           base_url = r.base_url or (((r.provider == "legacy" or r.provider == "") and get("base_url")) or nil),
           key = r.key or (((r.provider == "legacy" or r.provider == "") and get("api_key")) or nil),
           max_tokens = get("max_output_tokens"),
-          timeout = get("llm_timeout_secs"), idle_timeout = get("stream_idle_secs"),
+          timeout = timeout_of(get), idle_timeout = get("stream_idle_secs"),
           proxy = get("proxy"),
         }
       end,

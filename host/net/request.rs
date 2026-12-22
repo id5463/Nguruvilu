@@ -20,6 +20,17 @@ pub struct Request {
     /// setting: a user who wants a different bound must not have to rebuild the
     /// kernel for it. `None` means "use the built-in default".
     pub idle_timeout: Option<u64>,
+    /// 调用方说过"停"之后，还愿意把**已经在路上**的帧读完多少秒（`host.net.stream`）。
+    ///
+    /// 为什么要有它：`run()` 收到 `on_event` 的 `false` 就 `return Ok(status)`——
+    /// 那会丢掉 `response`，也就是**当场关 socket**，于是同一块 `chunk()` 里还没
+    /// 派发出去的帧（以及紧跟着到的那一帧）都没机会被读出来。OpenAI 系网关的
+    /// usage 帧恰好排在 `finish_reason` 之后（见 `lua/llm/api/openai-completions.lua`
+    /// 的 DRAIN_SECS），`false` 一到就关 socket 等于把成本永久丢成 0。
+    ///
+    /// 0 表示"停了就关"（旧行为，默认值），因为大多数流不需要排空，
+    /// 而"按下停止之后还要等两秒"是实打实的延迟。
+    pub drain_after_stop_secs: Option<u64>,
     /// Proxy URL for this request, e.g. `http://127.0.0.1:7897`.
     ///
     /// Empty means direct. Carried per-request rather than read from the
