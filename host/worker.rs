@@ -193,16 +193,39 @@ fn direct_children(parent: u32) -> Vec<u32> {
     }
 }
 
-fn kill_direct_children_of(parent: u32) {
-    let kids = direct_children(parent);
-    for kid in kids {
-        let _ = crate::proc::kill(kid, true);
+fn kill_tree_many(pids: &[u32]) {
+    let mut list: Vec<u32> = Vec::new();
+    for &p in pids {
+        if p != 0 && p != std::process::id() && !list.contains(&p) && crate::proc::alive(p) {
+            list.push(p);
+        }
     }
+    if list.is_empty() { return; }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let exe = std::env::var_os("SystemRoot")
+            .map(|root| std::path::Path::new(&root).join("System32").join("taskkill.exe"))
+            .unwrap_or_else(|| "taskkill".into());
+        let mut cmd = std::process::Command::new(exe);
+        // CREATE_NO_WINDOW：关窗时不在屏幕前闪一排黑色控制台窗口。
+        cmd.creation_flags(0x0800_0000).arg("/F").arg("/T");
+        for p in &list { cmd.arg("/PID").arg(p.to_string()); }
+        if let Ok(out) = cmd.output() {
+            if out.status.success() { return; }
+        }
+    }
+    for p in list { let _ = crate::proc::kill(p, true); }
+}
+
+fn kill_direct_children_of(parent: u32) {
+    kill_tree_many(&direct_children(parent));
 }
 
 fn kill_jobs_in(home: &std::path::Path) {
     let dir = home.join("jobs");
     let Ok(entries) = std::fs::read_dir(&dir) else { return };
+    let mut pids = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         let Some(num) = name.strip_prefix("job-").and_then(|s| s.strip_suffix(".meta")) else { continue };
@@ -214,9 +237,9 @@ fn kill_jobs_in(home: &std::path::Path) {
         let _cwd = parts.next();
         let Some(pid_field) = parts.next() else { continue };
         let Ok(pid) = std::str::from_utf8(pid_field).unwrap_or("").trim().parse::<u32>() else { continue };
-        if pid == 0 || pid == std::process::id() { continue }
-        if crate::proc::alive(pid) { let _ = crate::proc::kill(pid, true); }
+        if pid != 0 { pids.push(pid); }
     }
+    kill_tree_many(&pids);
 }
 
 /// 给 worker 自己用的收尾：停掉正在跑的流，杀掉自己的子进程树，然后退出进程。
@@ -286,16 +309,14 @@ pub fn shutdown_all(home: &std::path::Path) {
 
     // 给收到 /api/worker/shutdown 的 worker 一点时间自己收尾，然后对还没死的整棵杀掉。
     std::thread::sleep(std::time::Duration::from_millis(250));
+    let mut to_kill: Vec<u32> = Vec::new();
     if let Ok(g) = found.lock() {
-        for pid in g.iter() {
-            if crate::proc::alive(*pid) { let _ = crate::proc::kill(*pid, true); }
-        }
+        for pid in g.iter() { to_kill.push(*pid); }
     }
     if let Ok(owned) = OWNED_PIDS.lock() {
-        for pid in owned.iter() {
-            if crate::proc::alive(*pid) { let _ = crate::proc::kill(*pid, true); }
-        }
+        for pid in owned.iter() { to_kill.push(*pid); }
     }
+    kill_tree_many(&to_kill);
     // 最后兜底扫主进程自己的直接子进程（MCP、包起的常驻子进程、漏网 worker）。
     kill_direct_children_of(std::process::id());
 
