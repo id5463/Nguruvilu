@@ -240,11 +240,31 @@ export function reduce(state: ChatState, ev: Ev): ChatState {
     //     这是「模型突然忘事」的直接原因；
     //   prune.record_failed —— 剪枝生效但没记进会话文件。
     case 'llm.retry': {
-      const bits: string[] = []
-      if (typeof ev.attempt === 'number') bits.push(`第 ${ev.attempt} 次`)
-      const reason = str(ev.reason)
-      if (reason !== '') bits.push(reason)
-      return say(state, 'system', `重试请求：${bits.length > 0 ? bits.join('，') : '稍后再试'}`)
+      // 重试 = 内核丢弃这一次失败尝试的半截输出、重发同一个模型请求。
+      // 旧逻辑往消息列表里插一条 system「重试请求」消息：它把当前 assistant 气泡截断，
+      // 下一次 thinking 来时 grow() 看到最后一条是 system，就新开一个 assistant 气泡 ——
+      // 旧气泡里留着半截思考（屏幕上就是一坨“思考到一半中断”的幽灵块），新思考又另起一坨。
+      // 这里把本次失败尝试尚未产生工具调用的半截 thinking/text 片段清掉、不插 system 消息，
+      // 新尝试的思考直接接在同一条助手消息里（已完成的前面工具步骤一律保留）。
+      const last = state.messages[state.messages.length - 1];
+      if (!last || last.role !== 'assistant') return state;
+      const parts = last.parts ?? [];
+      let cut = parts.length;
+      while (cut > 0 && parts[cut - 1].kind !== 'tool') cut -= 1;
+      if (cut !== parts.length) {
+        const kept = parts.slice(0, cut);
+        const text = kept.reduce((acc, p) => (p.kind === 'text' ? acc + p.text : acc), '');
+        const thinking = kept.reduce((acc, p) => (p.kind === 'thinking' ? acc + p.text : acc), '');
+        const messages = state.messages.slice();
+        messages[messages.length - 1] = { ...last, parts: kept, text, thinking };
+        return { ...state, messages };
+      }
+      if ((last.tools ?? []).length === 0 && (last.thinking !== '' || last.text !== '')) {
+        const messages = state.messages.slice();
+        messages[messages.length - 1] = { ...last, text: '', thinking: '' };
+        return { ...state, messages };
+      }
+      return state;
     }
 
     case 'compact.fallback':

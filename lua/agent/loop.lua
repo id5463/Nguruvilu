@@ -271,8 +271,12 @@ local function request_step(opts, schemas, idle_override, effort_override)
       if type(real) == "number" and real > used then used = real end
       if used > 0 then
         local margin = math.max(4096, math.floor(window * 0.05))
-        local cap = math.floor(window - used * 1.25 - margin)
-        if cap < 1024 then cap = 1024 end
+        -- 不要再给 used 乘 1.25：compact 的 usable = window - reserve - margin 已经预留过
+        -- reserve 和 5% 余量；再乘 1.25 会在长上下文里把 cap 算成负数、被 1024 下限兜成
+        -- max_tokens=1024 —— 思考刚写 3~4k 字符就 finish_reason=length、正文为空。
+        -- 按 window - used - margin 封顶时，used=usable 正好还剩 reserve 的输出预算。
+        local cap = math.floor(window - used - margin)
+        if cap < 16384 then cap = math.min(max_tokens, 16384) end
         if max_tokens > cap then max_tokens = cap end
       end
     end
@@ -399,9 +403,14 @@ local function transient_llm_error(err)
     "no response within", "stream stalled", "timeout", "timed out",
     "connection", "reset", "broken pipe", "unexpected eof", "unexpected-eof",
     "peer closed", "close_notify", "decoding response body", "temporarily",
-    "try again", "overloaded", "too many requests", "rate limit",
-    "http 429", "http 500", "http 502", "http 503", "http 504", "bad gateway",
+    "try again", "overloaded", "too many requests", "rate limit", "rate_limit",
+    "http 429", "http 500", "http 502", "http 503", "http 504", "http 529", "bad gateway",
     "service unavailable",
+    -- 压测里大量真实错误是这些写法，旧名单一个都不命中 → 0 次重试直接中止：
+    --   "client error (Connect): tls handshake eof"（工具刚执行完，下一次请求发送失败）
+    --   "client error (SendRequest): ..."（不一定带 connection 字样）
+    "tls handshake", "handshake", "connect", "sendrequest", "send request", "client error (",
+    " eof", "http2", "channel closed", "the model provider failed", "failed while generating",
   }) do
     if text:find(needle, 1, true) then return true end
   end
@@ -449,9 +458,7 @@ local function step(opts, schemas)
         wait_ms = wait_ms, idle_secs = retry_idle_seconds(base_idle, attempt) })
       if type(host.sleep) == "function" then host.sleep(wait_ms) end
     else
-      -- 只思考没正文：不是"说完了"，是输出预算被思考吃光 / 模型漏了正文。
-      -- 以前这里直接 append 一条空助手消息然后收尾 —— 界面上就是"想了很久什么都没说"。
-      -- 先降一档 reasoning_effort 重试（最多 retries 次）；都不行就明确报错。
+      -- 只思考没正文：思考中途被长度/断流砍断、一个字正文都没出来时重试（降一档 effort）。
       local empty = #turn.calls == 0 and (turn.text == nil or turn.text:match("^%s*$") ~= nil)
       if not empty then break end
       if attempt >= retries then break end
@@ -460,7 +467,7 @@ local function step(opts, schemas)
       effort_override = next_effort
       local wait_ms = 500 * attempt
       emit(opts, { ev = "llm.retry", attempt = attempt,
-        reason = ("只输出思考、没有正文（stop=%s，思考 %d 字符）"):format(
+        reason = ("思考中断，只输出思考、没有正文（stop=%s，思考 %d 字符）"):format(
           tostring(turn.stop or "?"), #tostring(turn.thinking or "")),
         wait_ms = wait_ms, effort = next_effort or tostring(base_effort or "（默认）") })
       if type(host.sleep) == "function" then host.sleep(wait_ms) end
