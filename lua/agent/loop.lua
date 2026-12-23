@@ -395,6 +395,33 @@ local function append(opts, messages)
   if not ok then error(("agent.run: 会话落盘失败：%s"):format(tostring(err)), 0) end
 end
 
+-- 「额度用完了」不是"再来一次可能好"：它是**硬闸**，而且回显里带重置时间
+-- （commandcode：`HTTP 429：You've reached your weekly usage limit for your plan.
+-- Your limit resets at 2026-12-24T12:29:09.490Z.`）。这类 429 重试只是白睡 + 白打
+-- 网关（旧行为：sleep 1s/2s 各一次、再报同一句原文）。判成不重试、直接报错，并把
+-- "什么时候能再用 / 下一步怎么办"单独说一句。
+local QUOTA_PATTERNS = {
+  "weekly usage limit", "usage limit", "out of credits", "insufficient credits",
+  "credit balance", "quota exceeded", "exceeded your current quota", "insufficient_quota",
+  "billing", "your plan", "plan limit", "upgrade your plan", "not_in_plan",
+  -- 别拿裸 `plan` 当判据：`planning`/`explain` 之类会误中（预算和计划都叫 plan）。
+}
+local function quota_exhausted(err)
+  local text = tostring(err or ""):lower()
+  for _, needle in ipairs(QUOTA_PATTERNS) do
+    if text:find(needle, 1, true) then return true end
+  end
+  return false
+end
+
+-- 从错误的原文里抠出"什么时候重置"（各家写法：resets at <ISO>、retry-after）。
+-- 拿不到就是 nil：宁可不说，也别瞎说一个时间。
+local function quota_reset_of(err)
+  local text = tostring(err or "")
+  return text:match("resets?[^%d]*(%d%d%d%d%-%d%d%-%d%dT[%d:%.%-+%w]+Z?)")
+    or text:match("retry%-after%s*[:%s]*([%d%.]+)")
+end
+
 -- 请求失败时哪些错值得重试：空等/断流/连接被掐/限流/网关 5xx 都属于"再来一次
 -- 可能好"。400/401/403/上下文超限这类属于请求本身的问题，重试只会拖时间。
 local function transient_llm_error(err)
@@ -451,6 +478,7 @@ local function step(opts, schemas)
     stop = stopping(opts)
     if stop then break end
     if turn == nil then
+      if quota_exhausted(err) then break end
       if attempt >= retries or got_output or not transient_llm_error(err) then break end
       attempt = attempt + 1
       local wait_ms = backoff_ms(opts.get, attempt)
@@ -474,8 +502,17 @@ local function step(opts, schemas)
     end
   end
   if turn == nil then
-    if not stop then error(("agent.run: 第 %d 步请求失败：%s"):format(
-      opts.outcome.steps + 1, tostring(err)), 0) end
+    if not stop then
+      if quota_exhausted(err) then
+        local reset = quota_reset_of(err)
+        error(("agent.run: 第 %d 步请求失败 —— 额度用完了，重试也没用：%s%s"):format(
+          opts.outcome.steps + 1, tostring(err),
+          reset ~= nil and ("（额度会在 " .. reset .. " 重置；换一家 provider 或升级 plan 可继续）") or
+            "（换一家 provider 或升级 plan 可继续）"), 0)
+      end
+      error(("agent.run: 第 %d 步请求失败：%s"):format(
+        opts.outcome.steps + 1, tostring(err)), 0)
+    end
     return false, stop
   end
   if not stop and #turn.calls == 0 and (turn.text == nil or turn.text:match("^%s*$") ~= nil) then
