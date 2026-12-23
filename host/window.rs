@@ -162,10 +162,15 @@ pub fn run(url: &str, title: &str, home: &std::path::Path) -> Result<()> {
             }
         })
     };
-    // 窗口循环已退：趁 ALIVE 还没变 false（Lua 主线程还在 `while window_alive()` 里等着，
-    // 不会抢先 exit 进程）同步把这一套全收掉；收完再放 ALIVE=false 让主线程走完收尾退出。
+    // 窗口循环已退：先把 WebView 与窗口本身在这里释放完（不拖到函数末尾跟主进程退出并发抢），
+    // 再同步收掉这一套 worker/jobs/子进程（期间 ALIVE 仍为 true，主线程不会抢先退出进程），
+    // 最后放 ALIVE=false 让主线程走完收尾退出。
+    drop(window);
     crate::worker::shutdown_all(home);
     ALIVE.store(false, Ordering::Relaxed);
+    // 清理已经全部同步完成（jobs、worker 树、直接子进程树都杀完，WebView 也已随闭包 drop）：
+    // 直接从这里退出进程，不等 Lua 主线程再走一轮循环 + CRT 的 ExitProcess 钩子在 WebView2 加载器里磨几秒。
+    std::process::exit(0);
     if control != 0 {
         anyhow::bail!("window event loop returned {control}");
     }
