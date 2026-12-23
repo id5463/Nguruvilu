@@ -23,6 +23,21 @@ fn message(error: anyhow::Error) -> String {
     format!("{error:#}")
 }
 
+/// 所有对外 HTTP 请求统一带的 User-Agent。
+///
+/// # 为什么必须显式设
+///
+/// 有的网关（commandcode 就是）在没有 User-Agent 的请求上直接回 **403**（Cloudflare
+/// 前面那层挡的）。reqwest 不发 User-Agent 时不会自己补一个（curl 会，所以 curl 探针
+/// 永远看不出这个问题）—— 内核那边就表现为「HTTP 403」，跟 key 错了长得一样。
+/// 实测：同样的 key/body，带 UA 200，不带 UA 403。
+///
+/// 名字里带版本号：网关按来源标注区分调用方（用户的 plan 要求标注请求来源），
+/// 统一一处写，四个 client（stream / 一次性 request / download / 内部回调）才算一致。
+pub fn user_agent() -> String {
+    format!("ngu/{}", env!("CARGO_PKG_VERSION"))
+}
+
 fn parse(lua: &Lua, raw: Table) -> mlua::Result<Request> {
     let headers = raw
         .get::<Option<Table>>("headers")?

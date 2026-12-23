@@ -33,6 +33,7 @@ pub fn download(url: &str, path: &str, timeout: Option<u64>) -> Result<Done> {
     // 代理走和别的请求同一条判定（含 300ms 探活）：装了包却卡在一个死代理上，
     // 报出来的是一句 connect error，看不出是代理的问题。
     let mut builder = reqwest::blocking::Client::builder()
+        .user_agent(super::user_agent())
         .connect_timeout(Duration::from_secs(30))
         .timeout(Duration::from_secs(timeout.unwrap_or(DEFAULT_TIMEOUT)));
     if let Some(proxy) = super::proxy::pick(None, url) {

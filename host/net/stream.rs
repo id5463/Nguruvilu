@@ -373,7 +373,9 @@ fn client(req: &Request) -> Result<reqwest::Client> {
         // 频繁的新连接会掐断（实测 curl 复用连接稳定，reqwest 每次新建则
         // 间歇性 10054）。这里设一个足够长的空闲期，让同一进程里的请求复用。
         .pool_idle_timeout(Duration::from_secs(300))
-        .tcp_nodelay(true);
+        .tcp_nodelay(true)
+        // 网关对没有 User-Agent 的请求回 403（见 net::user_agent 的注释）。
+        .user_agent(super::user_agent());
     if let Some(proxy) = super::proxy::pick(req.proxy.as_deref(), &req.url) {
         builder = builder.proxy(proxy);
     }

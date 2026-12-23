@@ -89,7 +89,7 @@ fn client(req: &Request) -> Result<reqwest::Client> {
     // 代理选择归 `super::proxy` 一处管：先探活再决定，否则设置里那个已经关掉的
     // 代理客户端会让每一条一次性请求都撞空。这里以前只认环境变量、完全不看
     // 设置里的 `proxy`，和 `net::stream` 是两套行为 —— 一致的那个才是对的。
-    let mut builder = reqwest::Client::builder().no_proxy();
+    let mut builder = reqwest::Client::builder().no_proxy().user_agent(super::user_agent());
     if let Some(proxy) = super::proxy::pick(req.proxy.as_deref(), &req.url) {
         builder = builder.proxy(proxy);
     }

@@ -953,6 +953,7 @@ fn answer(
                     if let Ok(entry) = std::env::var("NGU_ENTRY_URL") {
                         if !entry.is_empty() {
                             let _ = reqwest::blocking::Client::builder()
+                                .user_agent(crate::net::user_agent())
                                 .timeout(std::time::Duration::from_millis(1500))
                                 .build()
                                 .and_then(|client| {
