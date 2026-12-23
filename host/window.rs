@@ -130,13 +130,10 @@ pub fn run(url: &str, title: &str, home: &std::path::Path) -> Result<()> {
     // 里那一份不知道该怎么停）。`run_return` 是 tao 为"我要收摊回我自己"准备的
     // 口子（`platform/run_return.rs`，我用到的其实只是 windows 侧的
     // `EventLoopBuilderExtWindows::with_any_thread` 那一套已经确认可用）。
+    let home_for_close = home.to_path_buf();
     let control = {
         use tao::platform::run_return::EventLoopExtRunReturn;
         event_loop.run_return(move |event, _, control_flow| {
-            // `WaitUntil` rather than `Wait`: the kernel has work to do between
-            // events (taking a prompt off the queue, running it), and there is no
-            // other thread that may touch Lua. Waking every 16 ms costs nothing and
-            // is what makes the window and the conversation share one Lua state.
             *control_flow = ControlFlow::WaitUntil(
                 std::time::Instant::now() + std::time::Duration::from_millis(16),
             );
@@ -144,7 +141,19 @@ pub fn run(url: &str, title: &str, home: &std::path::Path) -> Result<()> {
                 Event::WindowEvent {
                     event: WindowEvent::CloseRequested,
                     ..
-                } => *control_flow = ControlFlow::Exit,
+                } => {
+                    // 关窗第一动作：先置全局取消（正在跑的流/等待子进程的循环会立刻停），
+                    // 再挂一个 5 秒看门狗：万一清理卡死，5 秒后强制把这一套全收掉并退出进程，
+                    // 绝不留孤儿 worker（以前 worker 故意脱离入口，关窗后一直活着）。
+                    crate::cancel::shared().request();
+                    let home_bg = home_for_close.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_secs(5));
+                        crate::worker::shutdown_all(&home_bg);
+                        std::process::exit(0);
+                    });
+                    *control_flow = ControlFlow::Exit;
+                }
                 Event::MainEventsCleared => {
                     // 窗口这边不需要做别的事：对话循环在主线程里跑，窗口只负责画。
                     let _ = &webview;
@@ -153,9 +162,10 @@ pub fn run(url: &str, title: &str, home: &std::path::Path) -> Result<()> {
             }
         })
     };
-    // 走到这里就是"窗口关掉了"：`run_return` 返回时闭包被 drop，`webview` 随之
-    // 释放；`window` 在函数结束时 drop。`spawn` 那层的 `ALIVE.store(false)` 这才
-    // 真的会被执行到。
+    // 窗口循环已退：趁 ALIVE 还没变 false（Lua 主线程还在 `while window_alive()` 里等着，
+    // 不会抢先 exit 进程）同步把这一套全收掉；收完再放 ALIVE=false 让主线程走完收尾退出。
+    crate::worker::shutdown_all(home);
+    ALIVE.store(false, Ordering::Relaxed);
     if control != 0 {
         anyhow::bail!("window event loop returned {control}");
     }

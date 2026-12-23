@@ -16,11 +16,20 @@
 //!
 //! # 进程的归属
 //!
-//! 起完之后就不管了：`setsid` 让它脱离本进程的会话组，入口退出它也不死（这正是
-//! "平级"的意思）。入口只负责"第一次把它叫起来"和记下端口。
+//! **桌面窗口关闭 = 这一套全关**（用户 2026-12-23 定的方向，推翻以前“平级”规矩）：
+//! 以前写的是“`setsid` 让它脱离本进程的会话组，入口退出它也不死”。后果是关窗/重启壳
+//! 之后，18:41 起的旧 worker 一直活着，壳还连着它的旧端口跑旧内核。
+//! 现在窗口关闭路径调用 `shutdown_all`：本会话 worker（连同它们的子进程树、后台作业、
+//! MCP 子进程）一个不留。**无窗口的 `--serve` 守护进程（服务器）不走这条路径**，行为不变。
 
+use std::collections::BTreeSet;
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+
+static OWNED_PIDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+static SHUT_LOCK: Mutex<()> = Mutex::new(());
+static SHUT_DONE: AtomicBool = AtomicBool::new(false);
 
 /// 串行化 ensure：两个并发请求各自"看不到端口"就会起两份工作进程。
 /// 实测同一会话出现过两个 worker（pid 16032 / 16076），两份进程同时写一个 jsonl 会出事。
@@ -100,7 +109,10 @@ pub fn ensure(home: &std::path::Path, session: &str) -> Result<u16, String> {
             command.stderr(std::process::Stdio::from(err));
         }
     }
-    command.spawn().map_err(|e| format!("起不来：{e}"))?;
+    let child = command.spawn().map_err(|e| format!("起不来：{e}"))?;
+    if let Ok(mut owned) = OWNED_PIDS.lock() {
+        owned.push(child.id());
+    }
 
     // 等它开始监听（最多 3 秒）。等不到就报错，让调用方回退到本进程跑。
     for _ in 0..60 {
@@ -118,4 +130,174 @@ pub fn ensure(home: &std::path::Path, session: &str) -> Result<u16, String> {
 /// 只用于让编译器不抱怨未使用的导入。
 pub fn _shutdown(stream: TcpStream) {
     let _ = stream.shutdown(Shutdown::Both);
+}
+
+fn same_home(a: &str, b: &str) -> bool {
+    #[cfg(windows)]
+    {
+        let na = a.replace('/', "\\");
+        let nb = b.replace('/', "\\");
+        na.trim_end_matches('\\').eq_ignore_ascii_case(nb.trim_end_matches('\\'))
+    }
+    #[cfg(not(windows))]
+    {
+        a.trim_end_matches('/') == b.trim_end_matches('/')
+    }
+}
+
+/// 某个进程的**直接子进程** PID 列表（杀时传 tree=true 由 `proc::kill` 杀整棵子树，
+/// 但不会误杀 pid 自己）。
+fn direct_children(parent: u32) -> Vec<u32> {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        #[repr(C)]
+        struct Entry { size: u32, usage: u32, pid: u32, heap: usize, module: u32, threads: u32,
+            parent: u32, priority: i32, flags: u32, exe: [u8; 260] }
+        extern "system" {
+            fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> *mut c_void;
+            fn Process32First(snapshot: *mut c_void, entry: *mut Entry) -> i32;
+            fn Process32Next(snapshot: *mut c_void, entry: *mut Entry) -> i32;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(0x2, 0);
+            if snap as isize == -1 { return Vec::new(); }
+            let mut e: Entry = std::mem::zeroed();
+            e.size = std::mem::size_of::<Entry>() as u32;
+            let mut out = Vec::new();
+            let mut more = Process32First(snap, &mut e);
+            while more != 0 {
+                if e.parent == parent && e.pid != parent { out.push(e.pid); }
+                more = Process32Next(snap, &mut e);
+            }
+            CloseHandle(snap);
+            out
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new("ps")
+            .args(["-eo", "pid=,ppid="])
+            .output()
+            .ok()
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout).lines().filter_map(|line| {
+                    let mut it = line.split_whitespace();
+                    let p: u32 = it.next()?.parse().ok()?;
+                    let pp: u32 = it.next()?.parse().ok()?;
+                    (pp == parent && p != parent).then_some(p)
+                }).collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+fn kill_direct_children_of(parent: u32) {
+    let kids = direct_children(parent);
+    for kid in kids {
+        let _ = crate::proc::kill(kid, true);
+    }
+}
+
+fn kill_jobs_in(home: &std::path::Path) {
+    let dir = home.join("jobs");
+    let Ok(entries) = std::fs::read_dir(&dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Some(num) = name.strip_prefix("job-").and_then(|s| s.strip_suffix(".meta")) else { continue };
+        if num.is_empty() || !num.chars().all(|c| c.is_ascii_digit()) { continue }
+        if dir.join(format!("job-{num}.exit")).exists() { continue } // 已结算，不在跑
+        let Ok(bytes) = std::fs::read(entry.path()) else { continue };
+        let mut parts = bytes.split(|b| *b == 0);
+        let _command = parts.next();
+        let _cwd = parts.next();
+        let Some(pid_field) = parts.next() else { continue };
+        let Ok(pid) = std::str::from_utf8(pid_field).unwrap_or("").trim().parse::<u32>() else { continue };
+        if pid == 0 || pid == std::process::id() { continue }
+        if crate::proc::alive(pid) { let _ = crate::proc::kill(pid, true); }
+    }
+}
+
+/// 给 worker 自己用的收尾：停掉正在跑的流，杀掉自己的子进程树，然后退出进程。
+pub fn shutdown_self_and_children() -> ! {
+    crate::cancel::shared().request();
+    kill_direct_children_of(std::process::id());
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    std::process::exit(0);
+}
+
+/// 关桌面窗口时把这一套全关（只由窗口路径调用；`--serve` 服务器守护进程不调用）。
+///
+/// 安全边界：
+///   * 只按 `<home>/workers.json` 里的端口找候选，并先 GET `/api/version` 核对
+///     `home` 与本进程一致、且是 ngu 进程、且不是本进程 PID，才会把 PID 放进击杀名单；
+///   * 本进程直接子进程一律清掉（它们本来就是桌面拉起来的 MCP / 工具 / 会话子进程）；
+///   * 服务端 `--serve` 入口不在桌面 workers.json 里，也绝不走这个函数。
+pub fn shutdown_all(home: &std::path::Path) {
+    let _guard = SHUT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    if SHUT_DONE.load(Ordering::SeqCst) {
+        return;
+    }
+    crate::cancel::shared().request();
+    // 后台 jobs 在这里同步收（window.rs 在 ALIVE=false 之前调用，进程不会在清理完前退出）。
+    kill_jobs_in(home);
+
+    let mut ports: BTreeSet<u16> = BTreeSet::new();
+    if let Ok(text) = std::fs::read_to_string(home.join("workers.json")) {
+        if let Ok(map) = serde_json::from_str::<std::collections::HashMap<String, u16>>(&text) {
+            for p in map.into_values() {
+                if p != 0 { ports.insert(p); }
+            }
+        }
+    }
+
+    let home_str = home.to_string_lossy().to_string();
+    let found: std::sync::Arc<Mutex<Vec<u32>>> = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let mut handles = Vec::new();
+    if let Ok(client) = reqwest::blocking::Client::builder()
+        .connect_timeout(std::time::Duration::from_millis(300))
+        .timeout(std::time::Duration::from_millis(1000))
+        .build()
+    {
+        let client = std::sync::Arc::new(client);
+        for port in ports {
+            let c = client.clone();
+            let f = found.clone();
+            let hs = home_str.clone();
+            handles.push(std::thread::spawn(move || {
+                let base = format!("http://127.0.0.1:{port}");
+                if let Ok(resp) = c.get(format!("{base}/api/version")).send() {
+                    if let Ok(v) = resp.json::<serde_json::Value>() {
+                        let vhome = v.get("home").and_then(|x| x.as_str()).unwrap_or("");
+                        let pid = v.get("pid").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                        if pid != 0 && pid != std::process::id() && v.get("version").is_some() && same_home(vhome, &hs) {
+                            if let Ok(mut g) = f.lock() { g.push(pid); }
+                        }
+                    }
+                }
+                // 新版 worker 收到后自己收掉子进程树并退出；老版返回 404 没关系，下面按核对过的 PID 杀。
+                let _ = c.post(format!("{base}/api/worker/shutdown"))
+                    .json(&serde_json::json!({ "home": hs })).send();
+            }));
+        }
+        for h in handles { let _ = h.join(); }
+    }
+
+    // 给收到 /api/worker/shutdown 的 worker 一点时间自己收尾，然后对还没死的整棵杀掉。
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    if let Ok(g) = found.lock() {
+        for pid in g.iter() {
+            if crate::proc::alive(*pid) { let _ = crate::proc::kill(*pid, true); }
+        }
+    }
+    if let Ok(owned) = OWNED_PIDS.lock() {
+        for pid in owned.iter() {
+            if crate::proc::alive(*pid) { let _ = crate::proc::kill(*pid, true); }
+        }
+    }
+    // 最后兜底扫主进程自己的直接子进程（MCP、包起的常驻子进程、漏网 worker）。
+    kill_direct_children_of(std::process::id());
+
+    SHUT_DONE.store(true, Ordering::SeqCst);
 }

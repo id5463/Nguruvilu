@@ -382,6 +382,34 @@ fn answer(
         reader.read_exact(&mut body)?;
     }
 
+    // 桌面关窗专用：让单个会话 worker 自关。**绝不在转发层往后传**（放转发逻辑之前），
+    // 且只对 NGU_WORKER=1 且 body.home 等于本进程 home 的进程生效——普通入口 / 服务守护进程
+    // 收到一律 403，不可能被这条请求关掉。
+    if path.split('?').next() == Some("/api/worker/shutdown") {
+        let is_worker = std::env::var("NGU_WORKER").map(|v| v == "1").unwrap_or(false);
+        let want = serde_json::from_slice::<serde_json::Value>(&body).ok()
+            .and_then(|v| v.get("home").and_then(|x| x.as_str()).map(|s| s.to_string()))
+            .unwrap_or_default();
+        let mine = crate::home_dir().to_string_lossy().to_string();
+        let norm = |s: &str| -> String {
+            #[cfg(windows)]
+            { s.replace('/', "\\").trim_end_matches('\\').to_lowercase() }
+            #[cfg(not(windows))]
+            { s.trim_end_matches('/').to_string() }
+        };
+        if is_worker && !want.is_empty() && norm(&want) == norm(&mine) {
+            let sent = write_response(stream, 200, "application/json; charset=utf-8",
+                br#"{"ok":true}"#.to_vec());
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                crate::worker::shutdown_self_and_children();
+            });
+            return sent;
+        }
+        return write_response(stream, 403, "application/json; charset=utf-8",
+            br#"{"ok":false,"error":"only session worker of this home"}"#.to_vec());
+    }
+
     // ---- 这一层只做一件事：属于某个对话的请求，转给它自己的工作进程 ----
     //
     // 前端永远只跟自己的来源说话（地址栏不变），所以"这个对话有没有独立进程、
