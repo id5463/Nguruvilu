@@ -581,6 +581,21 @@ function M.route(session)
     or (provider and type(provider.api) == "string" and provider.api ~= "" and provider.api)
     or (declaration and type(declaration.api) == "string" and declaration.api ~= "" and declaration.api)
     or nil
+  -- 没明说就看 `/models` 缓存里这个模型吃哪种协议（`supported_endpoints`）。
+  --
+  -- 网关（commandcode）把每个模型能吃哪条端点写在自己清单里，而且和名字不全对应：
+  -- 实测 claude-sonnet-5 只有 `/messages`（Anthropic 形状），gpt-6 只有
+  -- `/chat/completions` + `/responses`，deepseek/Kimi 三条都吃。只按模型名猜会把这
+  -- 些 claude 模型拿去打 `/chat/completions` → 404/400；清单是现成的、比名字准。
+  -- 只在缓存里**真有这个模型**时采用；没有就退回按名字猜。
+  if api == nil and type(model) == "string" and model ~= "" then
+    local catalog = package.loaded["llm.catalog"]
+      or (pcall(require, "llm.catalog") and package.loaded["llm.catalog"]) or nil
+    if type(catalog) == "table" and type(catalog.api_for) == "function" then
+      local okc, found = pcall(catalog.api_for, home or ".", base_url, model)
+      if okc and type(found) == "string" and found ~= "" then api = found end
+    end
+  end
   if api == nil and type(model) == "string" and model ~= "" then
     local lower = model:lower()
     if lower:match("^claude") or lower:match("/claude") then

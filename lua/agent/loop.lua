@@ -591,6 +591,16 @@ end
 -- 保住：第一条（任务原话）、msg.pin==true 的、最后 keep_recent 条。
 -- 返回 kept, { dropped, tokens_after, window, window_from }；连一条都丢不得时返回 nil。
 local function fit_messages(opts, messages, estimate, usable, window, window_from, reason, facts)
+  -- 滤掉上一次兜底留下的占位 user：否则 protected[1] 保护的是旧占位，真任务在第 2 位
+  -- 失去保护被丢，同时每次再前插一个新占位（s1797707528 连续 21 次 fallback 叠占位的源头）。
+  local real = {}
+  for _, item in ipairs(messages) do
+    local content = type(item) == "table" and item.content or nil
+    local old_ph = type(item) == "table" and item.role == "user" and type(content) == "string"
+      and content:find("〔窗口超限：摘要失败", 1, true) == 1
+    if not old_ph then real[#real + 1] = item end
+  end
+  messages = real
   local n = #messages
   if n == 0 then return nil, { dropped = 0, tokens_after = 0 } end
   local message = opts.message
@@ -798,6 +808,18 @@ local function compact_if_needed(opts)
   -- 策略却算 697,211 < 740,000 说"不该压"（reason=占了 697211/1000000（阈值 740000））
   -- → 直接掉进 fit 硬截断、只丢 5 条，紧贴窗口发请求 → 400。
   local strategy_percent = (window > 0) and (percent * usable / window) or percent
+  -- 兜底截断的目标降到触发线以下再留 10% 滞回。旧版只降到 usable（远高于 line）：
+  -- tokens 在 line ~ usable 之间时 fit 一条都不用丢（dropped=0），只往里塞占位、
+  -- 下一步照样触发摘要失败 → 无限“退回裁剪”。降到 line×0.9 后历史要长很多才会再压。
+  local fit_target = math.floor(math.min(usable, line) * 0.9)
+  if fit_target < 1024 then fit_target = math.min(1024, usable) end
+  local function fit_now(list, reason, facts)
+    local fitted, info = fit_messages(opts, list, estimate, fit_target, window, window_from, reason, facts)
+    if not fitted then
+      fitted, info = fit_messages(opts, list, estimate, usable, window, window_from, reason, facts)
+    end
+    return fitted, info
+  end
 
   if tokens < line then return false end
 
@@ -806,7 +828,7 @@ local function compact_if_needed(opts)
   if type(state.fail_tokens) == "number"
     and tokens <= state.fail_tokens + math.max(4096, math.floor(line * 0.05)) then
     if tokens > usable then
-      local fitted, info = fit_messages(opts, messages, estimate, usable, window, window_from, state.fail_reason or "摘要失败", nil)
+      local fitted, info = fit_now(messages, state.fail_reason or "摘要失败", nil)
       if fitted then
         emit(opts, { ev = "compact.dropped", dropped = info.dropped, tokens_before = tokens, tokens_after = info.tokens_after })
       end
@@ -857,12 +879,17 @@ local function compact_if_needed(opts)
   end
   if tokens < line then return false end
 
-  -- L2 摘要：分块预算按窗口算（<= window*0.4），每条消息的重放长度按预算换算 ——
-  -- 以前 chunk_tokens 固定 30000：小窗口模型（fallback 32k）光摘要请求就可能超窗。
+  -- L2 摘要分块预算：固定 30,000 在长对话上会切出 8~20 块串行调用（每块几十秒到几分钟，
+  -- 摘要本身就要等十几分钟，看起来像卡死/不回复）。按总 tokens 自适应放大到最多约 4 块，
+  -- 单块仍不超过窗口 35%（给输出和指令留空间），上限/下限都保底。
   local chunk_tokens = tonumber(get("compact_chunk_tokens")) or 30000
-  local cap = math.floor(window * 0.4)
+  local adaptive = math.ceil(math.max(tonumber(tokens) or 0, 1) / 4)
+  if chunk_tokens < adaptive then chunk_tokens = adaptive end
+  local cap = math.floor(window * 0.35)
   if cap > 0 and chunk_tokens > cap then chunk_tokens = cap end
   if chunk_tokens < 800 then chunk_tokens = 800 end
+  local summary_idle = math.max(tonumber(get("stream_idle_secs")) or 30, 120)
+  local summary_timeout = math.max(tonumber(timeout_of(get)) or 300, 600)
   local function chars_for(budget) return math.max(800, math.min(4000, math.floor((budget - 600) * 2))) end
 
   -- 旧摘要 → 增量更新（在旧交接单上补）；没有就新建。这是避免"摘要套摘要"的关键。
@@ -874,6 +901,9 @@ local function compact_if_needed(opts)
     local found, body = apply.previous(first.content)
     if found then previous, version = body, found end
   end
+
+  local summary_max_tokens = math.min(tonumber(get("max_output_tokens")) or 16384, 16384)
+  if summary_max_tokens < 1024 then summary_max_tokens = 1024 end
 
   local function attempt(budget)
     return strategy.run {
@@ -902,8 +932,10 @@ local function compact_if_needed(opts)
           api_name = r.api,
           base_url = r.base_url or (((r.provider == "legacy" or r.provider == "") and get("base_url")) or nil),
           key = r.key or (((r.provider == "legacy" or r.provider == "") and get("api_key")) or nil),
-          max_tokens = get("max_output_tokens"),
-          timeout = timeout_of(get), idle_timeout = get("stream_idle_secs"),
+          -- 八段交接单几千 token 就够：独立 16384 + low 思考，避免 131k/302k 输出上限把摘要拖慢或撑超限。
+          max_tokens = summary_max_tokens,
+          reasoning_effort = "low",
+          timeout = summary_timeout, idle_timeout = summary_idle,
           proxy = get("proxy"),
         }
       end,
@@ -931,7 +963,7 @@ local function compact_if_needed(opts)
         local okf, got = pcall(summary_mod.facts_of, messages)
         if okf and type(got) == "string" then facts = got end
       end
-      local fitted, info = fit_messages(opts, messages, estimate, usable, window, window_from, report or "摘要失败", facts)
+      local fitted, info = fit_now(messages, report or "摘要失败", facts)
       state.fail_tokens, state.fail_reason = tokens, tostring(report or "")
       if fitted then
         emit(opts, { ev = "compact.fallback", reason = tostring(report or ""), dropped = info.dropped,

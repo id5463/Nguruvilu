@@ -150,17 +150,44 @@ local function call_of(call)
   return { name = fn.name, arguments = fn.arguments }
 end
 
--- 重放用的一条消息：正文剪短，其余原样。
+-- 摘要素材片段：纯文本（[角色] + 剪短正文 + 工具调用清单），不带 tool_calls/role=tool 协议结构。
+-- 为什么不能原样重放内部消息（2026-12-23 真网关复现）：
+--   summary 按 token 预算切 group 时不看 tool_calls 边界，会把 assistant(4 个 tool_calls) 的
+--   前 2 个结果留在本块、后 2 个切到下一块，再在末尾接一条 user 指令 → 本块末尾 2 个 tool_calls
+--   没收齐（HTTP 400）、下一块开头又是孤立 tool（也 HTTP 400）。s1797707528 同一 chunk 1
+--   连续 21 次 400；把同一块转成纯文本单条 user 后真网关 20s 200 OK。
+-- 摘要模型要做的是读这段对话写交接单，不需要 tool 协议结构。
 local function replay(msg, limit)
   if type(msg) ~= "table" then return nil end
-  local copy = {}
-  for key, value in pairs(msg) do copy[key] = value end
-  copy.pin = nil
-  copy.type = nil
-  if type(copy.content) == "string" then
-    copy.content = clip(copy.content, limit)
+  local role = tostring(msg.role or "?")
+  local label = role == "tool"
+    and ("tool result (" .. tostring(msg.name or msg.tool_call_id or "?") .. ")")
+    or role
+  local parts = {}
+  local body = text_of(msg.content)
+  if body ~= "" then parts[#parts + 1] = clip(body, limit) end
+  if role == "assistant" and type(msg.tool_calls) == "table" and #msg.tool_calls > 0 then
+    local calls = {}
+    for _, c in ipairs(msg.tool_calls) do
+      local fn = call_of(c)
+      calls[#calls + 1] = ("- %s(%s)"):format(
+        tostring(fn and fn.name or "?"), tostring(fn and fn.arguments or ""))
+    end
+    parts[#parts + 1] = clip(table.concat(calls, "\n"), limit)
   end
-  return copy
+  local content = table.concat(parts, "\n")
+  if content == "" then content = "(empty)" end
+  return { role = "user", content = ("[" .. label .. "]\n" .. content) }
+end
+
+-- 把一组纯文本片段合成**单条 user 消息**（前面可带旧摘要头，末尾带指令）：只有 1 条 user，
+-- 没有任何 tool 角色或 tool_calls，怎么切分都不会产生配对错误。
+local function pack_one_user(pieces, instruction, prior)
+  local blocks = {}
+  if type(prior) == "string" and prior ~= "" then blocks[#blocks + 1] = prior end
+  for _, one in ipairs(pieces) do blocks[#blocks + 1] = one.content end
+  blocks[#blocks + 1] = instruction
+  return { { role = "user", content = table.concat(blocks, "\n\n") } }
 end
 
 -- 从历史里抽精确字符串。这是"不能交给模型转述"的那部分：路径、命令。
@@ -300,29 +327,14 @@ function M.summary(opts)
   if #replay_of == 0 then error("compact.summary: 这段历史里没有任何可读内容", 2) end
 
   local instruction = opts.previous and MERGE or FRESH
-  local function with_instruction(list)
-    local out = {}
-    for index, one in ipairs(list) do out[index] = one end
-    out[#out + 1] = { role = "user", content = instruction }
-    return out
-  end
 
-  -- 装得下：一次重放全部被压段（前面那条 user 就是完整的原前缀）。
+  -- 装得下：单条 user 消息装下（旧摘要 + 全部转写 + 指令）。
   if used <= budget then
-    local messages
+    local prior = nil
     if opts.previous then
-      -- 模板要自己拼，不能拿 with_instruction 再覆盖前两项：那样长度是 N+1，
-      -- 循环却按 N+1 写回 N-1 条，**被压段最后一条会静默不进摘要**（增量压缩是
-      -- 最常走的路，等于每压一次就丢掉一段最新的事实）。
-      messages = {
-        { role = "user",
-          content = "An existing handoff summary:\n\n" .. opts.previous .. "\n\n---\n\nWhat happened since:" },
-        { role = "user", content = instruction },
-      }
-      for index = 1, #replay_of do messages[index + 2] = replay_of[index] end
-    else
-      messages = with_instruction(replay_of)
+      prior = "An existing handoff summary:\n\n" .. opts.previous .. "\n\n---\n\nWhat happened since:"
     end
+    local messages = pack_one_user(replay_of, instruction, prior)
     local body, why = ask(opts.client, model, messages, attempts)
     if not body then
       error(("compact.summary: %d 次都没拿到可用摘要（%s）"):format(attempts, tostring(why)), 2)
@@ -331,7 +343,7 @@ function M.summary(opts)
     return body, { chunks = 1, replayed = #replay_of }
   end
 
-  -- 装不下：按 token 分块，每块重放一次、逐块合并进同一份交接单。
+  -- 装不下：纯文本片段按 token 分块（不会拆散 tool 组），每块合成单条 user 请求，逐块合并。
   local groups, chunk, chunk_tokens = {}, {}, 0
   for _, one in ipairs(replay_of) do
     local cost = estimate and estimate.message(one) or 0
@@ -346,17 +358,16 @@ function M.summary(opts)
 
   local running = opts.previous
   for index, group in ipairs(groups) do
-    local head
+    local prior, prompt
     if running then
-      head = { { role = "user", content = ("An existing handoff summary:\n\n%s\n\n---\n\nWhat happened since (part %d of %d):")
-        :format(running, index, #groups) } }
-      for _, one in ipairs(group) do head[#head + 1] = one end
-      head[#head + 1] = { role = "user", content = MERGE }
+      prior = ("An existing handoff summary:\n\n%s\n\n---\n\nWhat happened since (part %d of %d):")
+        :format(running, index, #groups)
+      prompt = MERGE
     else
-      head = {}
-      for _, one in ipairs(group) do head[#head + 1] = one end
-      head[#head + 1] = { role = "user", content = FRESH }
+      prior = ("Conversation transcript (part %d of %d):"):format(index, #groups)
+      prompt = FRESH
     end
+    local head = pack_one_user(group, prompt, prior)
     local got, why = ask(opts.client, model, head, attempts)
     if not got then
       error(("compact.summary: 第 %d 块没拿到摘要（%s）"):format(index, tostring(why)), 2)
