@@ -968,50 +968,34 @@ function M.apply_pack_toggle(text)
 end
 
 --- 取一次界面提交的启停改动。
+--- 队列里有多少条就处理多少条：每次只取一条时，用户在长回合里连续点的几次启停
+--- 会被摊到后续每步各执行一条，界面 700ms 后回读仍是旧快照，勾就来回弹。
 function M.drain_packs(wait_ms)
   if type(host.next_pack_toggle) ~= "function" then return false end
-  local text = host.next_pack_toggle(wait_ms or 0)
-  if type(text) ~= "string" then return false end
-  -- 同 drain_settings：主循环每 0.5 秒调一次，不能让它把服务带走（apply_pack_toggle
-  -- 里要读账本、写标记、推两份快照 —— 每一处都会抛）。
-  local called, ok, why = pcall(M.apply_pack_toggle, text)
-  if not called then
-    report_once("[serve] 切包出错（服务继续跑）", ok)
-    return true
+  local handled = false
+  while true do
+    local text = host.next_pack_toggle(handled and 0 or (wait_ms or 0))
+    if type(text) ~= "string" then break end
+    handled = true
+    -- 同 drain_settings：主循环每 0.5 秒调一次，不能让它把服务带走（apply_pack_toggle
+    -- 里要读账本、写标记、推两份快照 —— 每一处都会抛）。
+    local called, ok, why = pcall(M.apply_pack_toggle, text)
+    if not called then
+      report_once("[serve] 切包出错（服务继续跑）", ok)
+    elseif not ok and type(host.log) == "function" then
+      host.log { level = "warn", text = "切包失败：" .. tostring(why) }
+    end
   end
-  if not ok and type(host.log) == "function" then
-    host.log { level = "warn", text = "切包失败：" .. tostring(why) }
-  end
-  return true
+  return handled
 end
 
 --- 把界面提交的改动写进去。返回改了几个键。
 ---
---- 只写白名单里的键；写完重新加载一次，让内存里的合并结果立刻跟上 —— 否则
+--- 写完重新加载一次，让内存里的合并结果立刻跟上 —— 否则
 --- 界面显示"已保存"，下一轮请求用的还是旧值。
---- 允许界面改的顶层键。
 ---
---- 白名单而不是"来什么写什么"：一次保存就能顺手写进一个不认识的键，
---- 而 settings 读的时候就多一层没人预期的覆盖。
-local EDITABLE = {
-  model = true, base_url = true, api_key = true, proxy = true,
-  reasoning_effort = true, delivery = true, api = true,
-  image_auto_compress = true, image_compress_over_kb = true,
-  image_max_side = true, image_jpeg_quality = true,
-  context_window = true, max_output_tokens = true, fallback_context_window = true,
-  compact_percent = true, compact_keep_recent = true, compact_keep_tokens = true,
-  compact_chunk_tokens = true, compact_min_summarize = true, compact_max_facts = true,
-  estimate_ascii_per_token = true, estimate_per_message = true,
-  max_steps = true, tool_timeout_secs = true, tool_output = true,
-  subagent_max_depth = true, subagent_wall_secs = true,
-  delegate_cli = true,
-  mcp_timeout_secs = true, plugin_timeout_secs = true, job_wait_secs = true,
-  download_timeout_secs = true, pack_copy_timeout_secs = true,
-  stream_idle_secs = true, llm_retry_times = true, network = true, search = true,
-  session_list_count = true, session_open_radius = true,
-  -- 提供方目录与路由：形状是表，界面要能整块写
-  providers = true, route = true,
-}
+--- 顶层键白名单已删除：任何合法键名（字母数字下划线、点路径）都写入 settings.json。
+--- settings 模块保留未知键、写前校验坏文件，坏文件仍然一个字都不写。
 
 --- 会话级覆盖允许写的键。
 ---
@@ -1141,10 +1125,7 @@ function M.apply_settings(text)
 
   local wrote, failed = 0, {}
   for key, value in pairs(patch) do
-    local top = tostring(key):match("^([%w_]+)")
-    if not EDITABLE[top] then
-      failed[#failed + 1] = ("%s: 不在可改范围内"):format(tostring(key))
-    elseif type(key) ~= "string" or key:find("[^%w_%.]") then
+    if type(key) ~= "string" or key:find("[^%w_%.]") then
       failed[#failed + 1] = ("%s: 键名不合法"):format(tostring(key))
     else
       -- 数值 vs 字符串看**默认值**的类型：界面把 "75" 传上来，原样写进文件会让

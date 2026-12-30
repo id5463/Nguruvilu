@@ -296,6 +296,26 @@ impl Server {
         std::thread::spawn(move || {
             for stream in self.listener.incoming() {
                 let Ok(stream) = stream else { continue };
+                // F6：在途连接上限。没设上限时每来一条连接就 `thread::spawn` 一条
+                // 常驻线程，实测 300 条"只发了半个头就不动"的连接 → 进程线程数 320：
+                // 一个本机进程（或者浏览器里一个还没死透的 iframe 风暴）就能把线程
+                // 预算吃光，每个线程 8 MB 栈上限，接着就是分配失败/整进程卡死。
+                // 128 的依据：正常一台机器同时开着的会话页 + 轮询 + 静态文件并发也就
+                // 十几条；放大到 128 给足余量，又远低于"能把线程预算吃光"的量级。
+                // 超了**不开线程**，直接在 accept 出来的这条连接上回 503 并关掉 ——
+                // 开线程再回 503 等于"上限只限住了干活的人，没限住线程"。
+                let Some(connection_slot) = Slot::acquire(&CONNECTIONS, MAX_CONNECTIONS) else {
+                    let _ = write_response(
+                        stream,
+                        503,
+                        "application/json; charset=utf-8",
+                        format!(
+                            "{{\"error\":\"同时挂着的连接太多（上限 {MAX_CONNECTIONS}），稍后再试\"}}"
+                        )
+                        .into_bytes(),
+                    );
+                    continue;
+                };
                 let bus = Arc::clone(&bus);
                 let prompts = Arc::clone(&prompts);
                 let settings = Arc::clone(&settings);
@@ -304,6 +324,10 @@ impl Server {
                 // One thread per connection is what lets `/api/poll` answer
                 // while a prompt is queued.
                 std::thread::spawn(move || {
+                    // 席位跟着连接走：线程退出（正常收工、出错、panic 展开）都会
+                    // `Drop` 归还。放这里而不是 accept 循环里，是因为**在这里**才
+                    // 等价于"这条连接真的结束了" —— 提前还就等于又把上限放了。
+                    let _connection_slot = connection_slot;
                     let _ = answer(stream, &bus, &prompts, &settings, &pack_toggles, dist.as_deref());
                 });
             }
@@ -320,6 +344,24 @@ fn answer(
     toggles: &Queue,
     dist: Option<&str>,
 ) -> Result<()> {
+    // F5b：读请求阶段的超时。以前全文件没有一处 `set_read_timeout`，于是"连上来
+    // 不发一个字节"的连接会让这条线程永久阻塞在 `read_line` 上 —— 实测 35 秒后
+    // 线程还挂着（这类连接既不是长连接、也不是会话，纯粹是白占一个线程 + 一个
+    // 限额席位）。
+    //
+    // 只设在**读请求**这一阶段：请求行 + 头 + body 全是本机浏览器/curl 一次发完
+    // 的东西，30 秒对一个真客户端宽到夸张；而读完请求之后，这条 socket 要么已被
+    // 交给 `forward`（那边自己另设读写超时，见 forward.rs）、要么走 `/events`
+    // 的长写循环（见下面 `sse` 里把超时改回 None）。
+    //
+    // **顺序要紧，必须是"先设超时，再 try_clone"**：Windows 上 `try_clone()` 复制
+    // 出一个句柄，而 Rust 把读超时记在句柄这一侧（不是 socket 的 SO_RCVTIMEO，
+    // 那是 Unix 的语义）——实测顺序反了（clone 之后再对原句柄 set_read_timeout）
+    // 时，`reader.read_line` 完全不超时（最小实验 t3.rs：order=0 → 3.02 s 报
+    // TimedOut，order=1 → 6 s 还在阻塞）；先设好、clone 时就把超时值一起带过去。
+    const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+    stream.set_read_timeout(Some(REQUEST_TIMEOUT))?;
+
     let mut reader = BufReader::new(stream.try_clone()?);
 
     let mut request_line = String::new();
@@ -381,6 +423,11 @@ fn answer(
     if length > 0 {
         reader.read_exact(&mut body)?;
     }
+
+    // 请求读完了：把读超时撤掉（见上面 REQUEST_TIMEOUT 处的说明 —— 它是 socket 级的，
+    // 留着会顺着 `try_clone()` 的同一个 socket 作用到后面的 `/events` 长连接上）。
+    // 客户端此时已经把请求发完，不再需要读它的任何字节。
+    stream.set_read_timeout(None)?;
 
     // 桌面关窗专用：让单个会话 worker 自关。**绝不在转发层往后传**（放转发逻辑之前），
     // 且只对 NGU_WORKER=1 且 body.home 等于本进程 home 的进程生效——普通入口 / 服务守护进程
@@ -494,8 +541,20 @@ fn answer(
         };
         let id = raw_id.to_string();
         if !safe_segment(&id) {
-            return write_response(stream, 404, "application/json; charset=utf-8",
-                format!(r#"{{"error":"会话 id 不合法：{raw_id}"}}"#).into_bytes());
+            // N6-F：这里以前把 `raw_id` 原样回显（`会话 id 不合法：{raw_id}`）。那句
+            // 是给"用户手改地址栏"看的，但一个带 `../` / `%2e%2e` 的探针请求正好借它
+            // 把任意路径成分再读回来一遍 —— 于是 `/c/` 前缀成了一条小便条：把探针
+            // 字符串写多长、写成什么，就能在响应里看回来（并且会误导前端以为
+            // "这是个真会话"）。诊断字段（home/file/exists）一类本来就不该给非安全段
+            // 的 id：判断"这个 id 在不在盘上"的唯一前提是 id 得是个**段**。
+            // 规则统一成：不合法 / 带路径成分的 id 只回一句"没有这个会话"，
+            // 前端（api.ts / App.tsx）把这个串当"新对话"处理，用户看到的结果不变。
+            return write_response(
+                stream,
+                404,
+                "application/json; charset=utf-8",
+                r#"{"error":"没有这个会话"}"#.as_bytes().to_vec(),
+            );
         }
         let home = crate::home_dir();
         // 只有"发消息"才为这个对话起工作进程。打开页面、读会话、连事件流都不起 ——
@@ -850,8 +909,28 @@ fn answer(
             None => {
                 // 404 必须自己说清是"文件不在"还是"文件在但读不出来" —— 这两种
                 // 原因完全不同，而一句"没有这个会话"把它们混成了一件看起来像
-                // 用户点错了的事。顺手把 home 和它找的路径一起给出来：路径类故障
-                // 唯一可靠的诊断线索就是"它到底去哪儿找了"。
+                // 用户点错了的事。
+                //
+                // 但 N6-F：以前这段诊断**无条件**给出，而且带 `home` 与拼好的绝对
+                // 路径 `file`。实测 `GET /api/sessions/..%2f..%2fprobe-exists`
+                // 就能从 `exists` 读出"home 外的某个 .jsonl 在不在"（我在 home 外
+                // 造一个 probe-exists.jsonl，它就报 true）—— 一个布尔探测任意路径的
+                // oracle，顺带把拼出来的绝对路径也回给了浏览器。所以收成两条规则：
+                //   1. 只有 id 过 `safe_segment`（纯单段、无 `.`/`..`/分隔符）才给
+                //      诊断字段。不够格的 id 只回一句"没有这个会话"—— 它本来也
+                //      不可能是一个真会话（内核的 id 规则与这个函数同源）。
+                //   2. 就算 id 合法，也不再回 `home` / `file` 这两个绝对路径：前端
+                //      `detailOf` 对缺字段是容错的，排错的人要的是"文件在不在 +
+                //      这个 home 里有没有相近的名字"，不是把用户的目录结构摊到浏览器
+                //      里（`/api/version` 给 home 是另一回事、那是显式诊断入口）。
+                if !safe_segment(&id) {
+                    return write_response(
+                        stream,
+                        404,
+                        "application/json; charset=utf-8",
+                        r#"{"error":"没有这个会话"}"#.as_bytes().to_vec(),
+                    );
+                }
                 let file = std::path::Path::new(&home)
                     .join("sessions")
                     .join(format!("{id}.jsonl"));
@@ -872,8 +951,6 @@ fn answer(
                 let body = serde_json::json!({
                     "error": format!("没有这个会话：{id}"),
                     "exists": exists,
-                    "home": home,
-                    "file": file.to_string_lossy(),
                     "near": near,
                     "note": if exists {
                         "文件在，但读不出来（格式或权限问题）"
@@ -1281,8 +1358,22 @@ const MAX_SUBSCRIBERS: usize = 16;
 
 static SUBSCRIBERS: AtomicUsize = AtomicUsize::new(0);
 
-/// 一条长连接的席位，Drop 时归还。
-struct Slot;
+/// 同时挂着的普通连接上限（**不含** `/events`，那个由 `MAX_SUBSCRIBERS` 单独限）。
+///
+/// 128 的依据：一个实例正常同时挂着的连接是"几个会话页 × (轮询 + 静态文件并发)"
+/// 这个量级，十几条；给 128 是留足余量。为什么要设：每条连接一个线程，而线程栈
+/// 上限 8 MB、线程数也有系统上限 —— 没有上限时"开 300 条只发了半个头的连接"
+/// 就让线程数打到 320（实测），等于一个本机进程就能把服务挤死。
+const MAX_CONNECTIONS: usize = 128;
+
+static CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
+
+/// 一张限额的席位（连接数 / SSE 订阅数共用），Drop 时归还给**自己那张**计数器。
+///
+/// 把计数器和席位绑在同一个值里，是为了让"减"这件事不可能写错对象 —— 以前
+/// 只有一张表（`SUBSCRIBERS`）时，`Drop` 里写常量名还行；再上线第二张表，两处
+/// 复制粘贴就有把 A 的席位还给 B 的风险，那会让限额永久泄漏、直到重启。
+struct Slot(&'static AtomicUsize);
 
 impl Slot {
     /// 占一个席位，占不到就是 `None`。
@@ -1291,19 +1382,19 @@ impl Slot {
     /// 两个线程同时进来各自读到 15 就会双双拿到"第 16 席"，上限被越过 N 个线程那么多
     /// （实测：一次打 17 条 `/events` 全部 200，一条都没被 503 挡下来）。
     /// 改 `compare_exchange`：只有在 `cur < MAX` 时把 15→16，否则原样退出，谁也插不进去。
-    fn acquire() -> Option<Slot> {
-        let mut current = SUBSCRIBERS.load(Ordering::Relaxed);
+    fn acquire(counter: &'static AtomicUsize, max: usize) -> Option<Slot> {
+        let mut current = counter.load(Ordering::Relaxed);
         loop {
-            if current >= MAX_SUBSCRIBERS {
+            if current >= max {
                 return None;
             }
-            match SUBSCRIBERS.compare_exchange_weak(
+            match counter.compare_exchange_weak(
                 current,
                 current + 1,
                 Ordering::AcqRel,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => return Some(Slot),
+                Ok(_) => return Some(Slot(counter)),
                 // 有别的线程抢先改了数：`Err` 里带回来的是它改成的新值，重试即是。
                 Err(now) => current = now,
             }
@@ -1313,7 +1404,7 @@ impl Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        SUBSCRIBERS.fetch_sub(1, Ordering::Relaxed);
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -1330,7 +1421,16 @@ impl Drop for Slot {
 /// 静默跳过会让页面把几小时前的历史当成现在。旧内核的 `event: resync` 就是这个
 /// 意思，这里的语义一致。
 fn sse(mut stream: TcpStream, bus: &Bus) -> Result<()> {
-    let Some(_slot) = Slot::acquire() else {
+    // N6-D：席位（`Slot`）什么时候归还 = 这个函数什么时候返回，所以"能多快发现
+    // 对面走了"直接决定"关掉一个标签页之后，多久新标签页又能拿到席位"。以前是：
+    // 只在**写**的时候才发现（每 15 秒一次 ping），而客户端正常关标签页发的是 FIN，
+    // 发送方第一次写还可能被接受成功（对端已 FIN、还没回 RST），于是最坏要等两个
+    // ping 周期 —— 实测 35 秒才回落。这里两处一起改：ping 周期不动（代理靠它判活），
+    // 但循环改成 1 秒一片，每片用非阻塞 peek 看一眼对面还在不在（见 `peer_gone`）。
+    const PING_EVERY: Duration = Duration::from_secs(15);
+    const SLICE: Duration = Duration::from_secs(1);
+
+    let Some(_slot) = Slot::acquire(&SUBSCRIBERS, MAX_SUBSCRIBERS) else {
         return write_response(
             stream,
             503,
@@ -1338,6 +1438,11 @@ fn sse(mut stream: TcpStream, bus: &Bus) -> Result<()> {
             format!("已经有 {MAX_SUBSCRIBERS} 条事件流挂着，先关掉别的标签页\n").into_bytes(),
         );
     };
+
+    // 写方向也要一个上限：对端不再读（挂了但还没被探到、或中间层把握手挂住）时，
+    // 这条线程会卡在 `write_all` 上永不返回，席位就一直不还 —— 和 N6-D 是同一个
+    // 病根的另一种形态。30 秒远大于"本地回环发一条几百字节的帧"，不会误杀。
+    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
 
     // `X-Accel-Buffering: no`：前面挂着 nginx（部署脚本里就有）时默认会开响应缓冲，
     // 一缓冲就把"边收边写"的 SSE 攒成整包 —— 流式变成"等这一轮跑完才出来"，
@@ -1354,8 +1459,14 @@ fn sse(mut stream: TcpStream, bus: &Bus) -> Result<()> {
 
     // 起点是"现在"：连上的页面自己会拉一次会话，不该被灌一缓冲区旧事件。
     let mut last = bus.head();
+    let mut last_ping = Instant::now();
     loop {
-        let (lines, head, gap) = bus.wait_since(last, Duration::from_secs(15));
+        let (lines, head, gap) = bus.wait_since(last, SLICE);
+        // 先看对面还在不在，再决定要不要写 —— 这样"客户端已关"能在 1 秒内被发现，
+        // 而不用等下一次 ping（原来最坏要两个 15 秒周期）。
+        if peer_gone(&mut stream) {
+            break;
+        }
         if gap {
             let frame = format!("event: resync\ndata: {{\"version\":{head}}}\n\n");
             if stream.write_all(frame.as_bytes()).is_err() {
@@ -1363,8 +1474,13 @@ fn sse(mut stream: TcpStream, bus: &Bus) -> Result<()> {
             }
             last = head;
         } else if lines.is_empty() {
-            if stream.write_all(b": ping\n\n").is_err() {
-                break;
+            // 心跳不跟着 SLICE 走：代理判活的节奏还是 15 秒一次，只是"发现对面走了"
+            // 变成了每秒看一眼。
+            if last_ping.elapsed() >= PING_EVERY {
+                if stream.write_all(b": ping\n\n").is_err() {
+                    break;
+                }
+                last_ping = Instant::now();
             }
         } else {
             for line in lines {
@@ -1380,6 +1496,39 @@ fn sse(mut stream: TcpStream, bus: &Bus) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// 对面是不是已经走了（FIN / RST）。
+///
+/// 为什么用非阻塞 `peek` 而不是"再写点什么看看"：客户端关闭标签页发的是一条 FIN，
+/// 那之后**第一次写仍然可能成功**（数据进了对端的接收队列，对端内核才回 RST），
+/// 所以靠写来判活最坏要等两个心跳周期。`peek`（`MSG_PEEK`）不消耗字节：连接还在
+/// 但没数据 → `WouldBlock`；收到 FIN → `Ok(0)`；被 RST → 连接类错误。
+///
+/// 为什么要临时切非阻塞再切回来：`set_nonblocking` 是**整个 socket** 的属性，
+/// 而这条 socket 同时被用来写帧（写方向要求阻塞语义，否则发送缓冲满时
+/// `write_all` 会拿到 `WouldBlock` 而把连接当成断了）。查询只在这一瞬，中间没有
+/// 别的使用者。
+fn peer_gone(stream: &mut TcpStream) -> bool {
+    if stream.set_nonblocking(true).is_err() {
+        return false;
+    }
+    let mut byte = [0u8; 1];
+    let gone = match stream.peek(&mut byte) {
+        // 0 字节 = 对端发了 FIN 且接收队列已空（对端还活着但没数据是 WouldBlock）。
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(error) => matches!(
+            error.kind(),
+            std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::NotConnected
+                | std::io::ErrorKind::UnexpectedEof
+        ),
+    };
+    let _ = stream.set_nonblocking(false);
+    gone
 }
 
 /// 每条固定路由允许的 method。

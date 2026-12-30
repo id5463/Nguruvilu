@@ -92,6 +92,71 @@ end
 --- 发一次请求，事件逐条交给 `on_event`。
 ---
 --- 返回 `{text, tool_calls, usage, stop}`：这是上层唯一认的形状。
+-- 时间注入：只改发往模型请求里的消息副本，不写进会话历史（避免污染存档和界面），
+-- 且只附在最后一条 user 消息尾部，保留系统提示与更早历史的 prompt cache 前缀。
+-- 精度到分钟：同一分钟内的多次工具往返不会反复刷新前缀缓存。
+-- inject_time=false 时完全跳过内核自动注入的 [当前时间]；时间改由 time 包按需查询。
+local function time_injection_enabled()
+  local store = package.loaded["settings"]
+  if type(store) == "table" and type(store.read) == "function" then
+    local ok, value = pcall(store.read, "inject_time")
+    if ok and value ~= nil then return value ~= false and value ~= "false" end
+  end
+  return true
+end
+
+local function with_time_tail(list)
+  if not time_injection_enabled() then return list end
+  if type(list) ~= "table" then return list end
+  local last_u = nil
+  for i = #list, 1, -1 do
+    local m = list[i]
+    if type(m) == "table" and m.role == "user" then
+      last_u = i
+      break
+    end
+  end
+  if not last_u then return list end
+  local now = os.time()
+  -- 莫斯科全年固定 UTC+3（无夏令时）；用 os.date("!", ...) 以 UTC 格式化避免本机时区影响
+  local msk = os.date("!%Y-%m-%d %H:%M", now + 3 * 3600)
+  -- 本机时间不带 `%Z`：C 库的 `strftime("%Z")` 在中文 Windows 上给的是 GBK 字节
+  -- （「中国标准时间」），`utf8.len` 为 nil —— 不是合法 UTF-8，进 `host.json_encode`
+  -- 直接抛 `invalid type: byte array`，于是一个请求都发不出去（实测 2026-12-30 起
+  -- 从仓库 err 目录跑的全挂）。时区偏移自己算：本地钟 - UTC 钟（按分钟，+05:30
+  -- 这类半小时区也要算对），用 `+08` / `+05:30` 这种写法，既是合法 UTF-8 又不依赖平台 `%Z`。
+  local offset_minutes = math.floor((now - os.time(os.date("!*t", now))) / 60 + 0.5)
+  local zone
+  if offset_minutes == 0 then
+    zone = "UTC"
+  else
+    local sign = offset_minutes > 0 and "+" or "-"
+    local abs_min = math.abs(offset_minutes)
+    local hh, mm = math.floor(abs_min / 60), abs_min % 60
+    zone = ("UTC%s%02d"):format(sign, hh) .. (mm ~= 0 and (":%02d"):format(mm) or "")
+  end
+  local srv = os.date("%Y-%m-%d %H:%M", now) .. " (" .. zone .. ")"
+  local stamp = ("\n\n[当前时间] 莫斯科时间 %s (UTC+3, MSK)；本机时间 %s"):format(msk, srv)
+
+  local out = {}
+  for i = 1, #list do out[i] = list[i] end
+  local m = list[last_u]
+  local copy = {}
+  for k, v in pairs(m) do copy[k] = v end
+  if type(m.content) == "string" then
+    copy.content = m.content .. stamp
+  elseif type(m.content) == "table" then
+    local parts = {}
+    for i = 1, #m.content do parts[i] = m.content[i] end
+    parts[#parts + 1] = { type = "text", text = stamp }
+    copy.content = parts
+  else
+    copy.content = stamp:gsub("^%s+", "")
+  end
+  out[last_u] = copy
+  return out
+end
+
 function M.stream(opts)
   if type(opts) ~= "table" then
     error("llm.stream: 需要一张表", 2)
@@ -120,6 +185,7 @@ function M.stream(opts)
   request.model = model
   request.deps = deps
   request.on_event = opts.on_event
+  request.messages = with_time_tail(opts.messages)
   local summary, err = api.stream(request)
   if summary == nil then
     return nil, M.explain(err, opts.key)

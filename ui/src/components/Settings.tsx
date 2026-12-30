@@ -156,6 +156,7 @@ const SECTIONS: Section[] = [
       // tool_timeout_secs 同理：只有 doctor.lua:261 打印，bash 的超时来自工具参数。
       { path: 'tool_timeout_secs', label: '工具超时', kind: 'number', unit: '秒', min: 1, hint: 'bash 工具按调用参数超时（默认 120 秒），不读这个键', unread: true },
       { path: 'tool_output.enabled', label: '剪枝过大的工具输出', kind: 'bool' },
+      { path: 'tool_output.prune_at_percent', label: '提前剪枝阈值', kind: 'number', unit: '%', min: 0, max: 95, hint: '窗口用到这个比例就先剪旧工具回显（省一次摘要）；0 = 只在压缩触发线剪；默认 35' },
       // 头/尾/最近条数：tools/spill.lua:111-123 与 loop.lua:644-648 真的在读。
       { path: 'tool_output.head_chars', label: '保留头部字符', kind: 'number', unit: '字符', min: 0 },
       { path: 'tool_output.tail_chars', label: '保留尾部字符', kind: 'number', unit: '字符', min: 0 },
@@ -361,7 +362,9 @@ export function Settings({ open, onClose, session = '' }: { open: boolean; onClo
 
   const loadPacks = useCallback(async () => {
     try {
-      const response = await fetch(base() + '/api/installed', { cache: 'no-store' });
+      // 包是全局的：读入口进程的快照，不走 /c/<会话> 的 worker 快照（worker 忙回合/
+      // 工具时它还没 drain，面板 700ms 后回读旧值，勾就会弹回去）。
+      const response = await fetch('/api/installed', { cache: 'no-store' });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const body = (await response.json()) as { name: string; version?: string; enabled?: boolean }[];
       setPacks(Array.isArray(body) ? body : []);
@@ -508,7 +511,9 @@ export function Settings({ open, onClose, session = '' }: { open: boolean; onClo
   const togglePack = async (name: string, enabled: boolean) => {
     setPacks((list) => list.map((one) => (one.name === name ? { ...one, enabled } : one)));
     try {
-      const response = await fetch(base() + '/api/packs/toggle', {
+      // 包是全局的：交给空闲的入口进程 drain（≤0.5s 落盘 + 重推快照），不给忙着的
+      // 会话 worker 排队——长回合/工具期间 worker 要等下一步才处理，勾会一直弹回。
+      const response = await fetch('/api/packs/toggle', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name, enabled }),

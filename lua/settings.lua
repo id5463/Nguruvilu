@@ -47,6 +47,9 @@ local DEFAULTS = {
   -- 提供方目录与默认路由（形状照 DSH：providers.<id>.{api,base_url,models}）
   providers = {},
   route = { provider = "", model = "" },
+  -- 内核是否在最后一条 user 消息尾部自动注入 [当前时间]（莫斯科时间/本机时间）。
+  -- false = 完全交给按需查询（time 包）；不影响系统时钟、日志时间戳与证书。
+  inject_time = true,
   compact_percent = 75,
   compact_keep_recent = 8,
   -- 保留预算：0 = 按窗口的 35% 算（和"压力不大就不动手"同一个数）。
@@ -86,6 +89,9 @@ local DEFAULTS = {
   job_wait_secs = 30,
   tool_output = {
     enabled = true,
+    -- 预剪枝阈值（窗口百分比）：v1 的三级阶梯——用到这个比例就先剪旧工具回显，
+    -- 剪完回到摘要触发线以下就免掉一次摘要。0 = 只在摘要触发线才剪。默认 35。
+    prune_at_percent = 35,
     head_chars = 4000,
     tail_chars = 1000,
     keep_recent = 8,

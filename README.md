@@ -10,6 +10,25 @@
 - 工具：`read` `write` `edit` `bash` `read_image`（自动压缩，Rust `image` 做，两端一致）`delegate`（子代理）`mcp` 等。
 - 会话是 append-only JSONL：`<home>/sessions/<id>.jsonl`（`header` / `message` 以及 `injection` / `stats` / `compaction` / `prune` 这几类非历史记录），读的时候按体积取尾、合并正在流的草稿（草稿是另一个文件 `sessions/<id>.partial`，不是 jsonl 里的记录）。
 
+## 装包之前先看一眼：包 = 本机可执行代码
+
+一个「包」（`<home>/packs/<名字>-<版本>/`，`ngu pack install` 装进去的东西）不是纯数据的配置，
+它是**能被这个程序执行的代码**：包里的 `ui/slot.js`（界面插槽脚本）、`ui/panel.html`（右栏面板）、
+`theme.css`，还有它的 `bridge.lua` / 插件 / MCP 服务器 / 技能，都跑在和你自己点开这个应用**同一个
+权限**之下 —— 界面那几个文件是**和本 app 同源**送出的，脚本能做的事就等于这个页面能做的事
+（读你界面上的会话、拿本机的 key、调 `bash`）。这是有意为之：正因为包是同源的一等公民，
+它才能换配色、往消息旁边挂东西、加自己的工具，而不是被关在一个什么都做不到的盒子里。
+
+所以：**装包 = 在本机运行别人写的代码**，没有沙箱能替你把这一步变安全。装之前自己看一遍那个包里
+有什么（`ngu.index.json` 声明了什么、`ui/` 里那几段 JS 写了什么、有没有 `mcp` 起的进程），
+只装你信得过的来源。本仓库 `packs/` 里自带的包就是可以照着读的样例。
+
+**从网上装（`ngu pack install https://…` / `github:owner/repo[@分支]`）时**：内核那一侧没有一份可信的
+期望摘要可以拿来比（清单里的 `sha256` 是**各文件**的、不是归档的；`host.fs.hash` 是 FNV-1a 变更键、
+不是能对抗篡改的摘要），所以它**不校验**。但它会在安装输出里**打出这次下载的 sha256**（`pack.install:
+<url> 的 sha256 = …` 那一行，装一次一行）：把那一行复制下来，日后要问"我装的这份和公认的是不是同一份"，
+至少还有东西可比 —— 只是留痕，不是保证。
+
 ## 快速开始
 
 ### Windows 桌面
@@ -68,7 +87,7 @@ host/            Rust 宿主（34 个 .rs —— 另有 shell.html / console.htm
   fs/ 6 个     host.fs：list / read / write / hash / unzip
   proc/ 5 个   host.proc：spawn / kill / query / decode
   net/ 6 个    host.net：request / stream / sse / download / proxy
-lua/             Lua 5.5 内核（80 个 .lua —— `find lua -name '*.lua' | wc -l`）—— 可放 exe 旁覆盖内嵌版
+lua/             Lua 5.5 内核（81 个 .lua —— `find lua -name '*.lua' | wc -l`）—— 可放 exe 旁覆盖内嵌版
   cli/             入口（main.lua: serve/window/设置提交/事件循环；run.lua: 跑一轮 / .running 标记）
                    另有 args.lua（命令行表）、config.lua、doctor.lua、pack.lua、routes.lua、render.lua
   agent/           loop.lua（流式、工具调用、草稿落盘）、spawn、renew
@@ -85,10 +104,12 @@ ui/              React 界面源码 + 构建产物 dist/
   src/services/         api / events / sse / slots / packui / branches / clipboard
   dist/                 构建产物（**要进版本**：启动.cmd 依赖它）
 packs/           包（server-ops 等），带 assembly.yaml + ngu.index.json，另有 docs/README.md
-scripts/         server/  build-linux.sh（本地 WSL 构建）、swap-binary.sh / deploy-kernel.sh /
+scripts/         audit.ps1（只读审查：`pwsh -NoProfile -File scripts/audit.ps1`，不发模型请求）·
+                 certify.ps1（分节认证：`-Only 程序|服务|替换,前端`，一次一节，每节报耗时）·
+                 server/  build-linux.sh（本地 WSL 构建）、swap-binary.sh / deploy-kernel.sh /
                           extract-ui.sh（服务器部署，带校验与防误删）
-                 debug/   probe-syntax.lua（80 个 lua 全 load 的语法探针）、pack-load-probe.lua（包装载探针）、
-                          cdp-mobile.js / cdp-shot.js
+                 debug/   probe-syntax.lua（当前 81 个 .lua 全 load 的语法探针；数目以它自己报的
+                          `checked N files` 为准）、pack-load-probe.lua（包装载探针）、cdp-mobile.js / cdp-shot.js
                  fixtures/（包测试夹具）、desktop/
 host/shell.html  服务器壳页（对话列表 + iframe）—— 编进二进制
 install.ps1      桌面安装（不杀进程：被占时把旧 exe 改名成 ngu.old-<时间戳>.exe）
@@ -195,7 +216,7 @@ node scripts\debug\cdp-mobile.js http://111.229.224.168:8088 tmp <会话id>   # 
 curl http://127.0.0.1:8792/api/sessions
 # 会话读（截断 + 草稿合并在后端）；无 .running 时不会出现幽灵 streaming。把 <id> 换成真会话 id（/api/sessions 里拿）
 curl http://127.0.0.1:8792/c/<id>/api/sessions/<id>
-# Lua 语法：80 个 .lua 全 load 一遍（输出 `kernel: <目录>` + `checked 80 files, 0 bad`）
+# Lua 语法：81 个 .lua 全 load 一遍（输出 `kernel: <目录>` + `checked 81 files, 0 bad`）
 ngu --script scripts/debug/probe-syntax.lua
 # 包装载探针（用临时 home 试：打印 SUMMARY / packs= / mcp= / tools=）
 NGU_HOME=<临时 home> ngu --script scripts/debug/pack-load-probe.lua
@@ -213,5 +234,5 @@ NGU_HOME=<临时 home> ngu --script scripts/debug/pack-load-probe.lua
 - **源码注释** —— 每个"为什么"都在注释里（尤其 `host/*.rs`、`lua/cli/*.lua`、`ui/src/app/App.tsx`），改之前先读
 
 开发过程留下的任务提示词（`task-*.md`）、子代理交付记录（`done-*.md`）与内部任务书**不在仓库里**
-（那是过程产物，曾混在 `docs/` 里；现在归档在仓库外，见下）。
+（那是过程产物，曾混在 `docs/` 里；现在归档在仓库外的归档目录 `I:\guruvilu-archive-*\/`）。
 

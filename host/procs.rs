@@ -206,14 +206,25 @@ pub fn start(home: &Path, session: &str) -> Result<u16, String> {
     crate::worker::ensure(home, session)
 }
 
-/// 清掉指向死端口的便条。返回清了几条。
+/// 清掉指向死端口的便条。返回**真的清掉了几条**。
 ///
 /// 两种"便条"都要清：
 ///   · `sessions/<id>/endpoint` —— 老工作进程写的那种（现在的 worker 不写了，
 ///     但别的安装/包可能还在写，清理动作不能只认新的）
-///   · `workers.json` 里连不上的条目（registry::prune）—— 这才是现在真正会积起来的
+///   · `workers.json` 里连不上的条目（`registry::prune`）—— 这才是现在真正会积起来的
 ///     那一份：工作进程空闲退出后条目还在，管理端点「清理死条目」以前什么都清不掉
 ///     （`removed` 恒为 0），因为它只看 endpoint 文件。
+///
+/// # 为什么计数不再自己在外面数一遍（N6-C）
+///
+/// 以前这里有个 `dead_worker_entries`：自己读磁盘数出"死了几条"、再调
+/// `registry::prune` 让它去清。两处**不是同一张表**——`prune` 用的是
+/// `registry::load` 的内存缓存（只在第一次读盘，之后永远是缓存）。实测同一进程里
+/// 写 50 条死端口到 `workers.json` → `POST /api/procs/prune` → `removed:50`
+/// 而磁盘上**仍是 50 条**（缓存是空表，`prune` 清了个寂寞）。数出来的数和清掉的
+/// 数可以各自成立、合起来是一句谎话。
+/// 现在只有一个来源：`registry::prune` 重读磁盘、动手清、把清掉的条数返回。
+/// 这里只是把它加到 endpoint 文件的那一部分上。
 pub fn prune(home: &Path) -> usize {
     let dir = home.join("sessions");
     let mut removed = 0usize;
@@ -234,40 +245,10 @@ pub fn prune(home: &Path) -> usize {
             }
         }
     }
-    removed + dead_worker_entries(home)
-}
-
-/// `workers.json` 里连不上的条目有几个；同时把它们清掉（`registry::prune` 做清理，
-/// 这里只是把"清了几条"数出来 —— 那个函数不返回数量，而 `registry.rs` 不是本文件
-/// 的地盘，不该为了一句计数改它的签名）。
-fn dead_worker_entries(home: &Path) -> usize {
-    let Ok(text) = std::fs::read_to_string(home.join("workers.json")) else {
-        return 0;
-    };
-    let Ok(value) = serde_json::from_str::<Value>(&text) else {
-        return 0;
-    };
-    let Some(object) = value.as_object() else {
-        return 0;
-    };
-    let dead = object
-        .values()
-        .filter_map(|raw| raw.as_u64())
-        // 用 registry 自己那套 40 毫秒快速探活（alive_quick），不是这里 120 毫秒的
-        // connectable：两个阈值不一样，就会出现"我数到 2 条、它清掉 3 条"的错报。
-        // 判据必须和动手的那份一致。
-        .filter(|port| {
-            TcpStream::connect_timeout(
-                &SocketAddr::from(([127, 0, 0, 1], *port as u16)),
-                Duration::from_millis(40),
-            )
-            .is_err()
-        })
-        .count();
-    if dead > 0 {
-        crate::registry::prune(home);
-    }
-    dead
+    // registry 那边的清理只在"人按了清理"时做，节流放在 registry 里
+    // （`prune_once`：10 秒）：连着点几下按钮不该每次都跑一遍全表探活，
+    // 而第二次起返回 0 —— 那才是诚实的"这次没清掉任何东西"。
+    removed + crate::registry::prune_once(home)
 }
 
 /// 一个最小的本机 POST：给工作进程送 `/api/cancel`。

@@ -1,4 +1,4 @@
-import { base } from '../services/api'
+// 包界面清单是全局快照（入口进程在启停时重推），不以会话 worker 那份为准。
 // 把包带的界面装进壳里。
 //
 // # 约定（包这边不需要清单字段，也不需要构建工具）
@@ -112,7 +112,7 @@ function reconcile(present: Set<string>): number {
 export async function loadPackUi(): Promise<number> {
   let packs: PackUi[] = [];
   try {
-    const response = await fetch(base() + '/api/packs', { cache: 'no-store' });
+    const response = await fetch('/api/packs', { cache: 'no-store' });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const body: unknown = await response.json();
     packs = Array.isArray(body) ? (body as PackUi[]) : [];

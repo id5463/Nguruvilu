@@ -1,0 +1,12 @@
+{
+  "formatVersion": 1,
+  "game": "nguruvilu",
+  "name": "time",
+  "versionId": "1.0.0",
+  "license": "MIT",
+  "kernelVersion": "0.1.0",
+  "dependencies": {
+    "nguruvilu": ">=0.1.0"
+  },
+  "description": "时间查询包：按 IANA 时区查当前时间或指定 Unix 时间戳（time_lookup），以及时区之间/时间戳与日期互转（time_convert）。纯本地计算，无网络依赖。"
+}

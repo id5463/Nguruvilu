@@ -8,11 +8,12 @@
 ```
 host/            Rust 宿主（34 个 .rs，加 shell.html / console.html 共 36 个文件）：http / worker / registry / forward /
                  session_read / session_fork / agents / image / lua / sq / …；三个子目录 fs/(6) proc/(5) net/(6)
-lua/             Lua 5.5 内核（80 个 .lua）：cli / agent / llm（四种协议）/ tools / session / settings /
+lua/             Lua 5.5 内核（81 个 .lua；`find lua -name '*.lua' | wc -l`）：cli / agent / llm（四种协议）/ tools / session / settings /
                  mcp / pack / compact / skills / assembly / loader / plugin / compat / serve …
 ui/              React 界面（ui/src 27 个文件；ui/dist 66 个文件，是构建产物，要进版本）
 packs/           包（server-ops 等）
-scripts/         server/（构建与部署脚本）· debug/（探针：probe-syntax.lua、pack-load-probe.lua、cdp-*.js）·
+scripts/         audit.ps1（只读审查）· certify.ps1（分节认证）· server/（构建与部署脚本）·
+                 debug/（探针：probe-syntax.lua、pack-load-probe.lua、cdp-*.js）·
                  fixtures/（测试夹具）· desktop/
 install.ps1      桌面安装（不杀正在跑的进程）     package.ps1  打可搬目录（只放 ngu.exe + 启动.cmd + VERSION.txt）
 build.rs         编译期把 lua/ 与 ui/dist/ 打进二进制
@@ -46,6 +47,14 @@ build.rs         编译期把 lua/ 与 ui/dist/ 打进二进制
     `git -c http.proxy=http://127.0.0.1:7897 push origin HEAD:main`。
 13. **过程产物不进仓库**：给编码 agent 的任务提示词（task-*.md）、子代理交付记录（done-*.md）、内部任务书不进可见内容；
     要留就留在仓库外的归档目录（本机 `I:\guruvilu-archive-*/`）。
+14. **包 = 本机可执行代码，界面那一半和 app 同源。** `ngu pack install` 装进去的东西不是配置数据：
+    它的 `ui/slot.js`（插槽脚本）、`ui/panel.html`（右栏 iframe，被"同源"送出）、`theme.css`，以及它的
+    插件 / MCP 服务器 / 技能都在和这个 app 一样的权限下跑（能读界面上的会话、能调 `bash`）。这是**有意为之**：
+    同源才让它能换配色、往消息旁挂东西、加自己的工具，不受框架限制（`ui/src/services/slots.ts` 开头
+    那两段注释写的就是这件事）。所以别再往"给插槽加个安全沙箱"的方向做 —— 同源之下没有那条边界可收；也别在文档里
+    把它说得像"只能放纯数据的配置"。真正的边界在**装之前**：`README.md` 里那段「装包之前先看一眼」是给用户
+    的同一句话。远程安装不校验摘要，但会打印这次下载的 `sha256`（留痕，不是保证；见 `lua/pack/install.lua`
+    的 `fetch_remote` 注释）。
 
 ## 构建 / 部署速查
 
@@ -62,7 +71,7 @@ cd ui; npm run build      # = tsc --noEmit && vite build → ui/dist（进版本
 
 # 服务器（先上传三个包，再在 /home/ubuntu/guruvilu2 里跑）
 bash swap-binary.sh b2-bin-NN
-bash deploy-kernel.sh b2-lua-NN.tgz     # 解出 ≥50 个 lua 才动手（README 里现在有 80 个）
+bash deploy-kernel.sh b2-lua-NN.tgz     # 解出 ≥50 个 lua 才动手（README 里现在有 81 个）
 bash extract-ui.sh b2-ui-NN.tgz
 ```
 

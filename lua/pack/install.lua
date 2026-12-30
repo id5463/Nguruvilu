@@ -440,7 +440,15 @@ local function remote_url(source)
   return ("https://github.com/%s/archive/refs/heads/%s.zip"):format(repo, branch)
 end
 
--- 下载到 <home>/tmp，返回本地路径。sha256 只记不校验。
+-- 下载到 <home>/tmp，返回本地路径。sha256 只记不校验（理由见下）。
+--
+-- 为什么算 sha256 却不校验：`host.net.download` 边下边算，交回来的是**真实的**
+-- 摘要（不是让调用方猜的），但包这一侧手上没有一份**可信的期望值**可以拿来比 ——
+-- 清单里声明的 `sha256` 是各文件的、不是归档的，而且拿它比只能靠 `host.fs.hash`
+-- （FNV-1a，见 `host/fs/hash.rs`：那不是能对抗篡改的摘要）；网络规格（`https://…`
+-- / `github:…`）也不带摘要。凭空造一个"校验通过"只会让人以为这步拦得住人。
+-- 所以改为**留痕**：把这次下载的 sha256 原样打到安装输出里（见下面 `M.install`），
+-- 用户能复制下来；真出了问题时拿它和已知的那份比，比事后什么都查不到强。
 local function fetch_remote(source)
   local url = remote_url(source)
   if not url then return nil, ("看不懂这个下载规格：%s"):format(source) end
@@ -480,6 +488,15 @@ function M.install(opts)
     local local_file, fetch_err, meta = fetch_remote(source)
     if not local_file then return nil, ("pack.install: %s"):format(tostring(fetch_err)) end
     downloaded, source = meta, local_file
+    -- 远程安装的**留痕**（F14）：这一步没法校验（见 fetch_remote 上面的理由），
+    -- 但把算出来的 sha256 打到安装输出里，用户复制得走。真出了问题时（"装的这份和
+    -- 大家说的是不是同一个"）这是唯一能拿来比的东西 —— 只在返回值里的话，`ngu pack
+    -- install` 那条路永远看不见它（cli/pack.lua 只读 name/version/scope/files）。
+    -- 打在归档还在盘上的这一刻：后面解包/找清单失败也会先留下这一行。
+    if type(downloaded.sha256) == "string" and downloaded.sha256 ~= "" then
+      io.stdout:write(("pack.install: %s 的 sha256 = %s（%d 字节）\n"):format(
+        tostring(downloaded.url), downloaded.sha256, tonumber(downloaded.bytes) or 0))
+    end
   end
 
   if not host.fs.exists(source) then return nil, ("pack.install: %s 不存在"):format(source) end

@@ -47,8 +47,10 @@ local BOOL = {
   json = true, quiet = true, git_snapshot = true, all = true,
   cost = true, pin = true, offline = true, delete = true,
   windows = true, verbose = true, refresh = true,
-  -- `--serve` 带值时是地址，不带值时是默认地址；两种都认，所以放在 VALUE
-  -- 里，缺值时由 cli.main 补默认值。
+  -- `--serve` 必须带一个地址（`--serve` 后面没值直接报 `cli.args: --serve 需要一个值`
+  -- 并以 2 退出，实测；默认 127.0.0.1:8765 的补法是 cli.main 在**有值**时的兜底，
+  -- 不是"不给值也行"）。放在 VALUE 而不是 BOOL，正是为了让缺值能被 `value_for`
+  -- 这一处统一拦住 —— 写成 BOOL 会得到一个 `--serve` 没有地址、谁也猜不出该听谁的。
 }
 
 -- `H = "home"` 与宿主的 `host/main.rs` 对齐：那边 `-H` 和 `--home` 一样收（它在

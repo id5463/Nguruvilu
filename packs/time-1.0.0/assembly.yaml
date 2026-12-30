@@ -1,0 +1,12 @@
+version: 1
+name: time
+defaults:
+  scope: global
+  on_failure: fail
+stages:
+  - name: pack
+    lua:
+      - id: time-lua-bridge
+        source: bridge.lua
+        scope: global
+        on_failure: fail

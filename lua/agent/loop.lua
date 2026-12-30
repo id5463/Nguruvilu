@@ -62,13 +62,24 @@ end
 -- 淘汰最旧的那几个（被淘汰的会话只是回到"用估算值"，那本来就是这里的兜底），
 -- 以及压缩把历史改写过之后照旧就地清（那个数已经不描述新 prompt 了）。
 local measured = {}
+local measured_anchor = {}  -- 该 usage 对应的请求消息数（锚点下标）：之前消息已含在 usage 里
 local measured_order = {}
 local MEASURED_KEEP = 64
 
-local function measured_set(id, value)
+-- 懒加载 compact.measure（DSH 的压缩预算 + usage 锚点尾随增量口径）。
+local function measure_of()
+  local module = package.loaded["compact.measure"]
+  if type(module) == "table" then return module end
+  local ok, loaded = pcall(require, "compact.measure")
+  if ok and type(loaded) == "table" then return loaded end
+  return nil
+end
+
+local function measured_set(id, value, anchor)
   if type(id) ~= "string" or id == "" then return end
   if value == nil then
     measured[id] = nil
+    measured_anchor[id] = nil
     for index = #measured_order, 1, -1 do
       if measured_order[index] == id then table.remove(measured_order, index) end
     end
@@ -80,9 +91,13 @@ local function measured_set(id, value)
     measured_order[#measured_order + 1] = id
   end
   measured[id] = value
+  measured_anchor[id] = anchor
   while #measured_order > MEASURED_KEEP do
     local oldest = table.remove(measured_order, 1)
-    if oldest ~= nil and oldest ~= id then measured[oldest] = nil end
+    if oldest ~= nil and oldest ~= id then
+      measured[oldest] = nil
+      measured_anchor[oldest] = nil
+    end
   end
 end
 
@@ -266,9 +281,16 @@ local function request_step(opts, schemas, idle_override, effort_override)
     end
     local estimate = package.loaded["compact.estimate"]
     if window and window > 0 and type(estimate) == "table" and type(estimate.total) == "function" then
-      local used = tonumber(estimate.total(opts.session.messages)) or 0
-      local real = measured[opts.session.id]
-      if type(real) == "number" and real > used then used = real end
+      local measure = measure_of()
+      local used
+      if measure and type(measure.tokens) == "function" then
+        used = measure.tokens(opts.session.messages, estimate,
+          measured[opts.session.id], measured_anchor[opts.session.id])
+      else
+        used = tonumber(estimate.total(opts.session.messages)) or 0
+        local real = measured[opts.session.id]
+        if type(real) == "number" and real > used then used = real end
+      end
       if used > 0 then
         local margin = math.max(4096, math.floor(window * 0.05))
         -- 不要再给 used 乘 1.25：compact 的 usable = window - reserve - margin 已经预留过
@@ -281,6 +303,9 @@ local function request_step(opts, schemas, idle_override, effort_override)
       end
     end
   end
+
+  -- 这次请求实际包含多少条消息：provider 报的 usage 只覆盖到这里，之后新增的才是尾随增量。
+  turn.anchor = #opts.session.messages
 
   local request = {
     model = opts.model or (route.model ~= "" and route.model) or get("model") or opts.session.model,
@@ -438,6 +463,12 @@ local function transient_llm_error(err)
     --   "client error (SendRequest): ..."（不一定带 connection 字样）
     "tls handshake", "handshake", "connect", "sendrequest", "send request", "client error (",
     " eof", "http2", "channel closed", "the model provider failed", "failed while generating",
+    -- 「请求/流的总时间预算用尽」是宿主 `host/net/stream.rs` 自己的 deadline 打的
+    -- （`requestTimeoutSecs` / `llm_timeout_secs`，默认 300s）：网关吞掉一次长请求
+    -- 或抖动时，它常常一次就是 300 秒。以前不认这条 → 直接判死整轮；实测 5 个
+    -- 子代理在网关抖动的那一秒全部同一句死掉（`第 N 步请求失败：… total time budget`），
+    -- 其实重试一次就活。和 "no response within" 同一个性质。
+    "total time budget",
   }) do
     if text:find(needle, 1, true) then return true end
   end
@@ -525,7 +556,7 @@ local function step(opts, schemas)
   outcome.steps, outcome.text = outcome.steps + 1, turn.text
   add_usage(outcome.usage, turn.usage)
   if type(turn.usage.input) == "number" and turn.usage.input > 0 then
-    measured_set(opts.session.id, turn.usage.input)
+    measured_set(opts.session.id, turn.usage.input, turn.anchor)
   end
   if next(turn.usage) ~= nil then
     emit(opts, { ev = "usage", ["in"] = turn.usage.input,
@@ -786,9 +817,11 @@ local function fit_messages(opts, messages, estimate, usable, window, window_fro
   return kept, { dropped = dropped, tokens_after = after, window = window, window_from = window_from }
 end
 
--- 该压就压（阶梯；触发点是 tokens >= line = usable × compact_percent）：
---   L0 没到线什么都不做（以前 share >= 35% 就开始剪 tool 回显，工具一多天天被剪）
---   L1 剪枝        到线先剪 tool 回显（保最近 keep_recent 条、保 spill 指针），不叫模型
+-- 该压就压（阶梯）：
+--   L0 预剪枝      窗口用到 tool_output.prune_at_percent%（默认 35%，v1 的三级阶梯恢复）就先剪旧
+--                  tool 回显；剪完回到摘要线以下就跳过摘要（工具结果价值低、可回读，先剪最便宜）
+--   L1 剪枝        到摘要线（tokens >= line = usable × compact_percent）先剪 tool 回显
+--                  （保最近 keep_recent 条、保 spill 指针），不叫模型
 --   L2 摘要        剪完仍到线 → 八段交接单；分块预算按窗口算（<= window*0.4），不超窗
 --   L3 摘要失败    超窗类原因 → 素材再压一档重试一次；仍失败 → fit_messages 确定性兜底；
 --                  同一回合在同一量级失败过就不再每步重试（避免疯狂摘要调用）
@@ -813,41 +846,51 @@ local function compact_if_needed(opts)
     opts.compact_state = state
   end
 
-  -- token 数：真实值和估算取大的那个。
-  --
-  -- 真实值（provider 报的 prompt token）只描述**上一次请求**，而请求之后历史
-  -- 又长了（一次 bash 回显就能长几十万）。所以它只能当"下限"用：真值比估算大
-  -- （估低过）时以真值为准，估算更大时说明历史确实又长了，以估算为准。两个都
-  -- 偏小的方向只有一个后果 —— 请求发不出去。
+  -- token 数：DSH token-meter / Pi 的「usage 锚点 + 尾随增量」——
+  -- 上一次 provider 报的真实 prompt token 为基线，只对锚点之后新增的消息按估算加增量。
+  -- 没有有效锚点时退回 estimate.total。
   local guess = estimate.total(messages)
   local real = measured[opts.session.id]
-  local tokens = (type(real) == "number" and real > guess) and real or guess
+  local measure = measure_of()
+  local tokens
+  if measure and type(measure.tokens) == "function" then
+    tokens = measure.tokens(messages, estimate, real, measured_anchor[opts.session.id])
+  else
+    tokens = (type(real) == "number" and real > guess) and real or guess
+  end
 
-  -- 窗口要扣掉输出预留：window 覆盖 prompt + completion，而这一次请求还得留够
-  -- max_output_tokens 给回复。不扣的话，按 75% 触发时留给输出的那一段已经没了。
-  local reserve = tonumber(get("max_output_tokens")) or 0
-  if reserve < 0 then reserve = 0 end
-  reserve = math.min(reserve, math.floor(window / 2))
-  -- 估算器（字符/4）对代码/LaTeX 会低估。只扣 reserve 的话，fit 兜底会刚好贴着
-  -- usable 停下，再把 max_output_tokens 原样发出去：窗口 1M、reserve 302,400、
-  -- tokens 697,211 → 999.6k/1M，真实 token 一超网关就回 HTTP 400 invalid_request_error
-  -- （服务端 s1797667328 从此"长对话不回复"）。这里再留 5% 窗口做安全余量。
-  local margin = math.max(4096, math.floor(window * 0.05))
-  local usable = window - reserve - margin
-  if usable < 1024 then usable = window - reserve end
-  if usable < 1024 then usable = window end
+  -- 压缩预算：照 DSH compaction-basic（ResolvedCompactSpec）。
+  --   messageBudget = window - reserve（本次请求的 max_output_tokens，夹窗口一半）
+  --   threshold     = min(window × thresholdRatio, messageBudget - headroom)
+  --                   ratio 取 compact_percent/100；headroom 默认 65,536
+  --   retain        = messageBudget × retainRatio（默认 0.16）或显式 compact_keep_tokens
+  -- 替代以前「usable = window - reserve - 5% margin、line = usable × percent」的三重
+  -- 折扣；strategy 层的 percent 也由同一 spec 换算（percent = threshold / window），
+  -- 两层不会再各算各的线。
+  local spec = (measure and type(measure.spec) == "function") and measure.spec {
+    window = window,
+    reserve = tonumber(get("max_output_tokens")) or 0,
+    ratio = (tonumber(get("compact_percent")) or 75) / 100,
+  } or nil
+  local usable, line, strategy_percent, retain_tokens
+  if spec then
+    usable, line, strategy_percent, retain_tokens = spec.usable, spec.threshold, spec.percent, spec.retain
+  else
+    -- compact.measure 没加载时的旧口径兜底（正常不会走）
+    local reserve = math.min(tonumber(get("max_output_tokens")) or 0, math.floor(window / 2))
+    local margin = math.max(4096, math.floor(window * 0.05))
+    usable = window - reserve - margin
+    if usable < 1024 then usable = window - reserve end
+    if usable < 1024 then usable = window end
+    local percent = tonumber(get("compact_percent")) or 75
+    line = usable * math.min(percent, 95) / 100
+    strategy_percent = (window > 0) and (percent * usable / window) or percent
+    retain_tokens = tonumber(get("compact_keep_tokens"))
+  end
+  if line < 1 then line = 1 end
+  if usable < 1 then usable = math.max(1, line) end
 
-  local percent = tonumber(get("compact_percent")) or 75
-  local line = usable * math.min(percent, 95) / 100
-  -- 策略层的 plan.should 用 window 当分母算触发线（window × percent）。这里把 percent
-  -- 折算成相对 window 的等效值，两层才是同一条线。以前直接传 settings 的 percent：
-  -- 服务端 tokens=697,211、usable=697,600、percent=74 → 循环算 697,211 ≥ 516,224 该压，
-  -- 策略却算 697,211 < 740,000 说"不该压"（reason=占了 697211/1000000（阈值 740000））
-  -- → 直接掉进 fit 硬截断、只丢 5 条，紧贴窗口发请求 → 400。
-  local strategy_percent = (window > 0) and (percent * usable / window) or percent
-  -- 兜底截断的目标降到触发线以下再留 10% 滞回。旧版只降到 usable（远高于 line）：
-  -- tokens 在 line ~ usable 之间时 fit 一条都不用丢（dropped=0），只往里塞占位、
-  -- 下一步照样触发摘要失败 → 无限“退回裁剪”。降到 line×0.9 后历史要长很多才会再压。
+  -- 兜底截断的目标降到触发线以下再留 10% 滞回。
   local fit_target = math.floor(math.min(usable, line) * 0.9)
   if fit_target < 1024 then fit_target = math.min(1024, usable) end
   local function fit_now(list, reason, facts)
@@ -858,25 +901,21 @@ local function compact_if_needed(opts)
     return fitted, info
   end
 
-  if tokens < line then return false end
-
-  -- 失败记忆：同一回合里同一量级失败过就不再重试摘要（不然每一步都烧一次模型调用）；
-  -- 但发请求前的硬保证（L4）还是要做。
-  if type(state.fail_tokens) == "number"
-    and tokens <= state.fail_tokens + math.max(4096, math.floor(line * 0.05)) then
-    if tokens > usable then
-      local fitted, info = fit_now(messages, state.fail_reason or "摘要失败", nil)
-      if fitted then
-        emit(opts, { ev = "compact.dropped", dropped = info.dropped, tokens_before = tokens, tokens_after = info.tokens_after })
-      end
-    end
-    return false
+  -- L0/L1 预剪枝（恢复 v1 的三级阶梯：窗口有余量不动；到预剪线先剪旧工具回显；
+  -- 到摘要线才调用模型摘要）：工具结果价值低且可回读，先剪它常常能省掉一次摘要。
+  -- 预剪线 = window × tool_output.prune_at_percent%（默认 35）；0 = 只在摘要线剪。
+  local output = package.loaded["settings"] and get("tool_output") or nil
+  local prune_enabled = not (type(output) == "table" and output.enabled == false)
+  local prune_percent = tonumber(type(output) == "table" and output.prune_at_percent) or 35
+  if prune_percent < 0 then prune_percent = 0 end
+  if prune_percent > 95 then prune_percent = 95 end
+  local prune_at = line
+  if prune_percent > 0 then
+    local pct_line = math.floor(window * prune_percent / 100)
+    if pct_line < prune_at then prune_at = pct_line end
   end
-
-  -- L1 剪枝：到线就先剪（tool 回显 → 头/尾 + 指针；保最近 keep_recent 条与 spill 标记）
   local prune = package.loaded["compact.prune"]
-  if type(prune) == "table" and type(prune.prune) == "function" then
-    local output = package.loaded["settings"] and get("tool_output") or nil
+  if prune_enabled and tokens >= prune_at and type(prune) == "table" and type(prune.prune) == "function" then
     local head = tonumber(type(output) == "table" and output.head_chars) or 4000
     local tail = tonumber(type(output) == "table" and output.tail_chars) or 1000
     local keep_recent = tonumber(type(output) == "table" and output.keep_recent) or 8
@@ -916,6 +955,19 @@ local function compact_if_needed(opts)
   end
   if tokens < line then return false end
 
+  -- 失败记忆：同一回合里同一量级失败过就不再重试摘要（不然每一步都烧一次模型调用）；
+  -- 但发请求前的硬保证（L4）还是要做。
+  if type(state.fail_tokens) == "number"
+    and tokens <= state.fail_tokens + math.max(4096, math.floor(line * 0.05)) then
+    if tokens > usable then
+      local fitted, info = fit_now(messages, state.fail_reason or "摘要失败", nil)
+      if fitted then
+        emit(opts, { ev = "compact.dropped", dropped = info.dropped, tokens_before = tokens, tokens_after = info.tokens_after })
+      end
+    end
+    return false
+  end
+
   -- L2 摘要分块预算：固定 30,000 在长对话上会切出 8~20 块串行调用（每块几十秒到几分钟，
   -- 摘要本身就要等十几分钟，看起来像卡死/不回复）。按总 tokens 自适应放大到最多约 4 块，
   -- 单块仍不超过窗口 35%（给输出和指令留空间），上限/下限都保底。
@@ -948,7 +1000,7 @@ local function compact_if_needed(opts)
       tokens = tokens,
       window = window,
       percent = strategy_percent,
-      keep_tokens = tonumber(get("compact_keep_tokens")),
+      keep_tokens = retain_tokens,
       chunk_tokens = budget,
       message_chars = chars_for(budget),
       model = opts.model or get("model"),

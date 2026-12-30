@@ -36,8 +36,14 @@ function indexOfUnescaped(s: string, needle: string, from = 0): number {
   return -1
 }
 
-/** 把 `$$…$$` / `\[…\]` 夹住的整段数学文本收成一个块；没闭合返回 null（当普通段落处理）。 */
-export function mathBlock(L: string[], i: number): { block: Block; next: number } | null {
+/**
+ * 把 `$$…$$` / `\[…\]` 夹住的整段数学文本收成一个块；没闭合返回 null（当普通段落处理）。
+ *
+ * `out.eof`：扫描是否一直跑到了输入末尾都没找到闭合。
+ * 为什么要报这个 —— 见 `ParseState.openIdx`：`$$` 是块解析里**唯一会向前看**的语法，
+ * 一个没闭合的 `$$` 先被当成段落，等后面的 `$$` 到了它会回头把中间那些块全吞掉。
+ */
+export function mathBlock(L: string[], i: number, out?: { eof: boolean }): { block: Block; next: number } | null {
   const line = L[i]
   const display = MATH_DOLLAR.test(line)
   const open = display ? '$$' : '\\['
@@ -66,6 +72,8 @@ export function mathBlock(L: string[], i: number): { block: Block; next: number 
     }
     body.push(L[j])
   }
+  // 扫到输入末尾也没闭合：这个 `$$` 有可能在后续 delta 里被补上闭合，届时它会吞掉后面的块。
+  if (out) out.eof = true
   return null
 }
 
@@ -251,17 +259,27 @@ function lineOffsets(L: string[]): number[] {
  * 跑一遍块解析。`starts` 非空时把每个**顶层**块的起始字符偏移追加进去。
  * 偏移只在顶层收集：引用块内部是递归解析出来的子块，行号跟原文对不上，
  * 而增量解析只需要"最后一个顶层块从哪开始"。
+ *
+ * `open` 非空时回收"**还没定型**的顶层块下标"：目前只有一种 —— 行首的 `$$` / `\[`
+ * 扫到输入末尾都没闭合（`mathBlock` 报 `eof`）。它现在是个普通段落，但后面再来一个
+ * 闭合定界符时，`mathBlock` 会**回头**把夹在中间的所有块吞成一个公式块。
+ * 增量解析必须从它开始重解析，否则会把已经定型的块当成死的沿用下去（实测会与
+ * `parseBlocks` 不一致：文本 `$$\nA\n\n正文\n\n$$` 中途每个 delta 都不一样）。
+ * 别的块（围栏、列表、表格、引用）都只看自己那一行和下面已到的行，不会回头。
  */
-function parseCore(src: string, depth: number, starts: number[] | null): Block[] {
+function parseCore(src: string, depth: number, starts: number[] | null, open?: { idx: number }): Block[] {
   const L = src.replace(/\r\n?/g, '\n').split('\n')
   const offs = starts ? lineOffsets(L) : null
   const out: Block[] = []
+  // 复用一个探针对象：每个顶层块都新建一个的话，整篇解析 2 505 个块就是 2 505 次分配。
+  const probe = { eof: false }
   for (let i = 0; i < L.length; ) {
     // 顶层块的起点（字符偏移）。增量解析靠它知道"从哪儿开始重解析尾段"。
     const at = offs ? offs[i] : 0
     const push = (b: Block) => { if (starts) starts.push(at); out.push(b) }
     const f = FENCE.exec(L[i]), h = HEADING.exec(L[i])
-    const mb = (MATH_DOLLAR.test(L[i]) || MATH_BRACKET.test(L[i])) ? mathBlock(L, i) : null
+    probe.eof = false
+    const mb = (MATH_DOLLAR.test(L[i]) || MATH_BRACKET.test(L[i])) ? mathBlock(L, i, probe) : null
     if (!L[i].trim()) i++
     else if (f) {
       const close = new RegExp('^\\s{0,3}' + f[1][0] + '{' + f[1].length + ',}\\s*$')
@@ -306,6 +324,8 @@ function parseCore(src: string, depth: number, starts: number[] | null): Block[]
       while (i < L.length && L[i].trim() && !startsBlock(L[i]))
       push({ t: 'p', text: p.join('\n') })
     }
+    // 这个块没定型（未闭合的 `$$` 扫到了末尾）：记下它，增量解析必须从这里重解析。
+    if (probe.eof && open) open.idx = open.idx < 0 ? out.length - 1 : Math.min(open.idx, out.length - 1)
   }
   return out
 }
@@ -316,12 +336,44 @@ export function parseBlocks(src: string, depth = 0): Block[] {
 }
 
 /** 增量解析的状态：正文（已归一化）、块数组、每个顶层块在正文里的起始字符偏移。 */
-export type ParseState = { text: string; blocks: Block[]; starts: number[] }
+export type ParseState = {
+  text: string
+  blocks: Block[]
+  starts: number[]
+  /** 还没定型的顶层块下标（-1 = 全部定型）。见 `parseCore` 的 `open` 参数。 */
+  openIdx: number
+}
 
 function fullParse(norm: string): ParseState {
   const starts: number[] = []
-  const blocks = parseCore(norm, 0, starts)
-  return { text: norm, blocks, starts }
+  const open = { idx: -1 }
+  const blocks = parseCore(norm, 0, starts, open)
+  return { text: norm, blocks, starts, openIdx: open.idx }
+}
+
+/**
+ * `norm` 是否只是在 `prev` 后面**追尾**（增量路径的判据）。
+ *
+ * 为什么不用 `norm.startsWith(prev)`：实测 60KB × 200 个 delta，`startsWith` 自己就要
+ * 21.5 ms（占增量耗时的 22%），因为每次都要把 60 KB 的旧文本整篇比一遍。这里换个顺序：
+ * 1) 长度先筛（文本变短 / 等长时内容必须字字相同）；
+ * 2) 先比 `prev` 的**尾 64 字符**在新文本同一位置的那一段 —— 被编辑过的输入几乎都在这一步就被否掉，
+ *    只读了 64 字节；
+ * 3) 通过尾巴之后，再比剩下的前段（一次 memcmp 级别的大块比较，实测 200 delta 共 5.5 ms）。
+ *
+ * 第 3 步不是多余的保险：只比尾 64 字符会让"中间某处被改了一刀、尾巴恰好没动"的输入
+ * 误走增量路径，而增量路径假定前缀一字未改 —— 那时结果会和 `parseBlocks` 不一致。
+ * 增量的铁律是"只允许加速，不允许改变结果"，所以尾巴只是快速否定的闸门，不是判据本身。
+ */
+function appendOnly(prev: string, norm: string): boolean {
+  const n = norm.length, p = prev.length
+  if (n < p) return false
+  if (n === p) return norm === prev
+  if (p === 0) return true
+  const k = p < 64 ? p : 64
+  const cut = p - k
+  if (norm.slice(cut, p) !== prev.slice(cut)) return false
+  return cut === 0 || norm.slice(0, cut) === prev.slice(0, cut)
 }
 
 /**
@@ -334,9 +386,12 @@ function fullParse(norm: string): ParseState {
  * 增量只允许是加速，不允许改变结果。结果与 `parseBlocks(src)` 逐块等价。
  */
 export function parseIncremental(state: ParseState | null, src: string): ParseState {
-  const norm = src.replace(/\r\n?/g, '\n')
+  // CRLF 归一化：文本里没有 `\r` 时 `replace` 的返回值就是原串，但正则扫描本身要把整篇
+  // 60KB 扫一遍再复制一份（实测 60KB × 200 delta = 24 ms，占增量总耗时的 16%）。
+  // 先用 indexOf 探一下能不能整趟跳过 —— 流式回答的 delta 几乎都进这条路。
+  const norm = src.indexOf('\r') < 0 ? src : src.replace(/\r\n?/g, '\n')
   if (state && state.text === norm) return state
-  if (!state || !norm.startsWith(state.text) || state.blocks.length === 0) return fullParse(norm)
+  if (!state || state.blocks.length === 0 || !appendOnly(state.text, norm)) return fullParse(norm)
   const last = state.blocks.length - 1
   // 切点必须选在"首行已经换行结束"的块上 —— 而且要看**旧文本**里那一行结束了没有。
   // 为什么：前一块会不会把尾块首行并进去，只取决于那一行的内容；行还没结束时它在长
@@ -345,12 +400,26 @@ export function parseIncremental(state: ParseState | null, src: string): ParseSt
   // 首行已经在旧文本里结束的块，它的类型与"是否与上一块合并"都固定了，切在它前面才安全。
   let prefix = last
   if (state.text.indexOf('\n', state.starts[last]) < 0) prefix = last > 0 ? last - 1 : 0
-  const from = state.starts[prefix]
+  // 还有一类"没定型"的块：未闭合的 `$$` / `\[`（state.openIdx）。它会回头吞掉夹在中间
+  // 的所有块，所以切点必须退到它前面 —— 否则那些已经"定型"的块会被当成死的沿用下去。
+  // 这也是改前实打实错的地方：`$$\nA\n\n正文\n\n$$` 这类输入中途每一步都与整篇解析不同。
+  if (state.openIdx >= 0 && state.openIdx < prefix) prefix = state.openIdx
+  const from = state.starts[prefix] ?? 0
   const tailStarts: number[] = []
-  const tail = parseCore(norm.slice(from), 0, tailStarts)
-  const blocks = reuseBlocks(state.blocks, state.blocks.slice(0, prefix).concat(tail))
+  const tailOpen = { idx: -1 }
+  const tail = parseCore(norm.slice(from), 0, tailStarts, tailOpen)
+  // **只对尾段跑 reuseBlocks**。前缀那些块本来就是上一轮的同一批对象引用（`a === b` 早退），
+  // 但 `reuseBlocks(prev, prev.slice(0,prefix).concat(tail))` 仍会把 2 505 个块全扫一遍
+  // （60KB 实测占总耗时的 26%~66%）。前缀直接整段沿用、不比对，比对只发生在尾段上。
+  // 等价性：reuseBlocks 是按**下标**对齐 prev 的（fresh[i] ← prev[i]），把 prev 同样从
+  // prefix 起切片后，尾段第 i 个块对上的还是同一个 prev[prefix+i]，结果逐块相同。
+  const blocks = prefix === 0
+    ? reuseBlocks(state.blocks, tail)
+    : state.blocks.slice(0, prefix).concat(reuseBlocks(state.blocks.slice(prefix), tail))
   const starts = state.starts.slice(0, prefix).concat(tailStarts.map((s) => s + from))
-  return { text: norm, blocks, starts }
+  // 尾段里没定型的块折算回整篇的下标；前缀里那个（如果它就是没定型的那块）就是 prefix。
+  const openIdx = tailOpen.idx < 0 ? -1 : prefix + tailOpen.idx
+  return { text: norm, blocks, starts, openIdx }
 }
 
 /** 两个块在渲染上是否完全等价（用来复用上一次的块对象）。 */

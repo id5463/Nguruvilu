@@ -31,11 +31,32 @@ local M = {}
 -- 谁改了包（工具、界面、包自己）谁 bump；读的一侧只认这个数。
 local generation = 1
 
---- 当前的代际号。
-function M.generation() return generation end
+-- 跨进程也要看见：包启停现在由入口进程（空闲、立刻 drain）落盘，真正跑回合的
+-- worker 是另一个进程，它的 generation 是进程内变量。只比内存数的话，入口写盘后
+-- worker 永远不知道工具表要重算。所以再加一份 home 下的 rev 文件：谁 bump 谁 +1，
+-- 读的一侧每次把内存数和文件数相加 —— 任一方变了都算变。
+local function revision_path()
+  return (host.home or ".") .. "/packs.rev"
+end
+
+local function read_revision()
+  if type(host.fs) ~= "table" or type(host.fs.read) ~= "function" then return 0 end
+  local text = host.fs.read(revision_path())
+  return tonumber(type(text) == "string" and text:match("%d+") or "") or 0
+end
+
+--- 当前的代际号（内存 + home 下 rev 文件）。
+function M.generation() return generation + read_revision() end
 
 --- 说"包集合变了"。下一次请求之前会重算工具表和系统提示词。
-function M.bump() generation = generation + 1 return generation end
+function M.bump()
+  generation = generation + 1
+  if type(host.fs) == "table" and type(host.fs.write) == "function" then
+    local next_rev = read_revision() + 1
+    pcall(host.fs.write, revision_path(), tostring(next_rev))
+  end
+  return generation + read_revision()
+end
 
 -- MCP 服务器的工具要挂到工具表上，而工具表每个回合重建一次（`cli.main`），
 -- 所以"接了一次"这件事不能记在本模块里 —— 那样第二次建表就少一批工具。
